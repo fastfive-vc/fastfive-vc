@@ -49,29 +49,51 @@ const defaultSite = () => {
   };
 };
 
-// Google 드라이브 저장 설정(엔드포인트·토큰) — 이 브라우저 localStorage 에만 저장
+// Google 드라이브 직접 저장 설정(Google OAuth 클라이언트 ID) — 이 브라우저 localStorage 에만 저장
 const DRIVE_CFG_STORE = 'fastfive_drive_cfg';
+const DRIVE_AUTH_STORE = 'fastfive_drive_auth';
 const readDriveCfg = () => {
   try {
     const raw = localStorage.getItem(DRIVE_CFG_STORE);
     const o = raw ? JSON.parse(raw) : null;
     return {
-      url: o && typeof o.url === 'string' ? o.url : '',
-      token: o && typeof o.token === 'string' ? o.token : ''
+      clientId: o && typeof o.clientId === 'string' ? o.clientId : ''
     };
   } catch (e) {
     return {
-      url: '',
-      token: ''
+      clientId: ''
     };
   }
 };
 const writeDriveCfg = cfg => {
   try {
     localStorage.setItem(DRIVE_CFG_STORE, JSON.stringify({
-      url: cfg && cfg.url || '',
-      token: cfg && cfg.token || ''
+      clientId: cfg && cfg.clientId || ''
     }));
+  } catch (e) {}
+};
+// 액세스 토큰·이메일은 이 탭(sessionStorage)에만 보관한다. 탭을 닫으면 사라진다.
+const readDriveAuth = () => {
+  try {
+    const raw = sessionStorage.getItem(DRIVE_AUTH_STORE);
+    const o = raw ? JSON.parse(raw) : null;
+    if (!o || typeof o.accessToken !== 'string' || !o.accessToken) return null;
+    return {
+      accessToken: o.accessToken,
+      email: typeof o.email === 'string' ? o.email : '',
+      expiresAt: Number(o.expiresAt) || 0
+    };
+  } catch (e) {
+    return null;
+  }
+};
+const writeDriveAuth = auth => {
+  try {
+    if (auth && auth.accessToken) sessionStorage.setItem(DRIVE_AUTH_STORE, JSON.stringify({
+      accessToken: auth.accessToken,
+      email: auth.email || '',
+      expiresAt: auth.expiresAt || 0
+    }));else sessionStorage.removeItem(DRIVE_AUTH_STORE);
   } catch (e) {}
 };
 const Icon = ({
@@ -1640,8 +1662,12 @@ function App() {
   const [showApiModal, setShowApiModal] = useState(false);
   const [showDriveModal, setShowDriveModal] = useState(false);
   const [driveCfg, setDriveCfg] = useState(() => readDriveCfg());
+  const [driveAuth, setDriveAuth] = useState(() => readDriveAuth());
   const [driveBusy, setDriveBusy] = useState(null);
+  const [driveLoggingIn, setDriveLoggingIn] = useState(false);
   const [driveMsg, setDriveMsg] = useState(null);
+  const driveTokenClientRef = useRef(null);
+  const drivePendingRef = useRef(null);
   const [addrQuery, setAddrQuery] = useState('');
   const [addrResults, setAddrResults] = useState([]);
   const [addrLoading, setAddrLoading] = useState(false);
@@ -7623,23 +7649,17 @@ function App() {
     e.target.value = null;
   };
 
-  // ── Google 드라이브 JSON 저장소 (Google Apps Script 웹 앱) ──
-  //  · 설정(엔드포인트 URL·토큰)은 이 브라우저 localStorage 에만 저장한다.
+  // ── Google 드라이브 직접 저장소 (Google Identity Services + Drive API v3) ──
+  //  · 로그인 계정은 @fastfive.co.kr 회사 계정만 허용한다(ID 토큰 JWT 의 email 로 판정).
+  //  · 클라이언트 ID 는 localStorage, 액세스 토큰·이메일은 sessionStorage(탭)에만 둔다.
   //  · 기존 로컬 파일 저장/열기(Data 저장·Data 열기)는 그대로 유지한다.
+  const FastFiveDrive = window.FastFiveDrive;
   const updateDriveCfg = patch => {
     setDriveCfg(prev => {
       const next = Object.assign({}, prev, patch);
       writeDriveCfg(next);
       return next;
     });
-  };
-  const driveWithParams = (baseUrl, params) => {
-    const u = new URL(String(baseUrl || '').trim());
-    Object.keys(params || {}).forEach(k => {
-      const v = params[k];
-      if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
-    });
-    return u.toString();
   };
   const driveTimeLabel = iso => {
     if (!iso) return '';
@@ -7650,16 +7670,21 @@ function App() {
   const driveErrorText = err => {
     const raw = err && err.message ? String(err.message) : String(err || '');
     if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
-      return '드라이브 서버에 연결하지 못했습니다. 인터넷 연결과 웹 앱 배포 주소(/exec), 배포 권한(Anyone)을 확인해 주세요.';
+      return 'Google Drive 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
     }
     return raw || '알 수 없는 오류';
   };
-  const handleDriveLoad = async () => {
-    const url = (driveCfg.url || '').trim();
-    if (!url) {
+  const clearDriveAuth = () => {
+    writeDriveAuth(null);
+    setDriveAuth(null);
+  };
+  const runDriveLoad = async auth => {
+    const check = FastFiveDrive.checkAccount(auth && auth.email);
+    if (!check.ok) {
+      clearDriveAuth();
       setDriveMsg({
         type: 'error',
-        text: '먼저 Google Apps Script 웹 앱 주소(…/exec)를 입력해 주세요.'
+        text: check.message
       });
       return;
     }
@@ -7669,20 +7694,16 @@ function App() {
       text: '드라이브에서 불러오는 중…'
     });
     try {
-      // 현재 화면 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 찾는다 (서버 규칙)
-      const res = await fetch(driveWithParams(url, {
-        action: 'load',
-        token: driveCfg.token,
-        address: address
-      }), {
-        method: 'GET',
-        redirect: 'follow',
-        cache: 'no-store'
+      const api = FastFiveDrive.createApi({
+        accessToken: auth.accessToken
       });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const json = await res.json();
-      if (!json || !json.ok) throw new Error(json && json.error || '드라이브 응답이 올바르지 않습니다.');
-      if (!json.data || typeof json.data !== 'object') throw new Error(json && json.message || '드라이브에 저장된 JSON 데이터가 없습니다.');
+      // 현재 화면 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 찾는다
+      const json = await api.load({
+        address: address
+      });
+      if (!json || !json.exists || !json.data || typeof json.data !== 'object') {
+        throw new Error(json && json.message || '드라이브에 저장된 JSON 데이터가 없습니다.');
+      }
       applyLoadedData(json.data);
       const label = [json.district, json.fileName].filter(Boolean).join(' / ');
       setDriveMsg({
@@ -7690,6 +7711,7 @@ function App() {
         text: '드라이브에서 불러왔습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (' + json.version + ')' : '') + (json.updatedAt ? ' · 수정 ' + driveTimeLabel(json.updatedAt) : '')
       });
     } catch (err) {
+      if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
       setDriveMsg({
         type: 'error',
         text: '불러오지 못했습니다: ' + driveErrorText(err)
@@ -7698,12 +7720,13 @@ function App() {
       setDriveBusy(null);
     }
   };
-  const handleDriveSave = async () => {
-    const url = (driveCfg.url || '').trim();
-    if (!url) {
+  const runDriveSave = async auth => {
+    const check = FastFiveDrive.checkAccount(auth && auth.email);
+    if (!check.ok) {
+      clearDriveAuth();
       setDriveMsg({
         type: 'error',
-        text: '먼저 Google Apps Script 웹 앱 주소(…/exec)를 입력해 주세요.'
+        text: check.message
       });
       return;
     }
@@ -7713,28 +7736,17 @@ function App() {
       text: '드라이브에 저장하는 중…'
     });
     try {
-      const payload = {
-        action: 'save',
-        token: driveCfg.token || '',
-        data: generateDataToSave()
-      };
-      const res = await fetch(url, {
-        method: 'POST',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8'
-        },
-        body: JSON.stringify(payload)
+      const api = FastFiveDrive.createApi({
+        accessToken: auth.accessToken
       });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const json = await res.json();
-      if (!json || !json.ok) throw new Error(json && json.error || '드라이브 응답이 올바르지 않습니다.');
+      const json = await api.save(generateDataToSave());
       const label = [json.district, json.fileName].filter(Boolean).join(' / ');
       setDriveMsg({
         type: 'ok',
         text: 'Google 드라이브에 저장했습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (새 버전 ' + json.version + ')' : '') + (json.updatedAt ? ' · ' + driveTimeLabel(json.updatedAt) : '')
       });
     } catch (err) {
+      if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
       setDriveMsg({
         type: 'error',
         text: '저장하지 못했습니다: ' + driveErrorText(err)
@@ -7742,6 +7754,137 @@ function App() {
     } finally {
       setDriveBusy(null);
     }
+  };
+  const handleDriveTokenResponse = resp => {
+    setDriveLoggingIn(false);
+    if (!resp || resp.error || !resp.access_token) {
+      const reason = resp && resp.error ? String(resp.error) : '';
+      setDriveMsg({
+        type: 'error',
+        text: 'Google 로그인을 완료하지 못했습니다.' + (reason ? ' (' + reason + ')' : '')
+      });
+      return;
+    }
+    // ID 토큰(JWT)에서 이메일을 꺼내 회사 도메인(@fastfive.co.kr)인지 검사한다
+    const email = FastFiveDrive.parseIdTokenEmail(resp.id_token || '');
+    const check = FastFiveDrive.checkAccount(email);
+    if (!check.ok) {
+      try {
+        window.google.accounts.oauth2.revoke(resp.access_token);
+      } catch (e) {}
+      clearDriveAuth();
+      drivePendingRef.current = null;
+      setDriveMsg({
+        type: 'error',
+        text: check.message
+      });
+      return;
+    }
+    const auth = {
+      accessToken: resp.access_token,
+      email: email,
+      expiresAt: Date.now() + (Number(resp.expires_in) || 3600) * 1000 - 60000
+    };
+    writeDriveAuth(auth);
+    setDriveAuth(auth);
+    const pending = drivePendingRef.current;
+    drivePendingRef.current = null;
+    if (pending === 'load') runDriveLoad(auth);else if (pending === 'save') runDriveSave(auth);else setDriveMsg({
+      type: 'ok',
+      text: email + ' 계정으로 로그인했습니다.'
+    });
+  };
+  const requestDriveLogin = action => {
+    const clientId = (driveCfg.clientId || '').trim();
+    if (!clientId) {
+      setDriveMsg({
+        type: 'error',
+        text: '먼저 Google OAuth 클라이언트 ID를 입력해 주세요.'
+      });
+      return;
+    }
+    const gis = window.google && window.google.accounts && window.google.accounts.oauth2;
+    if (!gis) {
+      setDriveMsg({
+        type: 'error',
+        text: 'Google 로그인 스크립트를 아직 불러오지 못했습니다. 잠시 후 다시 시도하거나 페이지를 새로고침해 주세요.'
+      });
+      return;
+    }
+    drivePendingRef.current = action || null;
+    setDriveLoggingIn(true);
+    setDriveMsg({
+      type: 'info',
+      text: 'Google 로그인 창에서 회사 계정(@fastfive.co.kr)을 선택해 주세요…'
+    });
+    try {
+      if (!driveTokenClientRef.current || driveTokenClientRef.current.__clientId !== clientId) {
+        const client = gis.initTokenClient({
+          client_id: clientId,
+          scope: FastFiveDrive.CFG.OAUTH_SCOPES,
+          callback: resp => handleDriveTokenResponse(resp),
+          error_callback: err => {
+            setDriveLoggingIn(false);
+            const reason = err && (err.message || err.type) || '';
+            setDriveMsg({
+              type: 'error',
+              text: 'Google 로그인을 완료하지 못했습니다.' + (reason ? ' (' + reason + ')' : '')
+            });
+          }
+        });
+        client.__clientId = clientId;
+        driveTokenClientRef.current = client;
+      }
+      driveTokenClientRef.current.requestAccessToken({
+        prompt: driveAuth ? '' : 'select_account'
+      });
+    } catch (err) {
+      setDriveLoggingIn(false);
+      setDriveMsg({
+        type: 'error',
+        text: 'Google 로그인을 시작하지 못했습니다: ' + driveErrorText(err)
+      });
+    }
+  };
+  const handleDriveLogin = () => requestDriveLogin(null);
+  const ensureDriveAuth = async action => {
+    if (driveAuth) {
+      const check = FastFiveDrive.checkAccount(driveAuth.email);
+      if (!check.ok) {
+        clearDriveAuth();
+        setDriveMsg({
+          type: 'error',
+          text: check.message
+        });
+        return;
+      }
+      if (driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
+        if (action === 'load') await runDriveLoad(driveAuth);else await runDriveSave(driveAuth);
+        return;
+      }
+      clearDriveAuth();
+    }
+    requestDriveLogin(action);
+  };
+  const handleDriveLoad = () => {
+    ensureDriveAuth('load');
+  };
+  const handleDriveSave = () => {
+    ensureDriveAuth('save');
+  };
+  const handleDriveLogout = () => {
+    const auth = driveAuth;
+    if (auth && auth.accessToken && window.google && window.google.accounts && window.google.accounts.oauth2 && window.google.accounts.oauth2.revoke) {
+      try {
+        window.google.accounts.oauth2.revoke(auth.accessToken);
+      } catch (e) {}
+    }
+    clearDriveAuth();
+    drivePendingRef.current = null;
+    setDriveMsg({
+      type: 'info',
+      text: '로그아웃했습니다. 다음 저장·불러오기 때 회사 계정으로 다시 로그인합니다.'
+    });
   };
   const totalA4Pages = 2 + enabledAlts.length * 2;
 
@@ -7785,10 +7928,10 @@ function App() {
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setViewMode('dashboard'),
     className: `px-4 py-1.5 text-sm font-bold rounded-lg transition-all ${viewMode === 'dashboard' ? 'bg-white shadow-sm text-fastfive-main' : 'text-slate-500 hover:text-slate-800'}`
-  }, "대시보드 뷰"), /*#__PURE__*/React.createElement("button", {
+  }, "\uB300\uC2DC\uBCF4\uB4DC \uBDF0"), /*#__PURE__*/React.createElement("button", {
     onClick: () => setViewMode('a4'),
     className: `px-4 py-1.5 text-sm font-bold rounded-lg transition-all ${viewMode === 'a4' ? 'bg-white shadow-sm text-fastfive-main' : 'text-slate-500 hover:text-slate-800'}`
-  }, "A4 제안서 뷰 (", totalA4Pages, "p)"))), /*#__PURE__*/React.createElement("div", {
+  }, "A4 \uC81C\uC548\uC11C \uBDF0 (", totalA4Pages, "p)"))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2"
   }, viewMode === 'dashboard' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("input", {
     type: "file",
@@ -7804,13 +7947,13 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "upload",
     size: 14
-  }), " Data 열기"), /*#__PURE__*/React.createElement("button", {
+  }), " Data \uC5F4\uAE30"), /*#__PURE__*/React.createElement("button", {
     onClick: handleExportJSON,
     className: "px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "download",
     size: 14
-  }), " Data 저장"), /*#__PURE__*/React.createElement("button", {
+  }), " Data \uC800\uC7A5"), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
       setDriveMsg(null);
       setShowDriveModal(true);
@@ -7819,31 +7962,31 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "cloud",
     size: 14
-  }), " 드라이브"), /*#__PURE__*/React.createElement("button", {
+  }), " \uB4DC\uB77C\uC774\uBE0C"), /*#__PURE__*/React.createElement("button", {
     onClick: handleGenerateExcel,
     className: "px-4 py-2 bg-[#107C41] text-white text-xs font-bold rounded-lg hover:bg-[#0B5A2F] flex items-center gap-1.5 shadow-sm"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "file-spreadsheet",
     size: 14
-  }), " 엑셀 다운로드"), /*#__PURE__*/React.createElement("button", {
+  }), " \uC5D1\uC140 \uB2E4\uC6B4\uB85C\uB4DC"), /*#__PURE__*/React.createElement("button", {
     onClick: handleGeneratePPTX,
     className: "px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 shadow-sm"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "presentation",
     size: 14
-  }), " PPT 제안서 생성")), viewMode === 'a4' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+  }), " PPT \uC81C\uC548\uC11C \uC0DD\uC131")), viewMode === 'a4' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
     onClick: () => logoInputRef.current.click(),
     className: "px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "image",
     size: 14
-  }), " 표지 로고 변경"), /*#__PURE__*/React.createElement("button", {
+  }), " \uD45C\uC9C0 \uB85C\uACE0 \uBCC0\uACBD"), /*#__PURE__*/React.createElement("button", {
     onClick: handlePrint,
     className: "px-5 py-2 bg-fastfive-main text-white text-sm font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 shadow-md"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "printer",
     size: 16
-  }), " 인쇄 및 PDF 저장"))))), viewMode === 'dashboard' && /*#__PURE__*/React.createElement("div", {
+  }), " \uC778\uC1C4 \uBC0F PDF \uC800\uC7A5"))))), viewMode === 'dashboard' && /*#__PURE__*/React.createElement("div", {
     className: "p-4 md:p-8 max-w-7xl mx-auto space-y-6"
   }, /*#__PURE__*/React.createElement("div", {
     className: "bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sticky top-[71px] z-40"
@@ -7851,7 +7994,7 @@ function App() {
     className: "flex flex-wrap items-center gap-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold text-slate-900 mr-1"
-  }, "파트별 입력"), DASH_PARTS.map(p => /*#__PURE__*/React.createElement("button", {
+  }, "\uD30C\uD2B8\uBCC4 \uC785\uB825"), DASH_PARTS.map(p => /*#__PURE__*/React.createElement("button", {
     key: p.key,
     type: "button",
     onClick: () => selectDashPart(p.key),
@@ -7860,19 +8003,19 @@ function App() {
     type: "button",
     onClick: () => selectDashPart('all'),
     className: `px-3 py-1.5 text-xs font-bold rounded-lg border transition-colors ${dashPart === 'all' ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'}`
-  }, "전체 보기"), /*#__PURE__*/React.createElement("span", {
+  }, "\uC804\uCCB4 \uBCF4\uAE30"), /*#__PURE__*/React.createElement("span", {
     className: "ml-auto inline-flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: goPrevDashPart,
     className: "px-2.5 py-1.5 text-xs font-bold rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-  }, "← 이전"), /*#__PURE__*/React.createElement("span", {
+  }, "\u2190 \uC774\uC804"), /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-500 tabular-nums min-w-[46px] text-center"
   }, dashPartLabel), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: goNextDashPart,
     className: "px-2.5 py-1.5 text-xs font-bold rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-  }, "다음 →")))), (dashPart === 'basic' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, "\uB2E4\uC74C \u2192")))), (dashPart === 'basic' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-100 pb-3"
@@ -7880,25 +8023,25 @@ function App() {
     className: "w-full"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] font-bold text-fastfive-main tracking-wider"
-  }, "COMMON SITE OVERVIEW · 전 대안 공통 대지 조건"), /*#__PURE__*/React.createElement("input", {
+  }, "COMMON SITE OVERVIEW \xB7 \uC804 \uB300\uC548 \uACF5\uD1B5 \uB300\uC9C0 \uC870\uAC74"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: projectTitle,
     onChange: e => setProjectTitle(e.target.value),
     className: "text-xl md:text-2xl font-extrabold text-slate-900 border-b border-transparent hover:border-slate-300 focus:border-fastfive-light focus:outline-none w-full mt-0.5",
-    placeholder: "프로젝트명을 입력하세요"
+    placeholder: "\uD504\uB85C\uC81D\uD2B8\uBA85\uC744 \uC785\uB825\uD558\uC138\uC694"
   })), /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-semibold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg shrink-0 tabular-nums"
-  }, "활성 대안: ", /*#__PURE__*/React.createElement("strong", {
+  }, "\uD65C\uC131 \uB300\uC548: ", /*#__PURE__*/React.createElement("strong", {
     className: "text-fastfive-main"
-  }, enabledAlts.length, "개"), " (", enabledAlts.map(a => a.code).join(', '), ")")), /*#__PURE__*/React.createElement("div", {
+  }, enabledAlts.length, "\uAC1C"), " (", enabledAlts.map(a => a.code).join(', '), ")")), /*#__PURE__*/React.createElement("div", {
     className: "rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center justify-between gap-2"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] font-bold text-fastfive-main tracking-wider"
-  }, "SITE LOOKUP · 주소로 대지정보 불러오기", /*#__PURE__*/React.createElement("span", {
+  }, "SITE LOOKUP \xB7 \uC8FC\uC18C\uB85C \uB300\uC9C0\uC815\uBCF4 \uBD88\uB7EC\uC624\uAE30", /*#__PURE__*/React.createElement("span", {
     className: "ml-2 font-medium text-slate-400 tracking-normal"
-  }, "도로명주소 + 국토교통부 토지정보")), /*#__PURE__*/React.createElement("button", {
+  }, "\uB3C4\uB85C\uBA85\uC8FC\uC18C + \uAD6D\uD1A0\uAD50\uD1B5\uBD80 \uD1A0\uC9C0\uC815\uBCF4")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => {
       setApiTest(null);
@@ -7908,7 +8051,7 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "settings",
     size: 12
-  }), "API 연결 설정", /*#__PURE__*/React.createElement("span", {
+  }), "API \uC5F0\uACB0 \uC124\uC815", /*#__PURE__*/React.createElement("span", {
     className: apiReady ? 'text-fastfive-main' : apiKeys.juso || apiKeys.vworld ? 'text-amber-600' : 'text-rose-500'
   }, apiReady ? '· 연결됨' : apiKeys.juso || apiKeys.vworld ? '· 일부 연결' : '· 키 필요'))), parcels.map((p, pidx) => /*#__PURE__*/React.createElement("div", {
     key: p.id,
@@ -7917,12 +8060,12 @@ function App() {
     className: "flex items-center justify-between gap-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-extrabold text-fastfive-main"
-  }, "필지 ", pidx + 1), /*#__PURE__*/React.createElement("button", {
+  }, "\uD544\uC9C0 ", pidx + 1), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => removeParcel(p.id),
     disabled: parcels.length <= 1,
     className: 'text-[11px] font-bold ' + (parcels.length <= 1 ? 'text-slate-300 cursor-not-allowed' : 'text-slate-400 hover:text-rose-600')
-  }, "삭제")), /*#__PURE__*/React.createElement("div", {
+  }, "\uC0AD\uC81C")), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-col sm:flex-row gap-2"
   }, /*#__PURE__*/React.createElement("input", {
     type: "text",
@@ -7936,7 +8079,7 @@ function App() {
         runParcelSearch(p.id);
       }
     },
-    placeholder: "주소 또는 지번 입력 (예: 역삼동 831-36 / 테헤란로 123)",
+    placeholder: "\uC8FC\uC18C \uB610\uB294 \uC9C0\uBC88 \uC785\uB825 (\uC608: \uC5ED\uC0BC\uB3D9 831-36 / \uD14C\uD5E4\uB780\uB85C 123)",
     className: "flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   }), /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -7958,19 +8101,19 @@ function App() {
     className: 'text-[11px] font-semibold px-2 py-1.5 rounded ' + (p.msg.type === 'error' ? 'bg-rose-50 text-rose-600' : p.msg.type === 'ok' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700')
   }, p.msg.text), (p.pnu || p.area > 0 || p.building) && /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-600 leading-relaxed flex flex-wrap items-center gap-x-2.5 gap-y-1"
-  }, p.area > 0 && /*#__PURE__*/React.createElement("span", null, "대지 ", /*#__PURE__*/React.createElement("b", {
+  }, p.area > 0 && /*#__PURE__*/React.createElement("span", null, "\uB300\uC9C0 ", /*#__PURE__*/React.createElement("b", {
     className: "text-slate-900 tabular-nums"
-  }, fmtSqm(p.area), "㎡"), " ", /*#__PURE__*/React.createElement("span", {
+  }, fmtSqm(p.area), "\u33A1"), " ", /*#__PURE__*/React.createElement("span", {
     className: "text-slate-400"
-  }, "(", formatNum2(p.area * SQM_TO_PYUNG), "평)")), p.zoning.length > 0 && /*#__PURE__*/React.createElement("span", null, "용도지역 ", /*#__PURE__*/React.createElement("b", {
+  }, "(", formatNum2(p.area * SQM_TO_PYUNG), "\uD3C9)")), p.zoning.length > 0 && /*#__PURE__*/React.createElement("span", null, "\uC6A9\uB3C4\uC9C0\uC5ED ", /*#__PURE__*/React.createElement("b", {
     className: "text-slate-900"
   }, p.zoning.join(' / '))), p.district.length > 0 && /*#__PURE__*/React.createElement("span", {
     className: "text-amber-700"
-  }, p.district.join(' / ')), p.jimok && /*#__PURE__*/React.createElement("span", null, "지목 ", p.jimok), p.price && /*#__PURE__*/React.createElement("span", null, "공시지가 ", Number(String(p.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR'), "원/㎡"), p.pnu && /*#__PURE__*/React.createElement("span", {
+  }, p.district.join(' / ')), p.jimok && /*#__PURE__*/React.createElement("span", null, "\uC9C0\uBAA9 ", p.jimok), p.price && /*#__PURE__*/React.createElement("span", null, "\uACF5\uC2DC\uC9C0\uAC00 ", Number(String(p.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR'), "\uC6D0/\u33A1"), p.pnu && /*#__PURE__*/React.createElement("span", {
     className: "text-slate-400"
   }, "PNU ", p.pnu), (p.pnu || p.area > 0) && /*#__PURE__*/React.createElement("span", {
     className: "inline-flex items-center gap-1 text-[10px] text-slate-400"
-  }, "면적 수정", /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uBA74\uC801 \uC218\uC815", /*#__PURE__*/React.createElement(NumberInput, {
     value: p.area,
     onChange: v => setParcelArea(p.id, v),
     isFloat: true,
@@ -7979,11 +8122,11 @@ function App() {
     className: "basis-full text-[11px] text-slate-700 bg-fastfive-bg/60 border border-fastfive-light/30 rounded px-2 py-1"
   }, /*#__PURE__*/React.createElement("b", {
     className: "text-fastfive-main"
-  }, "기존 건물 지상층 연면적"), " ", /*#__PURE__*/React.createElement("b", {
+  }, "\uAE30\uC874 \uAC74\uBB3C \uC9C0\uC0C1\uCE35 \uC5F0\uBA74\uC801"), " ", /*#__PURE__*/React.createElement("b", {
     className: "tabular-nums"
-  }, fmtSqm(p.building.aboveAreaSqm), "㎡"), " ", /*#__PURE__*/React.createElement("span", {
+  }, fmtSqm(p.building.aboveAreaSqm), "\u33A1"), " ", /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500"
-  }, "(", formatNum2(p.building.aboveAreaSqm * SQM_TO_PYUNG), "평)"))))), /*#__PURE__*/React.createElement("div", {
+  }, "(", formatNum2(p.building.aboveAreaSqm * SQM_TO_PYUNG), "\uD3C9)"))))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2"
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -7992,61 +8135,61 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "plus",
     size: 12
-  }), " 필지 추가"), parcels.some(p => p.area > 0) && /*#__PURE__*/React.createElement("span", {
+  }), " \uD544\uC9C0 \uCD94\uAC00"), parcels.some(p => p.area > 0) && /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-600 tabular-nums"
-  }, "합계 ", parcels.filter(p => p.area > 0).length, "필지 · 대지면적 ", fmtSqm(landAreaSqm), "㎡ (", formatNum2(landAreaPyung), "평)", parcels.some(p => p.building && p.building.found && p.building.aboveAreaSqm > 0) ? ' · 기존 건물 지상층 연면적 ' + fmtSqm(parcels.reduce((s, p) => s + (p.building && p.building.found ? Number(p.building.aboveAreaSqm) || 0 : 0), 0)) + '㎡' : ''), /*#__PURE__*/React.createElement("span", {
+  }, "\uD569\uACC4 ", parcels.filter(p => p.area > 0).length, "\uD544\uC9C0 \xB7 \uB300\uC9C0\uBA74\uC801 ", fmtSqm(landAreaSqm), "\u33A1 (", formatNum2(landAreaPyung), "\uD3C9)", parcels.some(p => p.building && p.building.found && p.building.aboveAreaSqm > 0) ? ' · 기존 건물 지상층 연면적 ' + fmtSqm(parcels.reduce((s, p) => s + (p.building && p.building.found ? Number(p.building.aboveAreaSqm) || 0 : 0), 0)) + '㎡' : ''), /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-400"
-  }, "필지를 추가하면 주소 조회값(대지면적·용도지역)이 합산되어 공통 대지 조건에 반영됩니다."))), (addrInfo || siteMapImg) && /*#__PURE__*/React.createElement("div", {
+  }, "\uD544\uC9C0\uB97C \uCD94\uAC00\uD558\uBA74 \uC8FC\uC18C \uC870\uD68C\uAC12(\uB300\uC9C0\uBA74\uC801\xB7\uC6A9\uB3C4\uC9C0\uC5ED)\uC774 \uD569\uC0B0\uB418\uC5B4 \uACF5\uD1B5 \uB300\uC9C0 \uC870\uAC74\uC5D0 \uBC18\uC601\uB429\uB2C8\uB2E4."))), (addrInfo || siteMapImg) && /*#__PURE__*/React.createElement("div", {
     className: "flex"
   }, /*#__PURE__*/React.createElement("div", {
     className: "w-full lg:w-[320px] rounded-2xl border border-slate-200 bg-white shadow-sm p-4"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] font-bold text-fastfive-main tracking-[0.08em] mb-2"
-  }, "SITE · 입지 정보"), /*#__PURE__*/React.createElement("div", {
+  }, "SITE \xB7 \uC785\uC9C0 \uC815\uBCF4"), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2"
   }, /*#__PURE__*/React.createElement("div", {
     className: "w-full"
   }, siteMapImg ? /*#__PURE__*/React.createElement("img", {
     src: siteMapImg,
-    alt: "위치도",
+    alt: "\uC704\uCE58\uB3C4",
     className: "w-full aspect-video object-cover rounded-md border border-slate-200"
   }) : /*#__PURE__*/React.createElement("div", {
     className: "w-full aspect-video rounded-md border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center text-[10px] text-slate-400"
-  }, "위치도 없음"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC704\uCE58\uB3C4 \uC5C6\uC74C"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-500 mt-1 text-center"
-  }, "위치도"))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC704\uCE58\uB3C4"))), /*#__PURE__*/React.createElement("div", {
     className: "text-[14px] font-bold text-slate-900 leading-[1.45] mt-2.5 min-h-[40px] break-keep"
   }, address || '주소 미입력'), /*#__PURE__*/React.createElement("div", {
     className: "border-t border-slate-200 mt-2.5 pt-2.5 grid grid-cols-2 gap-x-3 gap-y-2.5"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "대지면적"), /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uC9C0\uBA74\uC801"), /*#__PURE__*/React.createElement("div", {
     className: "text-[12px] font-bold text-slate-900 tabular-nums"
-  }, fmtSqm(landAreaSqm), "㎡ (", formatNum2(landAreaPyung), "평)")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  }, fmtSqm(landAreaSqm), "\u33A1 (", formatNum2(landAreaPyung), "\uD3C9)")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "용도지역"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC6A9\uB3C4\uC9C0\uC5ED"), /*#__PURE__*/React.createElement("div", {
     className: "text-[12px] font-bold text-slate-900 leading-snug break-keep"
   }, zoning && zoning.length ? zoning.join(', ') : '확인 필요')), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "지구단위"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC9C0\uAD6C\uB2E8\uC704"), /*#__PURE__*/React.createElement("div", {
     className: 'text-[12px] font-bold tabular-nums ' + (isDistrictPlan ? 'text-amber-700' : 'text-slate-700')
   }, isDistrictPlan ? districtPlanNote || '해당' : '미해당')), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "법정 건폐·용적"), /*#__PURE__*/React.createElement("div", {
+  }, "\uBC95\uC815 \uAC74\uD3D0\xB7\uC6A9\uC801"), /*#__PURE__*/React.createElement("div", {
     className: "text-[12px] font-bold text-slate-700 tabular-nums"
-  }, formatNum2(legalBcr), "% · ", formatNum2(legalFar), "%")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(legalBcr), "% \xB7 ", formatNum2(legalFar), "%")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "계획 건폐·용적 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uACC4\uD68D \uAC74\uD3D0\xB7\uC6A9\uC801 ", /*#__PURE__*/React.createElement("span", {
     className: "text-slate-400"
   }, "ALT ", currentAlt.code)), /*#__PURE__*/React.createElement("div", {
     className: "text-[12px] font-bold text-fastfive-main tabular-nums"
-  }, formatNum2(m.bcr), "% · ", formatNum2(m.far), "%")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(m.bcr), "% \xB7 ", formatNum2(m.far), "%")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500"
-  }, "공시지가"), /*#__PURE__*/React.createElement("div", {
+  }, "\uACF5\uC2DC\uC9C0\uAC00"), /*#__PURE__*/React.createElement("div", {
     className: "text-[12px] font-bold text-slate-900 tabular-nums"
   }, addrInfo && addrInfo.price ? Number(String(addrInfo.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR') + '원/㎡' : '-'))), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 mt-2 leading-relaxed"
-  }, "제안서 · 매각자료 입지 장표에 같은 값으로 들어갑니다", addrInfo ? ' · VWorld 조회값' : ''))), showDriveModal && /*#__PURE__*/React.createElement("div", {
+  }, "\uC81C\uC548\uC11C \xB7 \uB9E4\uAC01\uC790\uB8CC \uC785\uC9C0 \uC7A5\uD45C\uC5D0 \uAC19\uC740 \uAC12\uC73C\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4", addrInfo ? ' · VWorld 조회값' : ''))), showDriveModal && /*#__PURE__*/React.createElement("div", {
     className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
     onClick: () => setShowDriveModal(false)
   }, /*#__PURE__*/React.createElement("div", {
@@ -8057,9 +8200,9 @@ function App() {
     className: "flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-base font-extrabold text-slate-900"
-  }, "Google 드라이브 저장소"), /*#__PURE__*/React.createElement("div", {
+  }, "Google \uB4DC\uB77C\uC774\uBE0C \uC800\uC7A5\uC18C"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 mt-0.5"
-  }, "새 서버 없이 Google Apps Script 웹 앱을 통해 회사 Google 드라이브의 구(자치구) 폴더에 날짜·버전별 JSON 파일로 저장합니다.")), /*#__PURE__*/React.createElement("button", {
+  }, "\uD68C\uC0AC \uACC4\uC815(fastfive.co.kr)\uC73C\uB85C Google \uB85C\uADF8\uC778\uC744 \uD558\uACE0, \uD68C\uC0AC \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC758 \uAD6C(\uC790\uCE58\uAD6C) \uD3F4\uB354\uC5D0 \uB0A0\uC9DC\xB7\uBC84\uC804\uBCC4 JSON \uD30C\uC77C\uB85C \uC9C1\uC811 \uC800\uC7A5\uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     "data-testid": "drive-close",
     onClick: () => setShowDriveModal(false),
@@ -8073,36 +8216,50 @@ function App() {
     className: "space-y-1.5"
   }, /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-bold text-slate-700"
-  }, "웹 앱 주소 ", /*#__PURE__*/React.createElement("span", {
+  }, "Google OAuth \uD074\uB77C\uC774\uC5B8\uD2B8 ID ", /*#__PURE__*/React.createElement("span", {
     className: "font-normal text-slate-400"
-  }, "— Apps Script 배포 URL (…/exec)")), /*#__PURE__*/React.createElement("input", {
-    type: "url",
-    "data-testid": "drive-url",
-    value: driveCfg.url || '',
+  }, "\u2014 \uC6F9 \uC560\uD50C\uB9AC\uCF00\uC774\uC158 OAuth 2.0 \uD074\uB77C\uC774\uC5B8\uD2B8 ID")), /*#__PURE__*/React.createElement("input", {
+    type: "text",
+    "data-testid": "drive-client-id",
+    value: driveCfg.clientId || '',
     onChange: e => updateDriveCfg({
-      url: e.target.value
+      clientId: e.target.value
     }),
-    placeholder: "https://script.google.com/macros/s/…/exec",
-    className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-  })), /*#__PURE__*/React.createElement("div", {
-    className: "space-y-1.5"
-  }, /*#__PURE__*/React.createElement("label", {
-    className: "text-xs font-bold text-slate-700"
-  }, "액세스 토큰 ", /*#__PURE__*/React.createElement("span", {
-    className: "font-normal text-slate-400"
-  }, "— Apps Script 스크립트 속성 TOKEN 값")), /*#__PURE__*/React.createElement("input", {
-    type: "password",
-    "data-testid": "drive-token",
-    value: driveCfg.token || '',
-    onChange: e => updateDriveCfg({
-      token: e.target.value
-    }),
-    placeholder: "토큰",
+    placeholder: "1234567890-xxxxxxxx.apps.googleusercontent.com",
     autoComplete: "off",
+    spellCheck: false,
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 leading-relaxed"
-  }, "주소와 토큰은 이 브라우저에만 저장되며(다른 사람에게 전달되지 않음) 사이트에는 포함되지 않습니다.")), driveMsg && /*#__PURE__*/React.createElement("div", {
+  }, "\uD074\uB77C\uC774\uC5B8\uD2B8 ID\uB294 \uC774 \uBE0C\uB77C\uC6B0\uC800(localStorage)\uC5D0\uB9CC \uC800\uC7A5\uB418\uBA70 \uC0AC\uC774\uD2B8\uC5D0\uB294 \uD3EC\uD568\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. Google Cloud \uCF58\uC194\uC5D0\uC11C Drive API \uC0AC\uC6A9 \uC124\uC815, OAuth \uB3D9\uC758 \uD654\uBA74 ", /*#__PURE__*/React.createElement("b", null, "\uB0B4\uBD80(Internal)"), ", \uC2B9\uC778\uB41C \uC790\uBC14\uC2A4\uD06C\uB9BD\uD2B8 \uC6D0\uBCF8 ", /*#__PURE__*/React.createElement("code", null, "https://fastfive-vc.github.io"), " \uB97C \uB4F1\uB85D\uD574\uC57C \uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
+    className: "rounded-lg border border-slate-200 bg-slate-50 p-3"
+  }, driveAuth ? /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500"
+  }, "\uB85C\uADF8\uC778\uD55C \uACC4\uC815"), /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-email",
+    className: "text-xs font-bold text-slate-800 truncate"
+  }, driveAuth.email)), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-logout-btn",
+    onClick: handleDriveLogout,
+    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
+  }, "\uB85C\uADF8\uC544\uC6C3")) : /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500 leading-relaxed"
+  }, "\uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uB97C \uB204\uB974\uBA74 Google \uB85C\uADF8\uC778 \uCC3D\uC774 \uC5F4\uB9BD\uB2C8\uB2E4.", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-400"
+  }, "\uD68C\uC0AC \uACC4\uC815(@fastfive.co.kr)\uB9CC \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-login-btn",
+    disabled: driveLoggingIn || !!driveBusy,
+    onClick: handleDriveLogin,
+    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
+  }, driveLoggingIn ? '로그인 중…' : 'Google 로그인'))), driveMsg && /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-msg",
     className: `rounded-lg border p-2.5 text-[11px] font-semibold ${driveMsg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : driveMsg.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`
   }, driveMsg.text), /*#__PURE__*/React.createElement("div", {
@@ -8110,7 +8267,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",
     "data-testid": "drive-load-btn",
-    disabled: !!driveBusy,
+    disabled: !!driveBusy || driveLoggingIn,
     onClick: handleDriveLoad,
     className: "px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
   }, /*#__PURE__*/React.createElement(Icon, {
@@ -8119,7 +8276,7 @@ function App() {
   }), " ", driveBusy === 'load' ? '불러오는 중…' : '드라이브에서 불러오기'), /*#__PURE__*/React.createElement("button", {
     type: "button",
     "data-testid": "drive-save-btn",
-    disabled: !!driveBusy,
+    disabled: !!driveBusy || driveLoggingIn,
     onClick: handleDriveSave,
     className: "px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
   }, /*#__PURE__*/React.createElement(Icon, {
@@ -8127,7 +8284,7 @@ function App() {
     size: 14
   }), " ", driveBusy === 'save' ? '저장 중…' : '드라이브에 저장')), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 leading-relaxed space-y-1"
-  }, /*#__PURE__*/React.createElement("div", null, "현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 아래 그 구 폴더에 ", /*#__PURE__*/React.createElement("code", null, "<주소>_<YYMMDD>_v1.json"), " 파일로 저장합니다."), /*#__PURE__*/React.createElement("div", null, "같은 날 같은 주소를 다시 저장하면 기존 파일을 덮어쓰지 않고 ", /*#__PURE__*/React.createElement("b", null, "v1.1 → v1.2"), " 순으로 새 버전 파일을 만듭니다. 날짜가 바뀌면 그 날 v1부터 다시 시작합니다."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "드라이브에서 불러오기"), "는 현재 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽습니다(같은 주소 파일이 없으면 그 구 폴더의 가장 최근 파일)."), /*#__PURE__*/React.createElement("div", null, "현재 화면의 대지 조건과 ALT 4개가 저장 대상이며, API 키·위치도 이미지·규모도 입력은 이 브라우저에만 남습니다. 기존 ", /*#__PURE__*/React.createElement("b", null, "Data 저장"), "·", /*#__PURE__*/React.createElement("b", null, "Data 열기"), "(로컬 파일)도 그대로 쓸 수 있습니다."))))), showApiModal && /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uC8FC\uC18C\uC5D0\uC11C \uAD6C(\uC608: \uC1A1\uD30C\uAD6C)\uB97C \uBF51\uC544 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354 \uC544\uB798 \uADF8 \uAD6C \uD3F4\uB354\uC5D0 ", /*#__PURE__*/React.createElement("code", null, "<\uC8FC\uC18C>_<YYMMDD>_v1.json"), " \uD30C\uC77C\uB85C \uC800\uC7A5\uD569\uB2C8\uB2E4(\uC5C6\uB294 \uAD6C \uD3F4\uB354\uB294 \uC790\uB3D9 \uC0DD\uC131)."), /*#__PURE__*/React.createElement("div", null, "\uAC19\uC740 \uB0A0 \uAC19\uC740 \uC8FC\uC18C\uB97C \uB2E4\uC2DC \uC800\uC7A5\uD558\uBA74 \uAE30\uC874 \uD30C\uC77C\uC744 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uACE0 ", /*#__PURE__*/React.createElement("b", null, "v1.1 \u2192 v1.2"), " \uC21C\uC73C\uB85C \uC0C8 \uBC84\uC804 \uD30C\uC77C\uC744 \uB9CC\uB4ED\uB2C8\uB2E4. \uB0A0\uC9DC\uAC00 \uBC14\uB00C\uBA74 \uADF8 \uB0A0 v1\uBD80\uD130 \uB2E4\uC2DC \uC2DC\uC791\uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB4DC\uB77C\uC774\uBE0C\uC5D0\uC11C \uBD88\uB7EC\uC624\uAE30"), "\uB294 \uD604\uC7AC \uC8FC\uC18C\uC758 \uAD6C \uD3F4\uB354\uC5D0\uC11C \uAC19\uC740 \uC8FC\uC18C\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uB0A0\uC9DC\xB7\uAC00\uC7A5 \uB192\uC740 \uBC84\uC804 \uD30C\uC77C\uC744 \uC77D\uC2B5\uB2C8\uB2E4(\uAC19\uC740 \uC8FC\uC18C \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uADF8 \uAD6C \uD3F4\uB354\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uD30C\uC77C)."), /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uD654\uBA74\uC758 \uB300\uC9C0 \uC870\uAC74\uACFC ALT 4\uAC1C\uAC00 \uC800\uC7A5 \uB300\uC0C1\uC774\uBA70, API \uD0A4\xB7\uC704\uCE58\uB3C4 \uC774\uBBF8\uC9C0\xB7\uADDC\uBAA8\uB3C4 \uC785\uB825\uC740 \uC774 \uBE0C\uB77C\uC6B0\uC800\uC5D0\uB9CC \uB0A8\uC2B5\uB2C8\uB2E4. \uAE30\uC874 ", /*#__PURE__*/React.createElement("b", null, "Data \uC800\uC7A5"), "\xB7", /*#__PURE__*/React.createElement("b", null, "Data \uC5F4\uAE30"), "(\uB85C\uCEEC \uD30C\uC77C)\uB3C4 \uADF8\uB300\uB85C \uC4F8 \uC218 \uC788\uC2B5\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB85C\uADF8\uC778\uD55C \uD68C\uC0AC \uACC4\uC815\uC774 \uC800\uC7A5 \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC640 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354\uC5D0 \uC811\uADFC \uAD8C\uD55C\uC774 \uC788\uC5B4\uC57C"), " \uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uAC00 \uB429\uB2C8\uB2E4. \uAD8C\uD55C\uC774 \uC5C6\uC73C\uBA74 Drive API \uC624\uB958\uB85C \uC548\uB0B4\uB429\uB2C8\uB2E4."))))), showApiModal && /*#__PURE__*/React.createElement("div", {
     className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
     onClick: () => setShowApiModal(false)
   }, /*#__PURE__*/React.createElement("div", {
@@ -8137,9 +8294,9 @@ function App() {
     className: "flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-base font-extrabold text-slate-900"
-  }, "주소 자동조회 API 연결"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC8FC\uC18C \uC790\uB3D9\uC870\uD68C API \uC5F0\uACB0"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 mt-0.5"
-  }, "무료 인증키 2개(+선택 1개)를 한 번만 넣으면 이 브라우저에만 저장됩니다.")), /*#__PURE__*/React.createElement("button", {
+  }, "\uBB34\uB8CC \uC778\uC99D\uD0A4 2\uAC1C(+\uC120\uD0DD 1\uAC1C)\uB97C \uD55C \uBC88\uB9CC \uB123\uC73C\uBA74 \uC774 \uBE0C\uB77C\uC6B0\uC800\uC5D0\uB9CC \uC800\uC7A5\uB429\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => setShowApiModal(false),
     className: "text-slate-400 hover:text-slate-700 shrink-0"
@@ -8156,13 +8313,13 @@ function App() {
     className: "w-5 h-5 rounded-full bg-fastfive-main text-white text-[11px] font-bold flex items-center justify-center shrink-0"
   }, "1"), /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-bold text-slate-700"
-  }, "도로명주소 승인키 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uB3C4\uB85C\uBA85\uC8FC\uC18C \uC2B9\uC778\uD0A4 ", /*#__PURE__*/React.createElement("span", {
     className: "font-normal text-slate-400"
-  }, "— 주소 검색 · 지번 · PNU"))), /*#__PURE__*/React.createElement("input", {
+  }, "\u2014 \uC8FC\uC18C \uAC80\uC0C9 \xB7 \uC9C0\uBC88 \xB7 PNU"))), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: apiKeys.juso || '',
     onChange: e => handleApiKeyChange('juso', e.target.value),
-    placeholder: "승인키 (예: U01TX0…)",
+    placeholder: "\uC2B9\uC778\uD0A4 (\uC608: U01TX0\u2026)",
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 leading-relaxed"
@@ -8171,7 +8328,7 @@ function App() {
     target: "_blank",
     rel: "noreferrer",
     className: "text-fastfive-main underline"
-  }, "business.juso.go.kr"), " 로그인 → 주소정보 OpenAPI → ", /*#__PURE__*/React.createElement("b", null, "도로명주소 검색"), " 신청 → 승인키 복사")), /*#__PURE__*/React.createElement("div", {
+  }, "business.juso.go.kr"), " \uB85C\uADF8\uC778 \u2192 \uC8FC\uC18C\uC815\uBCF4 OpenAPI \u2192 ", /*#__PURE__*/React.createElement("b", null, "\uB3C4\uB85C\uBA85\uC8FC\uC18C \uAC80\uC0C9"), " \uC2E0\uCCAD \u2192 \uC2B9\uC778\uD0A4 \uBCF5\uC0AC")), /*#__PURE__*/React.createElement("div", {
     className: "space-y-1.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2"
@@ -8179,13 +8336,13 @@ function App() {
     className: "w-5 h-5 rounded-full bg-fastfive-main text-white text-[11px] font-bold flex items-center justify-center shrink-0"
   }, "2"), /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-bold text-slate-700"
-  }, "VWorld 인증키 ", /*#__PURE__*/React.createElement("span", {
+  }, "VWorld \uC778\uC99D\uD0A4 ", /*#__PURE__*/React.createElement("span", {
     className: "font-normal text-slate-400"
-  }, "— 대지면적 · 용도지역 · 지구단위"))), /*#__PURE__*/React.createElement("input", {
+  }, "\u2014 \uB300\uC9C0\uBA74\uC801 \xB7 \uC6A9\uB3C4\uC9C0\uC5ED \xB7 \uC9C0\uAD6C\uB2E8\uC704"))), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: apiKeys.vworld || '',
     onChange: e => handleApiKeyChange('vworld', e.target.value),
-    placeholder: "인증키 (영문·숫자 조합)",
+    placeholder: "\uC778\uC99D\uD0A4 (\uC601\uBB38\xB7\uC22B\uC790 \uC870\uD569)",
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 leading-relaxed"
@@ -8194,7 +8351,7 @@ function App() {
     target: "_blank",
     rel: "noreferrer",
     className: "text-fastfive-main underline"
-  }, "vworld.kr"), " 로그인 → 오픈API → 인증키 발급(무료) → 인증키 복사 · 활용 도메인은 비워두셔도 됩니다.")), /*#__PURE__*/React.createElement("div", {
+  }, "vworld.kr"), " \uB85C\uADF8\uC778 \u2192 \uC624\uD508API \u2192 \uC778\uC99D\uD0A4 \uBC1C\uAE09(\uBB34\uB8CC) \u2192 \uC778\uC99D\uD0A4 \uBCF5\uC0AC \xB7 \uD65C\uC6A9 \uB3C4\uBA54\uC778\uC740 \uBE44\uC6CC\uB450\uC154\uB3C4 \uB429\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
     className: "space-y-1.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2"
@@ -8202,13 +8359,13 @@ function App() {
     className: "w-5 h-5 rounded-full bg-fastfive-main text-white text-[11px] font-bold flex items-center justify-center shrink-0"
   }, "3"), /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-bold text-slate-700"
-  }, "건축물대장 인증키 (건축HUB) ", /*#__PURE__*/React.createElement("span", {
+  }, "\uAC74\uCD95\uBB3C\uB300\uC7A5 \uC778\uC99D\uD0A4 (\uAC74\uCD95HUB) ", /*#__PURE__*/React.createElement("span", {
     className: "font-normal text-slate-400"
-  }, "— 기존 건물 지상층 연면적"))), /*#__PURE__*/React.createElement("input", {
+  }, "\u2014 \uAE30\uC874 \uAC74\uBB3C \uC9C0\uC0C1\uCE35 \uC5F0\uBA74\uC801"))), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: apiKeys.bldg || '',
     onChange: e => handleApiKeyChange('bldg', e.target.value),
-    placeholder: "공공데이터포털 인증키 (선택)",
+    placeholder: "\uACF5\uACF5\uB370\uC774\uD130\uD3EC\uD138 \uC778\uC99D\uD0A4 (\uC120\uD0DD)",
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500 leading-relaxed"
@@ -8217,35 +8374,35 @@ function App() {
     target: "_blank",
     rel: "noreferrer",
     className: "text-fastfive-main underline"
-  }, "data.go.kr"), " 가입 → ", /*#__PURE__*/React.createElement("b", null, "건축HUB 건축물대장정보 서비스"), " 활용신청 → 인증키 복사. 비워두면 기존 건물 조회 없이 대지정보만 조회합니다.")), apiTest && /*#__PURE__*/React.createElement("div", {
+  }, "data.go.kr"), " \uAC00\uC785 \u2192 ", /*#__PURE__*/React.createElement("b", null, "\uAC74\uCD95HUB \uAC74\uCD95\uBB3C\uB300\uC7A5\uC815\uBCF4 \uC11C\uBE44\uC2A4"), " \uD65C\uC6A9\uC2E0\uCCAD \u2192 \uC778\uC99D\uD0A4 \uBCF5\uC0AC. \uBE44\uC6CC\uB450\uBA74 \uAE30\uC874 \uAC74\uBB3C \uC870\uD68C \uC5C6\uC774 \uB300\uC9C0\uC815\uBCF4\uB9CC \uC870\uD68C\uD569\uB2C8\uB2E4.")), apiTest && /*#__PURE__*/React.createElement("div", {
     className: "rounded-lg bg-slate-50 border border-slate-200 p-2.5 space-y-1 text-[11px] font-semibold"
   }, /*#__PURE__*/React.createElement("div", {
     className: apiTest.juso && apiTest.juso.ok ? 'text-emerald-700' : 'text-rose-600'
-  }, "도로명주소 · ", apiTest.juso ? apiTest.juso.text : '키를 입력해 주세요'), /*#__PURE__*/React.createElement("div", {
+  }, "\uB3C4\uB85C\uBA85\uC8FC\uC18C \xB7 ", apiTest.juso ? apiTest.juso.text : '키를 입력해 주세요'), /*#__PURE__*/React.createElement("div", {
     className: apiTest.vworld && apiTest.vworld.ok ? 'text-emerald-700' : 'text-rose-600'
-  }, "VWorld 토지정보 · ", apiTest.vworld ? apiTest.vworld.text : '키를 입력해 주세요'), apiTest.bldg && /*#__PURE__*/React.createElement("div", {
+  }, "VWorld \uD1A0\uC9C0\uC815\uBCF4 \xB7 ", apiTest.vworld ? apiTest.vworld.text : '키를 입력해 주세요'), apiTest.bldg && /*#__PURE__*/React.createElement("div", {
     className: apiTest.bldg.ok ? 'text-emerald-700' : 'text-rose-600'
-  }, "건축물대장 · ", apiTest.bldg.text)), /*#__PURE__*/React.createElement("div", {
+  }, "\uAC74\uCD95\uBB3C\uB300\uC7A5 \xB7 ", apiTest.bldg.text)), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-400 leading-relaxed"
-  }, "대지면적 공시지가는 국토교통부 토지특성정보 기준이며, 실제 인허가 조건과 다를 수 있습니다. 불러온 값은 입력칸에서 직접 수정할 수 있습니다."), EMBEDDED_SITE_API_KEYS.juso || EMBEDDED_SITE_API_KEYS.vworld ? /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uC9C0\uBA74\uC801 \uACF5\uC2DC\uC9C0\uAC00\uB294 \uAD6D\uD1A0\uAD50\uD1B5\uBD80 \uD1A0\uC9C0\uD2B9\uC131\uC815\uBCF4 \uAE30\uC900\uC774\uBA70, \uC2E4\uC81C \uC778\uD5C8\uAC00 \uC870\uAC74\uACFC \uB2E4\uB97C \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uBD88\uB7EC\uC628 \uAC12\uC740 \uC785\uB825\uCE78\uC5D0\uC11C \uC9C1\uC811 \uC218\uC815\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."), EMBEDDED_SITE_API_KEYS.juso || EMBEDDED_SITE_API_KEYS.vworld ? /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 leading-relaxed"
-  }, "이 파일에는 기본 키가 내장되어 있습니다. 파일 자체를 외부에 전달하실 때는 위 칸에서 키를 지우고 보내 주세요.") : null), /*#__PURE__*/React.createElement("div", {
+  }, "\uC774 \uD30C\uC77C\uC5D0\uB294 \uAE30\uBCF8 \uD0A4\uAC00 \uB0B4\uC7A5\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. \uD30C\uC77C \uC790\uCCB4\uB97C \uC678\uBD80\uC5D0 \uC804\uB2EC\uD558\uC2E4 \uB54C\uB294 \uC704 \uCE78\uC5D0\uC11C \uD0A4\uB97C \uC9C0\uC6B0\uACE0 \uBCF4\uB0B4 \uC8FC\uC138\uC694.") : null), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-100 bg-slate-50/60"
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: testSiteApis,
     className: "px-3 py-2 rounded-lg text-xs font-bold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100"
-  }, "연결 테스트"), /*#__PURE__*/React.createElement("button", {
+  }, "\uC5F0\uACB0 \uD14C\uC2A4\uD2B8"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: saveSiteApiKeys,
     className: "px-4 py-2 rounded-lg text-xs font-bold text-white bg-fastfive-main hover:bg-fastfive-light"
-  }, "저장하고 닫기")))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC800\uC7A5\uD558\uACE0 \uB2EB\uAE30")))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
   }, /*#__PURE__*/React.createElement("div", {
     className: "lg:col-span-4"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "대지 위치 (표지 및 제안서 반영)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uB300\uC9C0 \uC704\uCE58 (\uD45C\uC9C0 \uBC0F \uC81C\uC548\uC11C \uBC18\uC601)"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: address,
     onChange: e => setAddress(e.target.value),
@@ -8254,7 +8411,7 @@ function App() {
     className: "lg:col-span-3"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "대지면적 (㎡ / 약 ", formatNum2(landAreaPyung), "평)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uB300\uC9C0\uBA74\uC801 (\u33A1 / \uC57D ", formatNum2(landAreaPyung), "\uD3C9)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: landAreaSqm,
     onChange: setLandAreaSqm,
     isFloat: true,
@@ -8263,7 +8420,7 @@ function App() {
     className: "lg:col-span-5"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "용도 지역 (중복 선택 가능)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC6A9\uB3C4 \uC9C0\uC5ED (\uC911\uBCF5 \uC120\uD0DD \uAC00\uB2A5)"), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-1"
   }, [...ZONING_OPTIONS, ...zoning.filter(z => ZONING_OPTIONS.indexOf(z) < 0)].map(opt => /*#__PURE__*/React.createElement("label", {
     key: opt,
@@ -8281,7 +8438,7 @@ function App() {
     className: "sm:col-span-3 lg:col-span-2"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "법정 건폐율 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uBC95\uC815 \uAC74\uD3D0\uC728 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: legalBcr,
     onChange: setLegalBcr,
     isFloat: true,
@@ -8290,7 +8447,7 @@ function App() {
     className: "sm:col-span-3 lg:col-span-2"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "법정 용적률 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uBC95\uC815 \uC6A9\uC801\uB960 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: legalFar,
     onChange: setLegalFar,
     isFloat: true,
@@ -8304,11 +8461,11 @@ function App() {
     checked: isDistrictPlan,
     onChange: e => setIsDistrictPlan(e.target.checked),
     className: "w-4 h-4 text-fastfive-main rounded focus:ring-fastfive-main"
-  }), "지구단위계획구역 여부"), isDistrictPlan && /*#__PURE__*/React.createElement("input", {
+  }), "\uC9C0\uAD6C\uB2E8\uC704\uACC4\uD68D\uAD6C\uC5ED \uC5EC\uBD80"), isDistrictPlan && /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: districtPlanNote,
     onChange: e => setDistrictPlanNote(e.target.value),
-    placeholder: "지구단위계획 제한사항 기입 (예: 최고높이 20m 제한, 지정선 건축 등)",
+    placeholder: "\uC9C0\uAD6C\uB2E8\uC704\uACC4\uD68D \uC81C\uD55C\uC0AC\uD56D \uAE30\uC785 (\uC608: \uCD5C\uACE0\uB192\uC774 20m \uC81C\uD55C, \uC9C0\uC815\uC120 \uAC74\uCD95 \uB4F1)",
     className: "flex-1 px-3 py-1.5 bg-rose-50 border border-rose-200 rounded-lg text-xs focus:ring-2 focus:ring-rose-400 focus:outline-none"
   })))), /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200"
@@ -8318,19 +8475,19 @@ function App() {
     className: "flex-1"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] font-bold text-fastfive-main tracking-wider"
-  }, "SALE MEMORANDUM · 매각자료"), /*#__PURE__*/React.createElement("div", {
+  }, "SALE MEMORANDUM \xB7 \uB9E4\uAC01\uC790\uB8CC"), /*#__PURE__*/React.createElement("div", {
     className: "text-lg font-extrabold text-slate-900 mt-0.5"
-  }, saleMode === 'asset' ? '준공 건물 매각자료' : '개발 사업 매각자료', "를 매매금액만 넣어 출력합니다"), /*#__PURE__*/React.createElement("p", {
+  }, saleMode === 'asset' ? '준공 건물 매각자료' : '개발 사업 매각자료', "\uB97C \uB9E4\uB9E4\uAE08\uC561\uB9CC \uB123\uC5B4 \uCD9C\uB825\uD569\uB2C8\uB2E4"), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-slate-500 mt-1 leading-relaxed"
-  }, saleMode === 'asset' ? '준공 후 매각: 사업비·개발이익 대신 임대 수익과 매각가 중심으로 구성합니다.' : '토지 매입 후 사업비 투입: 사업비 구성과 개발이익까지 담아 사업 자체를 매각하는 자료입니다.', ' ', "건축 규모·임대수익은 지금 입력된 ", /*#__PURE__*/React.createElement("b", null, "ALT ", currentAlt.code), " 데이터를 그대로 씁니다."), /*#__PURE__*/React.createElement("div", {
+  }, saleMode === 'asset' ? '준공 후 매각: 사업비·개발이익 대신 임대 수익과 매각가 중심으로 구성합니다.' : '토지 매입 후 사업비 투입: 사업비 구성과 개발이익까지 담아 사업 자체를 매각하는 자료입니다.', ' ', "\uAC74\uCD95 \uADDC\uBAA8\xB7\uC784\uB300\uC218\uC775\uC740 \uC9C0\uAE08 \uC785\uB825\uB41C ", /*#__PURE__*/React.createElement("b", null, "ALT ", currentAlt.code), " \uB370\uC774\uD130\uB97C \uADF8\uB300\uB85C \uC501\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", {
     className: "flex bg-slate-100 p-1 rounded-xl border border-slate-200/60 mt-3 w-fit"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setSaleMode('asset'),
     className: `px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${saleMode === 'asset' ? 'bg-white shadow-sm text-fastfive-main' : 'text-slate-500 hover:text-slate-800'}`
-  }, "준공 후 매각"), /*#__PURE__*/React.createElement("button", {
+  }, "\uC900\uACF5 \uD6C4 \uB9E4\uAC01"), /*#__PURE__*/React.createElement("button", {
     onClick: () => setSaleMode('project'),
     className: `px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${saleMode === 'project' ? 'bg-white shadow-sm text-fastfive-main' : 'text-slate-500 hover:text-slate-800'}`
-  }, "토지 매입 · 사업비 투입"))), /*#__PURE__*/React.createElement("div", {
+  }, "\uD1A0\uC9C0 \uB9E4\uC785 \xB7 \uC0AC\uC5C5\uBE44 \uD22C\uC785"))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-end gap-2"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
@@ -8338,7 +8495,7 @@ function App() {
     type: "number",
     step: "0.0001",
     value: currentAlt.salePriceEuk ?? '',
-    placeholder: "직접 입력",
+    placeholder: "\uC9C1\uC811 \uC785\uB825",
     onChange: e => updateAlt(currentAlt.id, {
       salePriceEuk: e.target.value
     }),
@@ -8353,7 +8510,7 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "presentation",
     size: 14
-  }), " 매각자료 PPT 생성"))), /*#__PURE__*/React.createElement("div", {
+  }), " \uB9E4\uAC01\uC790\uB8CC PPT \uC0DD\uC131"))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 pt-4 border-t border-slate-100"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500"
@@ -8369,29 +8526,29 @@ function App() {
     className: "text-[11px] text-slate-400"
   }, saleMode === 'asset' ? `${m.primaryScenario.label} · NOI 기준 ${formatNum2(saleMemoNoiYield)}%` : '총투자비 ' + formatMoneyEuk(m.totalProjectCost))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500"
-  }, "대지 평단가"), /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uC9C0 \uD3C9\uB2E8\uAC00"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-slate-900 tabular-nums"
-  }, formatMoneyEuk(saleMemoPpLand), "/평"), /*#__PURE__*/React.createElement("div", {
+  }, formatMoneyEuk(saleMemoPpLand), "/\uD3C9"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-400"
-  }, "대지 ", formatNum2(m.landAreaPyung), "평")), /*#__PURE__*/React.createElement("div", null, saleMode === 'asset' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uC9C0 ", formatNum2(m.landAreaPyung), "\uD3C9")), /*#__PURE__*/React.createElement("div", null, saleMode === 'asset' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500"
-  }, "전용면적 평단가"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC804\uC6A9\uBA74\uC801 \uD3C9\uB2E8\uAC00"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-slate-900 tabular-nums"
   }, saleMemoPpExcl > 0 ? formatMoneyEuk(saleMemoPpExcl) + '/평' : '-'), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-400"
-  }, "전용 ", formatNum2(m.totalExclusiveAreaPyung), "평")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "\uC804\uC6A9 ", formatNum2(m.totalExclusiveAreaPyung), "\uD3C9")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500"
-  }, "개발이익 (매각가 − 총투자비)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uAC1C\uBC1C\uC774\uC775 (\uB9E4\uAC01\uAC00 \u2212 \uCD1D\uD22C\uC790\uBE44)"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-slate-900 tabular-nums"
   }, formatMoneyEuk(saleMemoProfit)), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-400"
-  }, "매각가 ", formatMoneyEuk(m.primaryScenario.salePrice))))), /*#__PURE__*/React.createElement("div", {
+  }, "\uB9E4\uAC01\uAC00 ", formatMoneyEuk(m.primaryScenario.salePrice))))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-end gap-3 mt-4 pt-4 border-t border-slate-100"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-500 self-center mr-1"
-  }, "매수자 실사 항목"), saleMode === 'asset' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+  }, "\uB9E4\uC218\uC790 \uC2E4\uC0AC \uD56D\uBAA9"), saleMode === 'asset' && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "임차인 수 (명)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uC784\uCC28\uC778 \uC218 (\uBA85)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "0",
     step: "1",
@@ -8403,7 +8560,7 @@ function App() {
     className: "w-24 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "보증금 합계 (억원)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uBCF4\uC99D\uAE08 \uD569\uACC4 (\uC5B5\uC6D0)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "0",
     step: "0.1",
@@ -8415,7 +8572,7 @@ function App() {
     className: "w-28 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "평균 잔여 임대기간 (개월)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uD3C9\uADE0 \uC794\uC5EC \uC784\uB300\uAE30\uAC04 (\uAC1C\uC6D4)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "0",
     step: "1",
@@ -8427,7 +8584,7 @@ function App() {
     className: "w-28 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   }))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "운영비율 (%)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uC6B4\uC601\uBE44\uC728 (%)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "0",
     max: "60",
@@ -8437,18 +8594,18 @@ function App() {
     className: "w-24 px-2 py-1.5 text-right text-xs font-bold text-fastfive-main border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   })), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 pb-2"
-  }, "연 임대수익 대비 운영비(관리·수선·재산세·보험) · NOI 수익률 계산에 사용")), /*#__PURE__*/React.createElement("div", {
+  }, "\uC5F0 \uC784\uB300\uC218\uC775 \uB300\uBE44 \uC6B4\uC601\uBE44(\uAD00\uB9AC\xB7\uC218\uC120\xB7\uC7AC\uC0B0\uC138\xB7\uBCF4\uD5D8) \xB7 NOI \uC218\uC775\uB960 \uACC4\uC0B0\uC5D0 \uC0AC\uC6A9")), /*#__PURE__*/React.createElement("div", {
     className: "mt-4 pt-3 border-t border-slate-100"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-500 mr-1"
-  }, "위치도"), /*#__PURE__*/React.createElement("label", {
+  }, "\uC704\uCE58\uB3C4"), /*#__PURE__*/React.createElement("label", {
     className: "inline-flex items-center gap-1.5 cursor-pointer px-3 py-2 bg-fastfive-bg text-fastfive-main text-[11px] font-bold rounded-lg hover:bg-fastfive-main/15 border border-fastfive-light/40"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "image",
     size: 14
-  }), " 위치도 이미지 업로드 (캡처한 지도)", /*#__PURE__*/React.createElement("input", {
+  }), " \uC704\uCE58\uB3C4 \uC774\uBBF8\uC9C0 \uC5C5\uB85C\uB4DC (\uCEA1\uCC98\uD55C \uC9C0\uB3C4)", /*#__PURE__*/React.createElement("input", {
     type: "file",
     accept: "image/*",
     className: "hidden",
@@ -8457,7 +8614,7 @@ function App() {
     className: "flex items-center gap-2"
   }, /*#__PURE__*/React.createElement("img", {
     src: siteMapImg,
-    alt: "위치도",
+    alt: "\uC704\uCE58\uB3C4",
     className: "h-12 w-20 object-cover rounded border border-slate-200"
   }), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
@@ -8467,13 +8624,13 @@ function App() {
       } catch (err) {}
     },
     className: "text-[11px] text-slate-400 hover:text-slate-600"
-  }, "지우기")), /*#__PURE__*/React.createElement("span", {
+  }, "\uC9C0\uC6B0\uAE30")), /*#__PURE__*/React.createElement("span", {
     className: "text-[10.5px] text-slate-400"
-  }, "지도는 따로 불러오지 않습니다 — 캡처한 지도 이미지를 넣으면 제안서·매각자료 입지 장표의 위치도에 그대로 들어갑니다."))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC9C0\uB3C4\uB294 \uB530\uB85C \uBD88\uB7EC\uC624\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 \u2014 \uCEA1\uCC98\uD55C \uC9C0\uB3C4 \uC774\uBBF8\uC9C0\uB97C \uB123\uC73C\uBA74 \uC81C\uC548\uC11C\xB7\uB9E4\uAC01\uC790\uB8CC \uC785\uC9C0 \uC7A5\uD45C\uC758 \uC704\uCE58\uB3C4\uC5D0 \uADF8\uB300\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4."))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2 mt-4 pt-4 border-t border-slate-100"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-500 mr-1"
-  }, "규모도 (도로 폭 대비 건물)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\uADDC\uBAA8\uB3C4 (\uB3C4\uB85C \uD3ED \uB300\uBE44 \uAC74\uBB3C)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     size: "sm",
     checked: massingEnabled,
     onChange: toggleMassingEnabled
@@ -8483,7 +8640,7 @@ function App() {
     className: 'flex flex-wrap items-end gap-3' + (massingEnabled ? '' : ' hidden')
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "전면 도로 폭 (m)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uC804\uBA74 \uB3C4\uB85C \uD3ED (m)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "1",
     step: "0.5",
@@ -8494,7 +8651,7 @@ function App() {
     key: side
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, MASS_ROAD_SIDE_NAMES[side], " 도로 폭 (m)"), /*#__PURE__*/React.createElement("input", {
+  }, MASS_ROAD_SIDE_NAMES[side], " \uB3C4\uB85C \uD3ED (m)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "1",
     step: "0.5",
@@ -8503,7 +8660,7 @@ function App() {
     className: "w-24 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   }))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "전면 길이 (m)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uC804\uBA74 \uAE38\uC774 (m)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "1",
     step: "0.5",
@@ -8512,7 +8669,7 @@ function App() {
     className: "w-24 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-bold text-slate-500 mb-1"
-  }, "층고 (m)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uCE35\uACE0 (m)"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "2",
     step: "0.1",
@@ -8521,11 +8678,11 @@ function App() {
     className: "w-20 px-2 py-1.5 text-right text-xs font-bold text-slate-800 border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:border-fastfive-light"
   })), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 pb-2"
-  }, "층별 깊이 = 각 층 바닥면적 ÷ 전면 길이 (2. 층별 현황 실시간 연동) · 장표에는 고정 각도(수평 35°·앙각 22°, 정투영) 한 컷으로 들어갑니다")), /*#__PURE__*/React.createElement("div", {
+  }, "\uCE35\uBCC4 \uAE4A\uC774 = \uAC01 \uCE35 \uBC14\uB2E5\uBA74\uC801 \xF7 \uC804\uBA74 \uAE38\uC774 (2. \uCE35\uBCC4 \uD604\uD669 \uC2E4\uC2DC\uAC04 \uC5F0\uB3D9) \xB7 \uC7A5\uD45C\uC5D0\uB294 \uACE0\uC815 \uAC01\uB3C4(\uC218\uD3C9 35\xB0\xB7\uC559\uAC01 22\xB0, \uC815\uD22C\uC601) \uD55C \uCEF7\uC73C\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4")), /*#__PURE__*/React.createElement("div", {
     className: 'flex flex-wrap items-center gap-2 mt-2' + (massingEnabled ? '' : ' hidden')
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-slate-500 mr-1"
-  }, "도로 접한 면"), MASS_ROAD_PRESETS.map(p => {
+  }, "\uB3C4\uB85C \uC811\uD55C \uBA74"), MASS_ROAD_PRESETS.map(p => {
     const on = p.sides.length === massingRoadSides.length && p.sides.every(s => massingRoadSides.indexOf(s) >= 0);
     return /*#__PURE__*/React.createElement("button", {
       key: p.key,
@@ -8548,7 +8705,7 @@ function App() {
     }), /*#__PURE__*/React.createElement("span", null, label));
   }), /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-400"
-  }, "on/off — 도로에 접한 면만 도로 띠를 그립니다 (최소 1면)")), /*#__PURE__*/React.createElement("div", {
+  }, "on/off \u2014 \uB3C4\uB85C\uC5D0 \uC811\uD55C \uBA74\uB9CC \uB3C4\uB85C \uB760\uB97C \uADF8\uB9BD\uB2C8\uB2E4 (\uCD5C\uC18C 1\uBA74)")), /*#__PURE__*/React.createElement("div", {
     className: 'mt-3 flex flex-col lg:flex-row gap-3 items-start' + (massingEnabled ? '' : ' hidden')
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex-1 min-w-0 w-full"
@@ -8563,17 +8720,17 @@ function App() {
     roadWidths: massingRoadWidths
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 mt-1"
-  }, "드래그로 회전 · 화면은 원근 투영, 장표에는 같은 축척의 정투영으로 다시 그립니다.")), /*#__PURE__*/React.createElement("div", {
+  }, "\uB4DC\uB798\uADF8\uB85C \uD68C\uC804 \xB7 \uD654\uBA74\uC740 \uC6D0\uADFC \uD22C\uC601, \uC7A5\uD45C\uC5D0\uB294 \uAC19\uC740 \uCD95\uCC99\uC758 \uC815\uD22C\uC601\uC73C\uB85C \uB2E4\uC2DC \uADF8\uB9BD\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
     className: "w-full lg:w-[218px] shrink-0 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5 text-[11px] leading-relaxed text-slate-600"
   }, /*#__PURE__*/React.createElement("div", {
     className: "font-bold text-slate-700 mb-1"
-  }, "현재 규모"), /*#__PURE__*/React.createElement("div", null, "건물 ", formatNum2(massingFront), " × ", formatNum2(m.buildingAreaSqm / Math.max(1, massingFront)), "m"), /*#__PURE__*/React.createElement("div", null, "높이 ", formatNum2(m.aboveCount * massingFloorH), "m ", /*#__PURE__*/React.createElement("span", {
+  }, "\uD604\uC7AC \uADDC\uBAA8"), /*#__PURE__*/React.createElement("div", null, "\uAC74\uBB3C ", formatNum2(massingFront), " \xD7 ", formatNum2(m.buildingAreaSqm / Math.max(1, massingFront)), "m"), /*#__PURE__*/React.createElement("div", null, "\uB192\uC774 ", formatNum2(m.aboveCount * massingFloorH), "m ", /*#__PURE__*/React.createElement("span", {
     className: "text-slate-400"
-  }, "(지상 ", m.aboveCount, "층 × ", formatNum2(massingFloorH), "m)")), /*#__PURE__*/React.createElement("div", null, "도로 ", formatNum2(massingRoad), "m 대비 ", /*#__PURE__*/React.createElement("b", {
+  }, "(\uC9C0\uC0C1 ", m.aboveCount, "\uCE35 \xD7 ", formatNum2(massingFloorH), "m)")), /*#__PURE__*/React.createElement("div", null, "\uB3C4\uB85C ", formatNum2(massingRoad), "m \uB300\uBE44 ", /*#__PURE__*/React.createElement("b", {
     className: "text-fastfive-main"
-  }, formatNum2(m.aboveCount * massingFloorH / Math.max(1, massingRoad)), "배")), /*#__PURE__*/React.createElement("div", null, "도로 접한 면 ", /*#__PURE__*/React.createElement("b", {
+  }, formatNum2(m.aboveCount * massingFloorH / Math.max(1, massingRoad)), "\uBC30")), /*#__PURE__*/React.createElement("div", null, "\uB3C4\uB85C \uC811\uD55C \uBA74 ", /*#__PURE__*/React.createElement("b", {
     className: "text-fastfive-main"
-  }, massingRoadSides.map(s => `${MASS_ROAD_SIDE_NAMES[s]} ${formatNum2(massingRoadWidths[s])}m`).join(' · ')), " (", massingRoadSides.length, "면)"))))), (dashPart === 'compare' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, massingRoadSides.map(s => `${MASS_ROAD_SIDE_NAMES[s]} ${formatNum2(massingRoadWidths[s])}m`).join(' · ')), " (", massingRoadSides.length, "\uBA74)"))))), (dashPart === 'compare' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
   }, altsWithMetrics.map(altItem => {
     const isSelected = altItem.id === currentAlt.id;
@@ -8590,7 +8747,7 @@ function App() {
       className: `px-2.5 py-0.5 rounded-md text-xs font-black tracking-wide ${isSelected ? 'bg-fastfive-main text-white' : altItem.enabled ? 'bg-fastfive-bg text-fastfive-main' : 'bg-slate-200 text-slate-500'}`
     }, altItem.code), altItem.usePurchase && /*#__PURE__*/React.createElement("span", {
       className: "px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800"
-    }, "매입포함")), /*#__PURE__*/React.createElement(ToggleSwitch, {
+    }, "\uB9E4\uC785\uD3EC\uD568")), /*#__PURE__*/React.createElement(ToggleSwitch, {
       size: "sm",
       checked: altItem.enabled,
       onChange: val => toggleAltEnabled(altItem.id, val)
@@ -8604,21 +8761,21 @@ function App() {
         title: e.target.value
       }),
       className: `w-full text-[13.5px] font-extrabold truncate bg-transparent border-b border-dashed border-slate-300 focus:border-fastfive-main focus:outline-none transition-colors pb-0.5 ${isSelected ? 'text-slate-900' : 'text-slate-700'}`,
-      placeholder: "대안 명칭 (직접 입력)",
-      title: "클릭하여 대안 명칭 수정"
+      placeholder: "\uB300\uC548 \uBA85\uCE6D (\uC9C1\uC811 \uC785\uB825)",
+      title: "\uD074\uB9AD\uD558\uC5EC \uB300\uC548 \uBA85\uCE6D \uC218\uC815"
     }))), /*#__PURE__*/React.createElement("div", {
       className: "pt-2.5 border-t border-slate-100 space-y-1 text-[11px] tabular-nums"
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex justify-between text-slate-500"
-    }, /*#__PURE__*/React.createElement("span", null, "사업기간 / 연면적"), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "\uC0AC\uC5C5\uAE30\uAC04 / \uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-800"
-    }, am.totalPeriodMonths, "개월 / ", formatNum2(am.totalGrossAreaPyung), "평")), /*#__PURE__*/React.createElement("div", {
+    }, am.totalPeriodMonths, "\uAC1C\uC6D4 / ", formatNum2(am.totalGrossAreaPyung), "\uD3C9")), /*#__PURE__*/React.createElement("div", {
       className: "flex justify-between text-slate-500"
-    }, /*#__PURE__*/React.createElement("span", null, "총 대출금"), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "\uCD1D \uB300\uCD9C\uAE08"), /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-800"
     }, formatMoneyEuk(am.totalLoanAmount))), /*#__PURE__*/React.createElement("div", {
       className: "flex justify-between text-fastfive-main"
-    }, /*#__PURE__*/React.createElement("span", null, "예상 매각가 (", formatNum2(am.primaryScenario.yieldRate), "%)"), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (", formatNum2(am.primaryScenario.yieldRate), "%)"), /*#__PURE__*/React.createElement("span", {
       className: "font-black"
     }, formatMoneyEuk(am.primaryScenario.salePrice)))));
   })), /*#__PURE__*/React.createElement("section", {
@@ -8631,9 +8788,9 @@ function App() {
     name: "columns",
     size: 18,
     className: "text-fastfive-main"
-  }), " 대안별(ALT) 사업성 종합 비교 장표 (제안서 02p 반영)"), /*#__PURE__*/React.createElement("span", {
+  }), " \uB300\uC548\uBCC4(ALT) \uC0AC\uC5C5\uC131 \uC885\uD569 \uBE44\uAD50 \uC7A5\uD45C (\uC81C\uC548\uC11C 02p \uBC18\uC601)"), /*#__PURE__*/React.createElement("span", {
     className: "text-xs text-slate-400"
-  }, "ON으로 설정된 대안만 자동 비교 및 제안서 출력됩니다.")), /*#__PURE__*/React.createElement("div", {
+  }, "ON\uC73C\uB85C \uC124\uC815\uB41C \uB300\uC548\uB9CC \uC790\uB3D9 \uBE44\uAD50 \uBC0F \uC81C\uC548\uC11C \uCD9C\uB825\uB429\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 xl:grid-cols-12 gap-6 items-center"
   }, /*#__PURE__*/React.createElement("div", {
     className: "xl:col-span-8 overflow-x-auto"
@@ -8643,7 +8800,7 @@ function App() {
     className: "bg-fastfive-main text-white"
   }, /*#__PURE__*/React.createElement("th", {
     className: "p-2.5 text-left border border-fastfive-main w-[26%]"
-  }, "비교 항목"), enabledAlts.map(a => /*#__PURE__*/React.createElement("th", {
+  }, "\uBE44\uAD50 \uD56D\uBAA9"), enabledAlts.map(a => /*#__PURE__*/React.createElement("th", {
     key: a.id,
     className: "p-2.5 text-right border border-fastfive-main"
   }, /*#__PURE__*/React.createElement("span", {
@@ -8654,101 +8811,101 @@ function App() {
     className: "divide-y divide-slate-200"
   }, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "전체 사업기간"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uCCB4 \uC0AC\uC5C5\uAE30\uAC04"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-bold text-slate-900"
-  }, "총 ", a.metrics.totalPeriodMonths, "개월", /*#__PURE__*/React.createElement("span", {
+  }, "\uCD1D ", a.metrics.totalPeriodMonths, "\uAC1C\uC6D4", /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] font-normal text-slate-500"
-  }, "(설계", a.metrics.periodDesign, "[철거", a.metrics.periodDemolition, "병행]·건축", a.metrics.periodConstruction, "·인테리어공사", a.metrics.periodInterior, ")")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "(\uC124\uACC4", a.metrics.periodDesign, "[\uCCA0\uAC70", a.metrics.periodDemolition, "\uBCD1\uD589]\xB7\uAC74\uCD95", a.metrics.periodConstruction, "\xB7\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC", a.metrics.periodInterior, ")")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "건축 규모 (층수)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uAC74\uCD95 \uADDC\uBAA8 (\uCE35\uC218)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-bold text-slate-900"
-  }, "지상 ", a.metrics.aboveCount, "층 / 지하 ", a.metrics.belowCount, "층", /*#__PURE__*/React.createElement("span", {
+  }, "\uC9C0\uC0C1 ", a.metrics.aboveCount, "\uCE35 / \uC9C0\uD558 ", a.metrics.belowCount, "\uCE35", /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] font-normal text-slate-500"
-  }, "전체 ", a.metrics.aboveCount + a.metrics.belowCount, "개층")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uCCB4 ", a.metrics.aboveCount + a.metrics.belowCount, "\uAC1C\uCE35")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "건폐율 / 용적률", /*#__PURE__*/React.createElement("span", {
+  }, "\uAC74\uD3D0\uC728 / \uC6A9\uC801\uB960", /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] font-normal text-slate-500"
-  }, "(법정 ", formatNum2(legalBcr), "% / ", formatNum2(legalFar), "%)")), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "(\uBC95\uC815 ", formatNum2(legalBcr), "% / ", formatNum2(legalFar), "%)")), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-semibold"
   }, formatNum2(a.metrics.bcr), "% / ", /*#__PURE__*/React.createElement("span", {
     className: "text-fastfive-main"
   }, formatNum2(a.metrics.far), "%")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "총 연면적 / 전용면적"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D \uC5F0\uBA74\uC801 / \uC804\uC6A9\uBA74\uC801"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right"
-  }, "연 ", formatNum2(a.metrics.totalGrossAreaPyung), "평 / ", /*#__PURE__*/React.createElement("span", {
+  }, "\uC5F0 ", formatNum2(a.metrics.totalGrossAreaPyung), "\uD3C9 / ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-900"
-  }, "전용 ", formatNum2(a.metrics.totalExclusiveAreaPyung), "평")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uC6A9 ", formatNum2(a.metrics.totalExclusiveAreaPyung), "\uD3C9")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "공사비 합계 (건축+인테리어공사)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uACF5\uC0AC\uBE44 \uD569\uACC4 (\uAC74\uCD95+\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-bold text-fastfive-main"
   }, formatMoneyEuk(a.metrics.pureConstructionCost), /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] text-slate-500 font-normal"
-  }, "(연면적 ", formatNum(a.metrics.units.pureConstruction), "원/평)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "(\uC5F0\uBA74\uC801 ", formatNum(a.metrics.units.pureConstruction), "\uC6D0/\uD3C9)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "총 사업비 합계 (전체)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D \uC0AC\uC5C5\uBE44 \uD569\uACC4 (\uC804\uCCB4)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-bold text-slate-900"
   }, formatMoneyEuk(a.metrics.totalProjectCost), a.usePurchase && /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] text-amber-700 font-semibold"
-  }, "(매입가 ", formatMoneyEuk(a.purchasePrice), " 포함)"), /*#__PURE__*/React.createElement("span", {
+  }, "(\uB9E4\uC785\uAC00 ", formatMoneyEuk(a.purchasePrice), " \uD3EC\uD568)"), /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] text-slate-500 font-normal"
-  }, "(연면적 ", formatNum(a.metrics.units.total), "원/평)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "(\uC5F0\uBA74\uC801 ", formatNum(a.metrics.units.total), "\uC6D0/\uD3C9)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "[총 대출금액, 월 이자]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-extrabold text-fastfive-main"
   }, "[", formatMoneyEuk(a.metrics.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
   }, formatMoneyEuk(a.metrics.totalMonthlyInterest)), "]", /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] font-semibold text-slate-500"
-  }, "기성안분 기간이자 ", formatMoneyEuk(a.metrics.totalPeriodInterest))))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uAE30\uC131\uC548\uBD84 \uAE30\uAC04\uC774\uC790 ", formatMoneyEuk(a.metrics.totalPeriodInterest))))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "[각 대출금액, 월 이자]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "[\uAC01 \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right text-[11px]"
-  }, /*#__PURE__*/React.createElement("div", null, "매입: [", formatMoneyEuk(a.metrics.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("div", null, "\uB9E4\uC785: [", formatMoneyEuk(a.metrics.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
   }, formatMoneyEuk(a.metrics.purchaseMonthlyInterest)), "]"), /*#__PURE__*/React.createElement("div", {
     className: "mt-0.5"
-  }, "공사: [", formatMoneyEuk(a.metrics.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+  }, "\uACF5\uC0AC: [", formatMoneyEuk(a.metrics.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
   }, formatMoneyEuk(a.metrics.constructionFullMonthlyInterest)), "]")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "목표 임대수익 (대표안)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uBAA9\uD45C \uC784\uB300\uC218\uC775 (\uB300\uD45C\uC548)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right font-bold text-slate-800"
-  }, "월 ", formatMoneyEuk(a.metrics.primaryScenario.monthly), /*#__PURE__*/React.createElement("span", {
+  }, "\uC6D4 ", formatMoneyEuk(a.metrics.primaryScenario.monthly), /*#__PURE__*/React.createElement("span", {
     className: "block text-[10px] text-slate-500 font-normal"
-  }, "(연 ", formatMoneyEuk(a.metrics.primaryScenario.annual), " · ", a.metrics.primaryScenario.shortLabel, ")")))), /*#__PURE__*/React.createElement("tr", {
+  }, "(\uC5F0 ", formatMoneyEuk(a.metrics.primaryScenario.annual), " \xB7 ", a.metrics.primaryScenario.shortLabel, ")")))), /*#__PURE__*/React.createElement("tr", {
     className: "bg-fastfive-bg font-bold text-fastfive-main"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5"
-  }, "총사업비 대비 수익률"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D\uC0AC\uC5C5\uBE44 \uB300\uBE44 \uC218\uC775\uB960"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right text-sm font-black"
   }, formatNum2(a.metrics.primaryScenario.yieldRate), "%"))), /*#__PURE__*/React.createElement("tr", {
     className: "bg-fastfive-bg font-bold text-fastfive-main"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5"
-  }, "예상 매각가 (Exit Value)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (Exit Value)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "p-2.5 text-right text-sm font-black"
   }, formatMoneyEuk(a.metrics.primaryScenario.salePrice)))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-2.5 font-bold bg-slate-50 text-slate-700"
-  }, "예상 개발이익 (매각가-사업비)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC608\uC0C1 \uAC1C\uBC1C\uC774\uC775 (\uB9E4\uAC01\uAC00-\uC0AC\uC5C5\uBE44)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: `p-2.5 text-right font-extrabold ${a.metrics.primaryScenario.devProfit >= 0 ? 'text-fastfive-main' : 'text-rose-600'}`
   }, formatMoneyEuk(a.metrics.primaryScenario.devProfit))))))), /*#__PURE__*/React.createElement("div", {
     className: "xl:col-span-4 bg-slate-50 p-4 rounded-xl border border-slate-200/80"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-xs font-bold text-slate-700 mb-2"
-  }, "대안별 총사업비 vs 예상 매각가 (억원)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uC548\uBCC4 \uCD1D\uC0AC\uC5C5\uBE44 vs \uC608\uC0C1 \uB9E4\uAC01\uAC00 (\uC5B5\uC6D0)"), /*#__PURE__*/React.createElement("div", {
     className: "h-56 w-full"
   }, BarChart && /*#__PURE__*/React.createElement(ResponsiveContainer, {
     width: "100%",
@@ -8783,12 +8940,12 @@ function App() {
     }
   }), /*#__PURE__*/React.createElement(Bar, {
     dataKey: "totalCostEuk",
-    name: "총 사업비 (억)",
+    name: "\uCD1D \uC0AC\uC5C5\uBE44 (\uC5B5)",
     fill: "#94A3B8",
     radius: [4, 4, 0, 0]
   }), /*#__PURE__*/React.createElement(Bar, {
     dataKey: "salePriceEuk",
-    name: "예상 매각가 (억)",
+    name: "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (\uC5B5)",
     fill: "#10543D",
     radius: [4, 4, 0, 0]
   })))))))), (dashPart === 'arch' || dashPart === 'floor' || dashPart === 'cost' || dashPart === 'rev' || dashPart === 'all') && /*#__PURE__*/React.createElement("div", {
@@ -8797,26 +8954,26 @@ function App() {
     className: "flex-1 flex flex-col sm:flex-row sm:items-center gap-3"
   }, /*#__PURE__*/React.createElement("span", {
     className: "inline-block px-3 py-1 bg-white text-fastfive-main rounded-lg text-sm font-black shrink-0 w-fit"
-  }, currentAlt.code, " 상세 편집"), /*#__PURE__*/React.createElement("input", {
+  }, currentAlt.code, " \uC0C1\uC138 \uD3B8\uC9D1"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: currentAlt.title,
     onChange: e => updateAlt(currentAlt.id, {
       title: e.target.value
     }),
     className: "bg-white/10 text-white placeholder-white/60 border border-white/25 rounded-lg px-3 py-1.5 text-base font-bold focus:outline-none focus:bg-white/20 w-full max-w-md",
-    placeholder: "대안 명칭 기재 (예: 신축 개발안)"
+    placeholder: "\uB300\uC548 \uBA85\uCE6D \uAE30\uC7AC (\uC608: \uC2E0\uCD95 \uAC1C\uBC1C\uC548)"
   })), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2 text-xs"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-emerald-200 font-semibold mr-1"
-  }, "다른 대안 복사:"), alts.filter(a => a.id !== currentAlt.id).map(other => /*#__PURE__*/React.createElement("button", {
+  }, "\uB2E4\uB978 \uB300\uC548 \uBCF5\uC0AC:"), alts.filter(a => a.id !== currentAlt.id).map(other => /*#__PURE__*/React.createElement("button", {
     key: other.id,
     type: "button",
     onClick: () => {
       if (confirm(`${other.code}(${other.title})의 층별현황·사업비·수익 데이터를 ${currentAlt.code}에 덮어쓰시겠습니까?`)) copyFromAlt(other.id, currentAlt.id);
     },
     className: "px-2.5 py-1.5 bg-white/15 hover:bg-white/25 text-white font-bold rounded-lg transition-colors"
-  }, other.code, " 불러오기")))), (dashPart === 'arch' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, other.code, " \uBD88\uB7EC\uC624\uAE30")))), (dashPart === 'arch' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "text-base font-bold text-slate-900 flex items-center gap-2 border-b border-slate-100 pb-3"
@@ -8824,11 +8981,11 @@ function App() {
     name: "building-2",
     size: 18,
     className: "text-fastfive-main"
-  }), " 1. [", currentAlt.code, "] 건축규모 및 설비 개요"), /*#__PURE__*/React.createElement("div", {
+  }), " 1. [", currentAlt.code, "] \uAC74\uCD95\uADDC\uBAA8 \uBC0F \uC124\uBE44 \uAC1C\uC694"), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-3"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "건축면적 (㎡ / 약 ", formatNum2(m.buildingAreaPyung), "평)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uAC74\uCD95\uBA74\uC801 (\u33A1 / \uC57D ", formatNum2(m.buildingAreaPyung), "\uD3C9)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.buildingAreaSqm,
     onChange: v => updateAlt(currentAlt.id, {
       buildingAreaSqm: v
@@ -8837,7 +8994,7 @@ function App() {
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-bold text-slate-900 focus:ring-2 focus:ring-fastfive-light focus:outline-none"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "건폐율 / 용적률 (법정 ", formatNum2(legalBcr), "% / ", formatNum2(legalFar), "%)"), /*#__PURE__*/React.createElement("input", {
+  }, "\uAC74\uD3D0\uC728 / \uC6A9\uC801\uB960 (\uBC95\uC815 ", formatNum2(legalBcr), "% / ", formatNum2(legalFar), "%)"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: `${formatNum2(m.bcr)}% / ${formatNum2(m.far)}%`,
     readOnly: true,
@@ -8846,7 +9003,7 @@ function App() {
     className: "grid grid-cols-2 gap-3 pt-1"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "주차대수 (계획 / 법정)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC8FC\uCC28\uB300\uC218 (\uACC4\uD68D / \uBC95\uC815)"), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-1"
   }, /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.parkingPlanned,
@@ -8862,7 +9019,7 @@ function App() {
     className: "w-full px-2 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-center"
   }))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "승강기 대수"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC2B9\uAC15\uAE30 \uB300\uC218"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.elevatorCount,
     onChange: v => updateAlt(currentAlt.id, {
       elevatorCount: v
@@ -8878,13 +9035,13 @@ function App() {
     name: "calendar-clock",
     size: 18,
     className: "text-fastfive-main"
-  }), " 1-2. [", currentAlt.code, "] 사업기간 계획 (개월)"), /*#__PURE__*/React.createElement("span", {
+  }), " 1-2. [", currentAlt.code, "] \uC0AC\uC5C5\uAE30\uAC04 \uACC4\uD68D (\uAC1C\uC6D4)"), /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold text-fastfive-main bg-fastfive-bg px-3 py-1 rounded-lg tabular-nums"
-  }, "전체 합산: ", m.totalPeriodMonths, "개월")), /*#__PURE__*/React.createElement("div", {
+  }, "\uC804\uCCB4 \uD569\uC0B0: ", m.totalPeriodMonths, "\uAC1C\uC6D4")), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-3"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-500 mb-1"
-  }, "철거 (개월 · 설계 병행/합산제외)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uCCA0\uAC70 (\uAC1C\uC6D4 \xB7 \uC124\uACC4 \uBCD1\uD589/\uD569\uC0B0\uC81C\uC678)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.periodDemolition,
     onChange: v => updateAlt(currentAlt.id, {
       periodDemolition: v
@@ -8892,7 +9049,7 @@ function App() {
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-right font-semibold text-slate-600"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "설계 (개월)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC124\uACC4 (\uAC1C\uC6D4)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.periodDesign,
     onChange: v => updateAlt(currentAlt.id, {
       periodDesign: v
@@ -8900,7 +9057,7 @@ function App() {
     className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-right font-bold"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "건축공사 (개월 · 기성안분 기준)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uAC74\uCD95\uACF5\uC0AC (\uAC1C\uC6D4 \xB7 \uAE30\uC131\uC548\uBD84 \uAE30\uC900)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.periodConstruction,
     onChange: v => updateAlt(currentAlt.id, {
       periodConstruction: v
@@ -8908,7 +9065,7 @@ function App() {
     className: "w-full px-3 py-2 bg-fastfive-bg/40 border border-fastfive-light/40 rounded-lg text-sm text-right font-bold text-fastfive-main"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "인테리어공사 (개월)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC (\uAC1C\uC6D4)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.periodInterior,
     onChange: v => updateAlt(currentAlt.id, {
       periodInterior: v
@@ -8918,11 +9075,11 @@ function App() {
     className: "bg-slate-800 text-white px-4 py-2.5 rounded-xl flex justify-between items-center text-xs tabular-nums"
   }, /*#__PURE__*/React.createElement("span", {
     className: "font-semibold text-slate-300"
-  }, "전체 사업기간 합계 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uC804\uCCB4 \uC0AC\uC5C5\uAE30\uAC04 \uD569\uACC4 ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10.5px] text-slate-400 font-normal"
-  }, "(설계+건축+인테리어)")), /*#__PURE__*/React.createElement("span", {
+  }, "(\uC124\uACC4+\uAC74\uCD95+\uC778\uD14C\uB9AC\uC5B4)")), /*#__PURE__*/React.createElement("span", {
     className: "font-black text-sm text-emerald-300"
-  }, m.totalPeriodMonths, " 개월 (약 ", (m.totalPeriodMonths / 12).toFixed(1), "년)")))), (dashPart === 'floor' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, m.totalPeriodMonths, " \uAC1C\uC6D4 (\uC57D ", (m.totalPeriodMonths / 12).toFixed(1), "\uB144)")))), (dashPart === 'floor' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between border-b border-slate-100 pb-3"
@@ -8932,36 +9089,36 @@ function App() {
     name: "layers",
     size: 18,
     className: "text-fastfive-main"
-  }), " 2. [", currentAlt.code, "] 층별 현황"), /*#__PURE__*/React.createElement("button", {
+  }), " 2. [", currentAlt.code, "] \uCE35\uBCC4 \uD604\uD669"), /*#__PURE__*/React.createElement("button", {
     onClick: addFloorToCurrent,
     className: "text-xs px-3 py-1.5 bg-fastfive-bg text-fastfive-main font-bold rounded-lg hover:bg-fastfive-main/15 transition-colors"
-  }, "+ 층 추가")), /*#__PURE__*/React.createElement("div", {
+  }, "+ \uCE35 \uCD94\uAC00")), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 sm:grid-cols-3 gap-2"
   }, /*#__PURE__*/React.createElement("div", {
     className: "rounded-xl border border-fastfive-light/40 bg-fastfive-bg/50 px-3 py-2.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-bold text-slate-500"
-  }, "건축 규모 (전체 층수)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uAC74\uCD95 \uADDC\uBAA8 (\uC804\uCCB4 \uCE35\uC218)"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-fastfive-main tabular-nums"
-  }, "지하 ", m.belowCount, "층 / 지상 ", m.aboveCount, "층"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC9C0\uD558 ", m.belowCount, "\uCE35 / \uC9C0\uC0C1 ", m.aboveCount, "\uCE35"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500 tabular-nums"
-  }, "전체 ", m.aboveCount + m.belowCount, "개층")), /*#__PURE__*/React.createElement("div", {
+  }, "\uC804\uCCB4 ", m.aboveCount + m.belowCount, "\uAC1C\uCE35")), /*#__PURE__*/React.createElement("div", {
     className: "rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-bold text-slate-500"
-  }, "연면적 합계"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC5F0\uBA74\uC801 \uD569\uACC4"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-slate-900 tabular-nums"
-  }, formatNum2(m.totalGrossAreaSqm), "㎡"), /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(m.totalGrossAreaSqm), "\u33A1"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500 tabular-nums"
-  }, formatNum2(m.totalGrossAreaPyung), "평")), /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(m.totalGrossAreaPyung), "\uD3C9")), /*#__PURE__*/React.createElement("div", {
     className: "rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-bold text-slate-500"
-  }, "전용면적 합계 · 전용률"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC804\uC6A9\uBA74\uC801 \uD569\uACC4 \xB7 \uC804\uC6A9\uB960"), /*#__PURE__*/React.createElement("div", {
     className: "text-sm font-extrabold text-slate-900 tabular-nums"
-  }, formatNum2(m.totalExclusiveAreaSqm), "㎡"), /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(m.totalExclusiveAreaSqm), "\u33A1"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] text-slate-500 tabular-nums"
-  }, formatNum2(m.totalExclusiveAreaPyung), "평 · 전용률 ", formatNum2(m.exclusiveRatio), "%"))), /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(m.totalExclusiveAreaPyung), "\uD3C9 \xB7 \uC804\uC6A9\uB960 ", formatNum2(m.exclusiveRatio), "%"))), /*#__PURE__*/React.createElement("div", {
     className: "space-y-3 max-h-[420px] overflow-y-auto pr-1"
   }, currentAlt.floors.map(floor => /*#__PURE__*/React.createElement("div", {
     key: floor.id,
@@ -8986,62 +9143,62 @@ function App() {
     checked: !!floor.excludeFromFar,
     onChange: e => updateCurrentFloor(floor.id, 'excludeFromFar', e.target.checked),
     className: "w-3.5 h-3.5 accent-fastfive-main rounded cursor-pointer"
-  }), /*#__PURE__*/React.createElement("span", null, "용적률 제외"))), /*#__PURE__*/React.createElement("div", {
+  }), /*#__PURE__*/React.createElement("span", null, "\uC6A9\uC801\uB960 \uC81C\uC678"))), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-1.5 shrink-0"
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => duplicateFloorInCurrent(floor.id),
-    title: "이 층의 면적·용도 그대로 새 층 복사 추가",
+    title: "\uC774 \uCE35\uC758 \uBA74\uC801\xB7\uC6A9\uB3C4 \uADF8\uB300\uB85C \uC0C8 \uCE35 \uBCF5\uC0AC \uCD94\uAC00",
     className: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-fastfive-main bg-white border border-fastfive-main/30 rounded hover:bg-fastfive-bg transition-colors"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "copy",
     size: 11
-  }), " 복사"), /*#__PURE__*/React.createElement("button", {
+  }), " \uBCF5\uC0AC"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => removeFloorFromCurrent(floor.id),
     className: "text-xs text-red-400 hover:text-red-600 font-medium px-1"
-  }, "삭제"))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC0AD\uC81C"))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-2 text-xs"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 text-[11px] block mb-0.5"
-  }, "바닥면적(㎡)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uBC14\uB2E5\uBA74\uC801(\u33A1)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: floor.areaSqm,
     onChange: val => updateCurrentFloor(floor.id, 'areaSqm', val),
     isFloat: true,
     className: "w-full px-2 py-1 bg-white border border-slate-200 rounded text-right font-medium"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-semibold text-slate-500 text-right mt-0.5 tabular-nums"
-  }, "약 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uC57D ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-700"
-  }, formatNum2((Number(floor.areaSqm) || 0) * SQM_TO_PYUNG)), " 평")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, formatNum2((Number(floor.areaSqm) || 0) * SQM_TO_PYUNG)), " \uD3C9")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 text-[11px] block mb-0.5"
-  }, "전용면적(㎡)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC804\uC6A9\uBA74\uC801(\u33A1)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: floor.exclusiveAreaSqm,
     onChange: val => updateCurrentFloor(floor.id, 'exclusiveAreaSqm', val),
     isFloat: true,
     className: "w-full px-2 py-1 bg-white border border-slate-200 rounded text-right font-medium"
   }), /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-semibold text-fastfive-main/80 text-right mt-0.5 tabular-nums"
-  }, "약 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uC57D ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-fastfive-main"
-  }, formatNum2((Number(floor.exclusiveAreaSqm) || 0) * SQM_TO_PYUNG)), " 평"))), /*#__PURE__*/React.createElement("div", {
+  }, formatNum2((Number(floor.exclusiveAreaSqm) || 0) * SQM_TO_PYUNG)), " \uD3C9"))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-2 text-xs pt-0.5"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 text-[11px] block mb-0.5"
-  }, "용도"), /*#__PURE__*/React.createElement("input", {
+  }, "\uC6A9\uB3C4"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: floor.usage || '',
     onChange: e => updateCurrentFloor(floor.id, 'usage', e.target.value),
     className: "w-full px-2 py-1 bg-white border border-slate-200 rounded text-[11px]",
-    placeholder: "예: 근린생활시설"
+    placeholder: "\uC608: \uADFC\uB9B0\uC0DD\uD65C\uC2DC\uC124"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 text-[11px] block mb-0.5"
-  }, "비고"), /*#__PURE__*/React.createElement("input", {
+  }, "\uBE44\uACE0"), /*#__PURE__*/React.createElement("input", {
     type: "text",
     value: floor.note || '',
     onChange: e => updateCurrentFloor(floor.id, 'note', e.target.value),
     className: "w-full px-2 py-1 bg-white border border-slate-200 rounded text-[11px]",
-    placeholder: "특이사항 입력"
+    placeholder: "\uD2B9\uC774\uC0AC\uD56D \uC785\uB825"
   })))))))), (dashPart === 'cost' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
   }, /*#__PURE__*/React.createElement("h2", {
@@ -9050,7 +9207,7 @@ function App() {
     name: "hammer",
     size: 18,
     className: "text-fastfive-main"
-  }), " 3. [", currentAlt.code, "] 사업비 및 자금조달 산정"), /*#__PURE__*/React.createElement("div", {
+  }), " 3. [", currentAlt.code, "] \uC0AC\uC5C5\uBE44 \uBC0F \uC790\uAE08\uC870\uB2EC \uC0B0\uC815"), /*#__PURE__*/React.createElement("div", {
     className: "space-y-3"
   }, /*#__PURE__*/React.createElement("div", {
     className: `p-3.5 rounded-xl border-2 transition-all ${currentAlt.usePurchase ? 'border-fastfive-main bg-fastfive-main/5' : 'border-slate-200 bg-slate-100/70 opacity-75'}`
@@ -9058,7 +9215,7 @@ function App() {
     className: "flex items-center justify-between gap-2 mb-1.5"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: `text-xs font-extrabold ${currentAlt.usePurchase ? 'text-fastfive-main' : 'text-slate-600'}`
-  }, "부동산 매입가 (토지 · 기존건물 매입비)"), /*#__PURE__*/React.createElement("span", {
+  }, "\uBD80\uB3D9\uC0B0 \uB9E4\uC785\uAC00 (\uD1A0\uC9C0 \xB7 \uAE30\uC874\uAC74\uBB3C \uB9E4\uC785\uBE44)"), /*#__PURE__*/React.createElement("span", {
     className: "block text-[10.5px] text-slate-500 mt-0.5 tabular-nums"
   }, currentAlt.usePurchase ? `ON: 총 사업비·매입대출에 반영 (대지 평당 ${formatNum(m.units.purchase)}원)` : 'OFF: 기존 보유 부지 가정 (매입가·매입대출 미반영)')), /*#__PURE__*/React.createElement(ToggleSwitch, {
     checked: !!currentAlt.usePurchase,
@@ -9076,9 +9233,9 @@ function App() {
     className: "p-3 rounded-xl bg-slate-50 border border-slate-200"
   }, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "기존 건물 지상층 면적 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uAE30\uC874 \uAC74\uBB3C \uC9C0\uC0C1\uCE35 \uBA74\uC801 ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-normal text-slate-400"
-  }, "— 철거비 자동 계산 기준 · 전 대안 공통")), /*#__PURE__*/React.createElement("div", {
+  }, "\u2014 \uCCA0\uAC70\uBE44 \uC790\uB3D9 \uACC4\uC0B0 \uAE30\uC900 \xB7 \uC804 \uB300\uC548 \uACF5\uD1B5")), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2"
   }, /*#__PURE__*/React.createElement(NumberInput, {
     value: existingBldgAboveSqm,
@@ -9087,32 +9244,32 @@ function App() {
     className: "w-40 px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-right tabular-nums"
   }), /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-semibold text-slate-600 tabular-nums"
-  }, "㎡ · ", formatNum2(existingBldgAboveSqm * SQM_TO_PYUNG), "평"), /*#__PURE__*/React.createElement("span", {
+  }, "\u33A1 \xB7 ", formatNum2(existingBldgAboveSqm * SQM_TO_PYUNG), "\uD3C9"), /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-400"
-  }, "필지 주소 조회(건축물대장) 시 자동 입력 · 필요하면 직접 수정"))), /*#__PURE__*/React.createElement("div", {
+  }, "\uD544\uC9C0 \uC8FC\uC18C \uC870\uD68C(\uAC74\uCD95\uBB3C\uB300\uC7A5) \uC2DC \uC790\uB3D9 \uC785\uB825 \xB7 \uD544\uC694\uD558\uBA74 \uC9C1\uC811 \uC218\uC815"))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-3"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "철거비 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uCCA0\uAC70\uBE44 ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold text-fastfive-main"
-  }, "자동 · 기존 지상층 평당 65만원")), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC790\uB3D9 \xB7 \uAE30\uC874 \uC9C0\uC0C1\uCE35 \uD3C9\uB2F9 65\uB9CC\uC6D0")), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.demolitionCost,
     onChange: v => setCostManual('demolition', 'demolitionCost', v),
     snapManwon: true,
     className: "w-full px-3 py-2 border rounded-lg text-sm text-right"
   }), /*#__PURE__*/React.createElement("div", {
     className: "mt-1 flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500 tabular-nums"
-  }, existingBldgAboveSqm > 0 ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("span", null, "기존 지상층 ", formatNum2(existingBldgAboveSqm * SQM_TO_PYUNG), "평 × 65만원 = ", formatMoneyEuk(roundManwon(existingBldgAboveSqm * SQM_TO_PYUNG * COST_UNIT.demolition))), costAutoState.demolition === false ? /*#__PURE__*/React.createElement("button", {
+  }, existingBldgAboveSqm > 0 ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("span", null, "\uAE30\uC874 \uC9C0\uC0C1\uCE35 ", formatNum2(existingBldgAboveSqm * SQM_TO_PYUNG), "\uD3C9 \xD7 65\uB9CC\uC6D0 = ", formatMoneyEuk(roundManwon(existingBldgAboveSqm * SQM_TO_PYUNG * COST_UNIT.demolition))), costAutoState.demolition === false ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => resetCostAuto('demolition', 'demolitionCost'),
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main border border-fastfive-light/60 rounded hover:bg-fastfive-bg"
-  }, "자동값으로") : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9\uAC12\uC73C\uB85C") : /*#__PURE__*/React.createElement("span", {
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main bg-fastfive-bg rounded"
-  }, "자동")) : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9")) : /*#__PURE__*/React.createElement("span", {
     className: "text-amber-700 font-semibold"
-  }, "기존 건물 지상층 면적을 입력하면 자동 계산됩니다 (65만원/평)"))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+  }, "\uAE30\uC874 \uAC74\uBB3C \uC9C0\uC0C1\uCE35 \uBA74\uC801\uC744 \uC785\uB825\uD558\uBA74 \uC790\uB3D9 \uACC4\uC0B0\uB429\uB2C8\uB2E4 (65\uB9CC\uC6D0/\uD3C9)"))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "기타 예비비"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uAE30\uD0C0 \uC608\uBE44\uBE44"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.otherCost,
     onChange: v => updateAlt(currentAlt.id, {
       otherCost: v
@@ -9122,7 +9279,7 @@ function App() {
     className: "p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-2"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-bold text-slate-600 mr-1"
-  }, "사업 유형"), [['office', '공유오피스'], ['residence', '공유주거']].map(([k, label]) => /*#__PURE__*/React.createElement("button", {
+  }, "\uC0AC\uC5C5 \uC720\uD615"), [['office', '공유오피스'], ['residence', '공유주거']].map(([k, label]) => /*#__PURE__*/React.createElement("button", {
     key: k,
     type: "button",
     onClick: () => updateAlt(currentAlt.id, {
@@ -9131,28 +9288,28 @@ function App() {
     className: `px-3 py-1 text-[11px] font-bold rounded-lg border transition-colors ${costBizType === k ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'}`
   }, label)), /*#__PURE__*/React.createElement("span", {
     className: "text-[10.5px] text-slate-500"
-  }, "공유오피스 TI = 전용면적 평량 × 350만원 자동 · 공유주거 TI는 별도 기입")), /*#__PURE__*/React.createElement("div", {
+  }, "\uACF5\uC720\uC624\uD53C\uC2A4 TI = \uC804\uC6A9\uBA74\uC801 \uD3C9\uB7C9 \xD7 350\uB9CC\uC6D0 \uC790\uB3D9 \xB7 \uACF5\uC720\uC8FC\uAC70 TI\uB294 \uBCC4\uB3C4 \uAE30\uC785")), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-3"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "건축공사비 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uAC74\uCD95\uACF5\uC0AC\uBE44 ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold text-fastfive-main"
-  }, "자동 · 연면적 평당 950만원")), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC790\uB3D9 \xB7 \uC5F0\uBA74\uC801 \uD3C9\uB2F9 950\uB9CC\uC6D0")), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.constructionCost,
     onChange: v => setCostManual('construction', 'constructionCost', v),
     snapManwon: true,
     className: "w-full px-3 py-2 border rounded-lg text-sm text-right"
   }), /*#__PURE__*/React.createElement("div", {
     className: "mt-1 flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500 tabular-nums"
-  }, /*#__PURE__*/React.createElement("span", null, "연면적 ", formatNum2(m.totalGrossAreaPyung), "평 × 950만원 = ", formatMoneyEuk(m.autoCostSuggestion.construction)), costAutoState.construction === false ? /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("span", null, "\uC5F0\uBA74\uC801 ", formatNum2(m.totalGrossAreaPyung), "\uD3C9 \xD7 950\uB9CC\uC6D0 = ", formatMoneyEuk(m.autoCostSuggestion.construction)), costAutoState.construction === false ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => resetCostAuto('construction', 'constructionCost'),
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main border border-fastfive-light/60 rounded hover:bg-fastfive-bg"
-  }, "자동값으로") : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9\uAC12\uC73C\uB85C") : /*#__PURE__*/React.createElement("span", {
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main bg-fastfive-bg rounded"
-  }, "자동"))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+  }, "\uC790\uB3D9"))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "TI (인테리어공사) ", /*#__PURE__*/React.createElement("span", {
+  }, "TI (\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC) ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold text-fastfive-main"
   }, costBizType === 'office' ? '자동 · 전용면적 평당 350만원' : '공유주거 · 별도 기입')), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.tiCost,
@@ -9161,32 +9318,32 @@ function App() {
     className: "w-full px-3 py-2 border rounded-lg text-sm text-right"
   }), /*#__PURE__*/React.createElement("div", {
     className: "mt-1 flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500 tabular-nums"
-  }, costBizType === 'office' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("span", null, "전용 ", formatNum2(m.totalExclusiveAreaPyung), "평 × 350만원 = ", formatMoneyEuk(m.autoCostSuggestion.ti)), costAutoState.ti === false ? /*#__PURE__*/React.createElement("button", {
+  }, costBizType === 'office' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("span", null, "\uC804\uC6A9 ", formatNum2(m.totalExclusiveAreaPyung), "\uD3C9 \xD7 350\uB9CC\uC6D0 = ", formatMoneyEuk(m.autoCostSuggestion.ti)), costAutoState.ti === false ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => resetCostAuto('ti', 'tiCost'),
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main border border-fastfive-light/60 rounded hover:bg-fastfive-bg"
-  }, "자동값으로") : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9\uAC12\uC73C\uB85C") : /*#__PURE__*/React.createElement("span", {
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main bg-fastfive-bg rounded"
-  }, "자동")) : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9")) : /*#__PURE__*/React.createElement("span", {
     className: "text-amber-800 font-semibold"
-  }, "공유주거 — 별도 기입 (자동 계산 없음)")))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+  }, "\uACF5\uC720\uC8FC\uAC70 \u2014 \uBCC4\uB3C4 \uAE30\uC785 (\uC790\uB3D9 \uACC4\uC0B0 \uC5C6\uC74C)")))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-1"
-  }, "컨설팅비 총액 (설계, 감리, PM 등) ", /*#__PURE__*/React.createElement("span", {
+  }, "\uCEE8\uC124\uD305\uBE44 \uCD1D\uC561 (\uC124\uACC4, \uAC10\uB9AC, PM \uB4F1) ", /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold text-fastfive-main"
-  }, "자동 · 연면적 평당 45만원")), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC790\uB3D9 \xB7 \uC5F0\uBA74\uC801 \uD3C9\uB2F9 45\uB9CC\uC6D0")), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.consultingCost,
     onChange: v => setCostManual('consulting', 'consultingCost', v),
     snapManwon: true,
     className: "w-full px-3 py-2 border rounded-lg text-sm text-right"
   }), /*#__PURE__*/React.createElement("div", {
     className: "mt-1 flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500 tabular-nums"
-  }, /*#__PURE__*/React.createElement("span", null, "연면적 ", formatNum2(m.totalGrossAreaPyung), "평 × 45만원 = ", formatMoneyEuk(m.autoCostSuggestion.consulting)), costAutoState.consulting === false ? /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("span", null, "\uC5F0\uBA74\uC801 ", formatNum2(m.totalGrossAreaPyung), "\uD3C9 \xD7 45\uB9CC\uC6D0 = ", formatMoneyEuk(m.autoCostSuggestion.consulting)), costAutoState.consulting === false ? /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: () => resetCostAuto('consulting', 'consultingCost'),
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main border border-fastfive-light/60 rounded hover:bg-fastfive-bg"
-  }, "자동값으로") : /*#__PURE__*/React.createElement("span", {
+  }, "\uC790\uB3D9\uAC12\uC73C\uB85C") : /*#__PURE__*/React.createElement("span", {
     className: "px-1.5 py-0.5 text-[10px] font-bold text-fastfive-main bg-fastfive-bg rounded"
-  }, "자동"))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC790\uB3D9"))), /*#__PURE__*/React.createElement("div", {
     className: "mt-5 pt-4 border-t border-slate-200 space-y-3"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between gap-2"
@@ -9196,11 +9353,11 @@ function App() {
     name: "landmark",
     size: 16,
     className: "inline mr-1"
-  }), " 자금 조달 (매입대출 · 공사비대출) 계획"), /*#__PURE__*/React.createElement("span", {
+  }), " \uC790\uAE08 \uC870\uB2EC (\uB9E4\uC785\uB300\uCD9C \xB7 \uACF5\uC0AC\uBE44\uB300\uCD9C) \uACC4\uD68D"), /*#__PURE__*/React.createElement("span", {
     className: "inline-flex items-center gap-1.5 shrink-0"
   }, /*#__PURE__*/React.createElement("span", {
     className: `text-[11px] font-bold ${currentAlt.useLoan !== false ? 'text-fastfive-main' : 'text-slate-500'}`
-  }, "대출 사용"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\uB300\uCD9C \uC0AC\uC6A9"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     size: "sm",
     checked: currentAlt.useLoan !== false,
     onChange: v => updateAlt(currentAlt.id, {
@@ -9208,17 +9365,17 @@ function App() {
     })
   }))), currentAlt.useLoan === false && /*#__PURE__*/React.createElement("div", {
     className: "p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-600 leading-relaxed"
-  }, "대출 없음(전액 자기자금)으로 계산합니다 — 매입·공사비 대출금액과 이자는 0원으로 반영되고, 제안서 장표에도 \"대출 없음\"으로 표시됩니다. 다시 켜면 입력해 둔 한도·금리로 복원됩니다."), currentAlt.useLoan !== false && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uCD9C \uC5C6\uC74C(\uC804\uC561 \uC790\uAE30\uC790\uAE08)\uC73C\uB85C \uACC4\uC0B0\uD569\uB2C8\uB2E4 \u2014 \uB9E4\uC785\xB7\uACF5\uC0AC\uBE44 \uB300\uCD9C\uAE08\uC561\uACFC \uC774\uC790\uB294 0\uC6D0\uC73C\uB85C \uBC18\uC601\uB418\uACE0, \uC81C\uC548\uC11C \uC7A5\uD45C\uC5D0\uB3C4 \"\uB300\uCD9C \uC5C6\uC74C\"\uC73C\uB85C \uD45C\uC2DC\uB429\uB2C8\uB2E4. \uB2E4\uC2DC \uCF1C\uBA74 \uC785\uB825\uD574 \uB454 \uD55C\uB3C4\xB7\uAE08\uB9AC\uB85C \uBCF5\uC6D0\uB429\uB2C8\uB2E4."), currentAlt.useLoan !== false && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: `p-3 rounded-xl border ${currentAlt.usePurchase ? 'bg-slate-50 border-slate-200' : 'bg-slate-100/70 border-slate-200 opacity-65'}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-xs font-extrabold text-slate-800 mb-2 flex justify-between items-center"
-  }, /*#__PURE__*/React.createElement("span", null, "① 매입금액 대비 대출"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, "\u2460 \uB9E4\uC785\uAE08\uC561 \uB300\uBE44 \uB300\uCD9C"), /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-500"
   }, currentAlt.usePurchase ? '매입가 기준' : '매입가 OFF')), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 gap-2.5 mb-2"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-semibold text-slate-600 mb-1"
-  }, "매입 대출비율 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uB9E4\uC785 \uB300\uCD9C\uBE44\uC728 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.purchaseLoanRatio,
     onChange: v => updateAlt(currentAlt.id, {
       purchaseLoanRatio: v
@@ -9228,7 +9385,7 @@ function App() {
     className: "w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-right font-bold"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-semibold text-slate-600 mb-1"
-  }, "매입 대출금리 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uB9E4\uC785 \uB300\uCD9C\uAE08\uB9AC (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.purchaseInterestRate,
     onChange: v => updateAlt(currentAlt.id, {
       purchaseInterestRate: v
@@ -9240,7 +9397,7 @@ function App() {
     className: "text-[11px] flex justify-between items-center pt-1.5 border-t border-slate-200/80 tabular-nums"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-600 font-semibold"
-  }, "[대출금액, 월 이자]"), /*#__PURE__*/React.createElement("span", {
+  }, "[\uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("span", {
     className: "font-extrabold text-slate-900"
   }, "[", formatMoneyEuk(m.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
@@ -9250,13 +9407,13 @@ function App() {
     className: "flex items-center justify-between gap-2"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold text-fastfive-main block"
-  }, "② 공사비 대출 (기성고 안분 월 이자)"), /*#__PURE__*/React.createElement("span", {
+  }, "\u2461 \uACF5\uC0AC\uBE44 \uB300\uCD9C (\uAE30\uC131\uACE0 \uC548\uBD84 \uC6D4 \uC774\uC790)"), /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-500 tabular-nums"
-  }, "건축공사기간 ", m.periodConstruction, "개월 기준 균등 기성 인출 이자 계산")), /*#__PURE__*/React.createElement("div", {
+  }, "\uAC74\uCD95\uACF5\uC0AC\uAE30\uAC04 ", m.periodConstruction, "\uAC1C\uC6D4 \uAE30\uC900 \uADE0\uB4F1 \uAE30\uC131 \uC778\uCD9C \uC774\uC790 \uACC4\uC0B0")), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10.5px] font-bold text-slate-700"
-  }, "인테리어공사 포함"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC \uD3EC\uD568"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     size: "sm",
     checked: !!currentAlt.includeTiInConstructionLoan,
     onChange: v => updateAlt(currentAlt.id, {
@@ -9266,7 +9423,7 @@ function App() {
     className: "grid grid-cols-2 gap-2.5"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-semibold text-slate-600 mb-1"
-  }, "공사비 대출비율 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uACF5\uC0AC\uBE44 \uB300\uCD9C\uBE44\uC728 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.constructionLoanRatio,
     onChange: v => updateAlt(currentAlt.id, {
       constructionLoanRatio: v
@@ -9275,7 +9432,7 @@ function App() {
     className: "w-full px-2.5 py-1.5 bg-white border border-fastfive-light/40 rounded-lg text-xs text-right font-bold"
   })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-[11px] font-semibold text-slate-600 mb-1"
-  }, "공사비 대출금리 (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uACF5\uC0AC\uBE44 \uB300\uCD9C\uAE08\uB9AC (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.constructionInterestRate,
     onChange: v => updateAlt(currentAlt.id, {
       constructionInterestRate: v
@@ -9288,7 +9445,7 @@ function App() {
     className: "flex justify-between items-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-600 font-semibold"
-  }, "[공사비 대출금, 월 이자]"), /*#__PURE__*/React.createElement("span", {
+  }, "[\uACF5\uC0AC\uBE44 \uB300\uCD9C\uAE08, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("span", {
     className: "font-extrabold text-slate-900"
   }, "[", formatMoneyEuk(m.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
@@ -9296,7 +9453,7 @@ function App() {
     className: "flex justify-between items-center text-fastfive-main"
   }, /*#__PURE__*/React.createElement("span", {
     className: "font-bold"
-  }, "기성고 안분 기간이자 (", m.periodConstruction, "개월)"), /*#__PURE__*/React.createElement("span", {
+  }, "\uAE30\uC131\uACE0 \uC548\uBD84 \uAE30\uAC04\uC774\uC790 (", m.periodConstruction, "\uAC1C\uC6D4)"), /*#__PURE__*/React.createElement("span", {
     className: "font-black text-rose-600"
   }, formatMoneyEuk(m.constructionPeriodInterest))))), /*#__PURE__*/React.createElement("div", {
     className: "bg-slate-800 text-white p-3.5 rounded-xl space-y-1.5 text-xs tabular-nums"
@@ -9304,13 +9461,13 @@ function App() {
     className: "flex justify-between items-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-emerald-300"
-  }, "[총 대출금액, 월 이자]"), /*#__PURE__*/React.createElement("span", {
+  }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("span", {
     className: "font-black text-sm"
   }, "[", formatMoneyEuk(m.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-400"
   }, formatMoneyEuk(m.totalMonthlyInterest)), "]")), /*#__PURE__*/React.createElement("div", {
     className: "flex justify-between items-center text-[11px] text-slate-300 pt-1 border-t border-slate-700"
-  }, /*#__PURE__*/React.createElement("span", null, "[총 대출금액, 기성반영 기간이자]"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uAE30\uC131\uBC18\uC601 \uAE30\uAC04\uC774\uC790]"), /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-rose-300"
   }, "[", formatMoneyEuk(m.totalLoanAmount), ", ", formatMoneyEuk(m.totalPeriodInterest), "]"))))))), /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
@@ -9322,33 +9479,33 @@ function App() {
     name: "wallet",
     size: 18,
     className: "text-fastfive-main"
-  }), " [", currentAlt.code, "] 대출 구분별 요약 및 공사비 기성고 안분 월 이자"), /*#__PURE__*/React.createElement("span", {
+  }), " [", currentAlt.code, "] \uB300\uCD9C \uAD6C\uBD84\uBCC4 \uC694\uC57D \uBC0F \uACF5\uC0AC\uBE44 \uAE30\uC131\uACE0 \uC548\uBD84 \uC6D4 \uC774\uC790"), /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-bold text-fastfive-main bg-fastfive-bg px-3 py-1 rounded-lg tabular-nums"
-  }, m.loanEnabled === false ? '대출 없음 (전액 자기자금)' : /*#__PURE__*/React.createElement(React.Fragment, null, "[총 대출금액, 월 이자]: [", formatMoneyEuk(m.totalLoanAmount), ", ", formatMoneyEuk(m.totalMonthlyInterest), "]"))), m.loanEnabled === false ? /*#__PURE__*/React.createElement("div", {
+  }, m.loanEnabled === false ? '대출 없음 (전액 자기자금)' : /*#__PURE__*/React.createElement(React.Fragment, null, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]: [", formatMoneyEuk(m.totalLoanAmount), ", ", formatMoneyEuk(m.totalMonthlyInterest), "]"))), m.loanEnabled === false ? /*#__PURE__*/React.createElement("div", {
     className: "p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-600"
-  }, "대출 없음(전액 자기자금) — 대출금액·이자 없음.") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "\uB300\uCD9C \uC5C6\uC74C(\uC804\uC561 \uC790\uAE30\uC790\uAE08) \u2014 \uB300\uCD9C\uAE08\uC561\xB7\uC774\uC790 \uC5C6\uC74C.") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 md:grid-cols-2 gap-3 text-xs tabular-nums"
   }, /*#__PURE__*/React.createElement("div", {
     className: "p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "font-extrabold text-slate-800"
-  }, "매입금액 대비 대출"), /*#__PURE__*/React.createElement("div", {
+  }, "\uB9E4\uC785\uAE08\uC561 \uB300\uBE44 \uB300\uCD9C"), /*#__PURE__*/React.createElement("div", {
     className: "font-black text-sm text-slate-900"
   }, "[", formatMoneyEuk(m.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
-  }, formatMoneyEuk(m.purchaseMonthlyInterest), "/월"), "]"), /*#__PURE__*/React.createElement("div", {
+  }, formatMoneyEuk(m.purchaseMonthlyInterest), "/\uC6D4"), "]"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-slate-500"
-  }, "LTV ", formatNum2(currentAlt.purchaseLoanRatio), "% · 금리 ", formatNum2(currentAlt.purchaseInterestRate), "% (기간이자 ", formatMoneyEuk(m.purchasePeriodInterest), ")")), /*#__PURE__*/React.createElement("div", {
+  }, "LTV ", formatNum2(currentAlt.purchaseLoanRatio), "% \xB7 \uAE08\uB9AC ", formatNum2(currentAlt.purchaseInterestRate), "% (\uAE30\uAC04\uC774\uC790 ", formatMoneyEuk(m.purchasePeriodInterest), ")")), /*#__PURE__*/React.createElement("div", {
     className: "p-3.5 rounded-xl bg-fastfive-bg/60 border border-fastfive-light/30 space-y-1.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "font-extrabold text-fastfive-main"
-  }, "공사비 대출 (인테리어공사 ", currentAlt.includeTiInConstructionLoan ? '포함' : '제외', ")"), /*#__PURE__*/React.createElement("div", {
+  }, "\uACF5\uC0AC\uBE44 \uB300\uCD9C (\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC ", currentAlt.includeTiInConstructionLoan ? '포함' : '제외', ")"), /*#__PURE__*/React.createElement("div", {
     className: "font-black text-sm text-slate-900"
   }, "[", formatMoneyEuk(m.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
-  }, formatMoneyEuk(m.constructionFullMonthlyInterest), "/월"), "]"), /*#__PURE__*/React.createElement("div", {
+  }, formatMoneyEuk(m.constructionFullMonthlyInterest), "/\uC6D4"), "]"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] text-fastfive-main font-semibold"
-  }, "건축공사 ", m.periodConstruction, "개월 기성고 안분 기간이자: ", /*#__PURE__*/React.createElement("span", {
+  }, "\uAC74\uCD95\uACF5\uC0AC ", m.periodConstruction, "\uAC1C\uC6D4 \uAE30\uC131\uACE0 \uC548\uBD84 \uAE30\uAC04\uC774\uC790: ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600 font-black"
   }, formatMoneyEuk(m.constructionPeriodInterest))))), m.monthlyDrawdownSchedule.length > 0 && /*#__PURE__*/React.createElement("div", {
     className: "overflow-x-auto max-h-48 overflow-y-auto border border-slate-200 rounded-xl"
@@ -9358,20 +9515,20 @@ function App() {
     className: "bg-slate-100 text-slate-700 sticky top-0"
   }, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
     className: "p-2 text-center"
-  }, "건축공사 월차"), /*#__PURE__*/React.createElement("th", {
+  }, "\uAC74\uCD95\uACF5\uC0AC \uC6D4\uCC28"), /*#__PURE__*/React.createElement("th", {
     className: "p-2 text-right"
-  }, "누적 기성률"), /*#__PURE__*/React.createElement("th", {
+  }, "\uB204\uC801 \uAE30\uC131\uB960"), /*#__PURE__*/React.createElement("th", {
     className: "p-2 text-right"
-  }, "기성 대출잔액"), /*#__PURE__*/React.createElement("th", {
+  }, "\uAE30\uC131 \uB300\uCD9C\uC794\uC561"), /*#__PURE__*/React.createElement("th", {
     className: "p-2 text-right text-rose-600"
-  }, "월 발생 이자"))), /*#__PURE__*/React.createElement("tbody", {
+  }, "\uC6D4 \uBC1C\uC0DD \uC774\uC790"))), /*#__PURE__*/React.createElement("tbody", {
     className: "divide-y divide-slate-100"
   }, m.monthlyDrawdownSchedule.map(row => /*#__PURE__*/React.createElement("tr", {
     key: row.month,
     className: "hover:bg-slate-50/70"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-1.5 text-center font-bold"
-  }, row.month, "개월차"), /*#__PURE__*/React.createElement("td", {
+  }, row.month, "\uAC1C\uC6D4\uCC28"), /*#__PURE__*/React.createElement("td", {
     className: "p-1.5"
   }, row.progressPct, "%"), /*#__PURE__*/React.createElement("td", {
     className: "p-1.5"
@@ -9387,57 +9544,57 @@ function App() {
     name: "calculator",
     size: 18,
     className: "text-fastfive-main"
-  }), " [", currentAlt.code, "] 사업비 및 평당 단가 분석"), /*#__PURE__*/React.createElement("div", {
+  }), " [", currentAlt.code, "] \uC0AC\uC5C5\uBE44 \uBC0F \uD3C9\uB2F9 \uB2E8\uAC00 \uBD84\uC11D"), /*#__PURE__*/React.createElement("div", {
     className: "text-[11px] font-semibold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg tabular-nums"
-  }, currentAlt.usePurchase && /*#__PURE__*/React.createElement("span", null, "대지 ", /*#__PURE__*/React.createElement("span", {
+  }, currentAlt.usePurchase && /*#__PURE__*/React.createElement("span", null, "\uB300\uC9C0 ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-amber-800"
-  }, formatNum2(landAreaPyung), "평"), " · "), "연면적 ", /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(landAreaPyung), "\uD3C9"), " \xB7 "), "\uC5F0\uBA74\uC801 ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-800"
-  }, formatNum2(m.totalGrossAreaPyung), "평"), " · 전용 ", /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(m.totalGrossAreaPyung), "\uD3C9"), " \xB7 \uC804\uC6A9 ", /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-fastfive-main"
-  }, formatNum2(m.totalExclusiveAreaPyung), "평"))), /*#__PURE__*/React.createElement("table", {
+  }, formatNum2(m.totalExclusiveAreaPyung), "\uD3C9"))), /*#__PURE__*/React.createElement("table", {
     className: "w-full text-left text-xs border-collapse tabular-nums"
   }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
     className: "bg-slate-50 text-slate-500 border-b"
   }, /*#__PURE__*/React.createElement("th", {
     className: "p-3"
-  }, "항목"), /*#__PURE__*/React.createElement("th", {
+  }, "\uD56D\uBAA9"), /*#__PURE__*/React.createElement("th", {
     className: "p-3 text-center"
-  }, "단가 기준"), /*#__PURE__*/React.createElement("th", {
+  }, "\uB2E8\uAC00 \uAE30\uC900"), /*#__PURE__*/React.createElement("th", {
     className: "p-3 text-right"
-  }, "금액(원)"), /*#__PURE__*/React.createElement("th", {
+  }, "\uAE08\uC561(\uC6D0)"), /*#__PURE__*/React.createElement("th", {
     className: "p-3 text-right text-fastfive-main bg-fastfive-bg"
-  }, "평당 단가(원/평)"))), /*#__PURE__*/React.createElement("tbody", {
+  }, "\uD3C9\uB2F9 \uB2E8\uAC00(\uC6D0/\uD3C9)"))), /*#__PURE__*/React.createElement("tbody", {
     className: "divide-y divide-slate-100 font-medium"
   }, currentAlt.usePurchase && /*#__PURE__*/React.createElement("tr", {
     className: "bg-amber-50/70"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-3 font-bold text-amber-900"
-  }, "부동산 매입비"), /*#__PURE__*/React.createElement("td", {
+  }, "\uBD80\uB3D9\uC0B0 \uB9E4\uC785\uBE44"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900"
-  }, "대지면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uB300\uC9C0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right font-bold text-slate-900"
   }, formatNum(currentAlt.purchasePrice)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right font-extrabold text-amber-900"
   }, formatNum(m.units.purchase))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-3"
-  }, "철거비"), /*#__PURE__*/React.createElement("td", {
+  }, "\uCCA0\uAC70\uBE44"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600"
-  }, "기존 지상층 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uAE30\uC874 \uC9C0\uC0C1\uCE35 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
   }, formatNum(currentAlt.demolitionCost)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right text-fastfive-main"
   }, formatNum(m.units.demolition))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-3"
-  }, "건축공사비"), /*#__PURE__*/React.createElement("td", {
+  }, "\uAC74\uCD95\uACF5\uC0AC\uBE44"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600"
-  }, "연면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
   }, formatNum(currentAlt.constructionCost)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right text-fastfive-main"
@@ -9445,31 +9602,31 @@ function App() {
     className: "bg-fastfive-bg/60"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-3 font-bold text-fastfive-main"
-  }, "인테리어공사 (TI)"), /*#__PURE__*/React.createElement("td", {
+  }, "\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC (TI)"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold px-2 py-0.5 rounded bg-fastfive-main text-white"
-  }, "전용면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uC6A9\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right font-bold text-slate-900"
   }, formatNum(currentAlt.tiCost)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right font-extrabold text-fastfive-main"
   }, formatNum(m.units.ti))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-3"
-  }, "컨설팅비"), /*#__PURE__*/React.createElement("td", {
+  }, "\uCEE8\uC124\uD305\uBE44"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600"
-  }, "연면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
   }, formatNum(currentAlt.consultingCost)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right text-fastfive-main"
   }, formatNum(m.units.consulting))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "p-3"
-  }, "기타 예비비"), /*#__PURE__*/React.createElement("td", {
+  }, "\uAE30\uD0C0 \uC608\uBE44\uBE44"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600"
-  }, "연면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
   }, formatNum(currentAlt.otherCost)), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right text-fastfive-main"
@@ -9477,39 +9634,39 @@ function App() {
     className: "bg-fastfive-bg border-t-2 border-fastfive-main/40 text-fastfive-main font-extrabold text-[13px]"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-3"
-  }, "공사비 합계 (건축공사비 + 인테리어공사)"), /*#__PURE__*/React.createElement("td", {
+  }, "\uACF5\uC0AC\uBE44 \uD569\uACC4 (\uAC74\uCD95\uACF5\uC0AC\uBE44 + \uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC)"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-bold px-2 py-0.5 rounded bg-fastfive-main/15 text-fastfive-main"
-  }, "연면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
-  }, formatNum(m.pureConstructionCost), " 원"), /*#__PURE__*/React.createElement("td", {
+  }, formatNum(m.pureConstructionCost), " \uC6D0"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right font-black"
-  }, formatNum(m.units.pureConstruction), " 원/평")), /*#__PURE__*/React.createElement("tr", {
+  }, formatNum(m.units.pureConstruction), " \uC6D0/\uD3C9")), /*#__PURE__*/React.createElement("tr", {
     className: "bg-slate-800 text-white font-extrabold text-sm"
   }, /*#__PURE__*/React.createElement("td", {
     className: "p-3 rounded-bl-lg"
-  }, "총 사업비 합계 ", currentAlt.usePurchase ? '(전체·매입포함)' : '(전체 사업비)'), /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D \uC0AC\uC5C5\uBE44 \uD569\uACC4 ", currentAlt.usePurchase ? '(전체·매입포함)' : '(전체 사업비)'), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-center"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-700 text-slate-200"
-  }, "연면적 기준")), /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 \uAE30\uC900")), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right"
-  }, formatNum(m.totalProjectCost), " 원"), /*#__PURE__*/React.createElement("td", {
+  }, formatNum(m.totalProjectCost), " \uC6D0"), /*#__PURE__*/React.createElement("td", {
     className: "p-3 text-right bg-slate-900 rounded-br-lg"
-  }, formatNum(m.units.total), " 원/평")))))), (dashPart === 'rev' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, formatNum(m.units.total), " \uC6D0/\uD3C9")))))), (dashPart === 'rev' || dashPart === 'all') && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-2 sm:grid-cols-4 gap-3"
   }, /*#__PURE__*/React.createElement("div", {
     className: "bg-white p-4 rounded-2xl shadow-sm border border-slate-200"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-slate-500 text-[11px] font-semibold mb-1"
-  }, currentAlt.code, " 전체 사업기간"), /*#__PURE__*/React.createElement("div", {
+  }, currentAlt.code, " \uC804\uCCB4 \uC0AC\uC5C5\uAE30\uAC04"), /*#__PURE__*/React.createElement("div", {
     className: "text-base font-black text-slate-900 tabular-nums"
-  }, m.totalPeriodMonths, " 개월")), /*#__PURE__*/React.createElement("div", {
+  }, m.totalPeriodMonths, " \uAC1C\uC6D4")), /*#__PURE__*/React.createElement("div", {
     className: "bg-white p-4 rounded-2xl shadow-sm border border-slate-200"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-slate-500 text-[11px] font-semibold mb-1"
-  }, "[총 대출금액, 월 이자]"), /*#__PURE__*/React.createElement("div", {
+  }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("div", {
     className: "text-xs font-black text-slate-900 tabular-nums leading-snug"
   }, "[", formatMoneyEuk(m.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
@@ -9517,13 +9674,13 @@ function App() {
     className: "bg-fastfive-bg p-4 rounded-2xl shadow-sm border border-fastfive-light/20"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-fastfive-main text-[11px] font-semibold mb-1"
-  }, m.primaryScenario.shortLabel, " 수익률"), /*#__PURE__*/React.createElement("div", {
+  }, m.primaryScenario.shortLabel, " \uC218\uC775\uB960"), /*#__PURE__*/React.createElement("div", {
     className: "text-base font-black text-fastfive-main tabular-nums"
   }, formatNum2(m.primaryScenario.yieldRate), " %")), /*#__PURE__*/React.createElement("div", {
     className: "bg-fastfive-bg p-4 rounded-2xl shadow-sm border border-fastfive-light/20"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-fastfive-main text-[11px] font-semibold mb-1"
-  }, "예상 매각가"), /*#__PURE__*/React.createElement("div", {
+  }, "\uC608\uC0C1 \uB9E4\uAC01\uAC00"), /*#__PURE__*/React.createElement("div", {
     className: "text-base font-black text-fastfive-main tabular-nums"
   }, formatMoneyEuk(m.primaryScenario.salePrice)))), /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4"
@@ -9535,9 +9692,9 @@ function App() {
     name: "banknote",
     size: 18,
     className: "text-fastfive-main"
-  }), " 4. [", currentAlt.code, "] 임대 수익 시나리오"), /*#__PURE__*/React.createElement("span", {
+  }), " 4. [", currentAlt.code, "] \uC784\uB300 \uC218\uC775 \uC2DC\uB098\uB9AC\uC624"), /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] text-slate-400"
-  }, "항목별 ON/OFF")), /*#__PURE__*/React.createElement("div", {
+  }, "\uD56D\uBAA9\uBCC4 ON/OFF")), /*#__PURE__*/React.createElement("div", {
     className: "space-y-3"
   }, /*#__PURE__*/React.createElement("div", {
     className: `p-3 rounded-xl border transition-all ${currentAlt.useMarket !== false ? 'border-slate-300 bg-slate-50/80' : 'border-slate-200 bg-slate-100/70 opacity-60'}`
@@ -9545,7 +9702,7 @@ function App() {
     className: "flex items-center justify-between mb-1.5"
   }, /*#__PURE__*/React.createElement("label", {
     className: `text-xs font-bold ${currentAlt.useMarket !== false ? 'text-slate-700' : 'text-slate-500'}`
-  }, "① 주변 시세 기준 (월 임대료)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\u2460 \uC8FC\uBCC0 \uC2DC\uC138 \uAE30\uC900 (\uC6D4 \uC784\uB300\uB8CC)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     checked: currentAlt.useMarket !== false,
     onChange: v => toggleScenarioField(currentAlt, 'useMarket', v)
   })), /*#__PURE__*/React.createElement(NumberInput, {
@@ -9561,7 +9718,7 @@ function App() {
     className: "flex items-center justify-between mb-1.5"
   }, /*#__PURE__*/React.createElement("label", {
     className: `text-xs font-bold ${currentAlt.useFixed ? 'text-emerald-800' : 'text-slate-500'}`
-  }, "② 고정임대료 기준 (월 임대료)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\u2461 \uACE0\uC815\uC784\uB300\uB8CC \uAE30\uC900 (\uC6D4 \uC784\uB300\uB8CC)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     checked: currentAlt.useFixed,
     onChange: v => toggleScenarioField(currentAlt, 'useFixed', v)
   })), /*#__PURE__*/React.createElement(NumberInput, {
@@ -9577,7 +9734,7 @@ function App() {
     className: "flex items-center justify-between mb-1.5"
   }, /*#__PURE__*/React.createElement("label", {
     className: `text-xs font-bold ${currentAlt.useMG ? 'text-fastfive-light' : 'text-slate-500'}`
-  }, "③ MG(최소보장) 기준 (월 임대료)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\u2462 MG(\uCD5C\uC18C\uBCF4\uC7A5) \uAE30\uC900 (\uC6D4 \uC784\uB300\uB8CC)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     checked: currentAlt.useMG,
     onChange: v => toggleScenarioField(currentAlt, 'useMG', v)
   })), /*#__PURE__*/React.createElement(NumberInput, {
@@ -9593,7 +9750,7 @@ function App() {
     className: "flex items-center justify-between mb-1.5"
   }, /*#__PURE__*/React.createElement("label", {
     className: `text-xs font-bold ${currentAlt.useConsign ? 'text-fastfive-main' : 'text-slate-500'}`
-  }, "④ 위탁운영 100% 기준 (목표 월 임대료)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
+  }, "\u2463 \uC704\uD0C1\uC6B4\uC601 100% \uAE30\uC900 (\uBAA9\uD45C \uC6D4 \uC784\uB300\uB8CC)"), /*#__PURE__*/React.createElement(ToggleSwitch, {
     checked: currentAlt.useConsign,
     onChange: v => toggleScenarioField(currentAlt, 'useConsign', v)
   })), /*#__PURE__*/React.createElement(NumberInput, {
@@ -9611,9 +9768,9 @@ function App() {
     name: "line-chart",
     size: 18,
     className: "text-fastfive-main"
-  }), " 5. [", currentAlt.code, "] 매각가 분석 (EXIT VALUE)"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+  }), " 5. [", currentAlt.code, "] \uB9E4\uAC01\uAC00 \uBD84\uC11D (EXIT VALUE)"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
     className: "block text-xs font-semibold text-slate-600 mb-2"
-  }, "적용 Cap Rate (%)"), /*#__PURE__*/React.createElement(NumberInput, {
+  }, "\uC801\uC6A9 Cap Rate (%)"), /*#__PURE__*/React.createElement(NumberInput, {
     value: currentAlt.capRate,
     onChange: v => updateAlt(currentAlt.id, {
       capRate: v
@@ -9625,7 +9782,7 @@ function App() {
   }, m.activeScenarios.map(sc => /*#__PURE__*/React.createElement("div", {
     key: sc.key,
     className: `flex justify-between items-center text-xs rounded-lg border ${sc.key === 'consign' ? 'p-3 bg-fastfive-main/10 border-fastfive-main/50 text-fastfive-main font-bold' : sc.key === 'mg' ? 'p-2.5 bg-fastfive-bg border-fastfive-light/30 text-fastfive-light font-semibold' : sc.key === 'fixed' ? 'p-2.5 bg-emerald-50/60 border-emerald-600/30 text-emerald-800 font-semibold' : 'p-2.5 bg-slate-50 border-slate-200 text-slate-600'}`
-  }, /*#__PURE__*/React.createElement("span", null, sc.label, " 예상 매각가"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, sc.label, " \uC608\uC0C1 \uB9E4\uAC01\uAC00"), /*#__PURE__*/React.createElement("span", {
     className: `tabular-nums ${sc.key === 'consign' ? 'font-black text-sm' : 'font-bold text-slate-800'}`
   }, formatMoneyEuk(sc.salePrice))))))), /*#__PURE__*/React.createElement("section", {
     className: "bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-3"
@@ -9637,11 +9794,11 @@ function App() {
     name: "file-pen-line",
     size: 18,
     className: "text-fastfive-main"
-  }), " 6. [", currentAlt.code, "] 검토 의견 직접 작성"), /*#__PURE__*/React.createElement("span", {
+  }), " 6. [", currentAlt.code, "] \uAC80\uD1A0 \uC758\uACAC \uC9C1\uC811 \uC791\uC131"), /*#__PURE__*/React.createElement("span", {
     className: "text-[11px] font-semibold text-fastfive-main bg-fastfive-bg px-2 py-0.5 rounded"
-  }, "제안서 하단 반영")), /*#__PURE__*/React.createElement("p", {
+  }, "\uC81C\uC548\uC11C \uD558\uB2E8 \uBC18\uC601")), /*#__PURE__*/React.createElement("p", {
     className: "text-[11px] text-slate-500"
-  }, "기본 자동 생성되는 검토 의견 바로 아래에 추가로 기재될 대안별 맞춤 의견을 작성하세요. (A4·PPT·엑셀 제안서 모두 자동 반영)"), /*#__PURE__*/React.createElement("textarea", {
+  }, "\uAE30\uBCF8 \uC790\uB3D9 \uC0DD\uC131\uB418\uB294 \uAC80\uD1A0 \uC758\uACAC \uBC14\uB85C \uC544\uB798\uC5D0 \uCD94\uAC00\uB85C \uAE30\uC7AC\uB420 \uB300\uC548\uBCC4 \uB9DE\uCDA4 \uC758\uACAC\uC744 \uC791\uC131\uD558\uC138\uC694. (A4\xB7PPT\xB7\uC5D1\uC140 \uC81C\uC548\uC11C \uBAA8\uB450 \uC790\uB3D9 \uBC18\uC601)"), /*#__PURE__*/React.createElement("textarea", {
     rows: 3,
     value: currentAlt.customOpinion || '',
     onChange: e => updateAlt(currentAlt.id, {
@@ -9657,7 +9814,7 @@ function App() {
     name: "bar-chart-2",
     size: 18,
     className: "text-fastfive-main"
-  }), " [", currentAlt.code, "] 운영수익 및 매각가 시나리오 비교"), /*#__PURE__*/React.createElement("div", {
+  }), " [", currentAlt.code, "] \uC6B4\uC601\uC218\uC775 \uBC0F \uB9E4\uAC01\uAC00 \uC2DC\uB098\uB9AC\uC624 \uBE44\uAD50"), /*#__PURE__*/React.createElement("div", {
     className: "h-64 w-full mt-2"
   }, ComposedChart && /*#__PURE__*/React.createElement(ResponsiveContainer, {
     width: "100%",
@@ -9704,7 +9861,7 @@ function App() {
   }), /*#__PURE__*/React.createElement(Legend, null), /*#__PURE__*/React.createElement(Bar, {
     yAxisId: "left",
     dataKey: "rent",
-    name: "월 임대료 (만원)",
+    name: "\uC6D4 \uC784\uB300\uB8CC (\uB9CC\uC6D0)",
     fill: "#CBD5E1",
     radius: [4, 4, 0, 0]
   }, currentRevenueChartData.map((entry, index) => /*#__PURE__*/React.createElement(Cell, {
@@ -9714,7 +9871,7 @@ function App() {
     yAxisId: "right",
     type: "monotone",
     dataKey: "yieldRate",
-    name: "수익률 (%)",
+    name: "\uC218\uC775\uB960 (%)",
     stroke: "#E53935",
     strokeWidth: 3,
     dot: {
@@ -9727,7 +9884,7 @@ function App() {
     className: "h-48 w-full mt-6 pt-4 border-t border-slate-100"
   }, /*#__PURE__*/React.createElement("h4", {
     className: "text-sm font-bold text-slate-700 mb-2"
-  }, "[", currentAlt.code, "] 예상 매각가 (억원) 비교"), BarChart && /*#__PURE__*/React.createElement(ResponsiveContainer, {
+  }, "[", currentAlt.code, "] \uC608\uC0C1 \uB9E4\uAC01\uAC00 (\uC5B5\uC6D0) \uBE44\uAD50"), BarChart && /*#__PURE__*/React.createElement(ResponsiveContainer, {
     width: "100%",
     height: "100%"
   }, /*#__PURE__*/React.createElement(BarChart, {
@@ -9760,7 +9917,7 @@ function App() {
     formatter: val => [`${formatNum2(val)} 억원`, '예상 매각가']
   }), /*#__PURE__*/React.createElement(Bar, {
     dataKey: "salePrice",
-    name: "예상 매각가 (억원)",
+    name: "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (\uC5B5\uC6D0)",
     radius: [0, 4, 4, 0]
   }, currentRevenueChartData.map((entry, index) => /*#__PURE__*/React.createElement(Cell, {
     key: `cell2-${index}`,
@@ -9782,7 +9939,7 @@ function App() {
     alt: "BUILDING SOLUTION_Logo_CMYK_GR",
     onError: () => setLogoLoadError(true),
     onClick: () => logoInputRef.current.click(),
-    title: "클릭하여 로고 이미지 변경",
+    title: "\uD074\uB9AD\uD558\uC5EC \uB85C\uACE0 \uC774\uBBF8\uC9C0 \uBCC0\uACBD",
     className: "h-[13mm] max-w-[75mm] object-contain cursor-pointer"
   }) : /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -9791,7 +9948,7 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "image-plus",
     size: 15
-  }), /*#__PURE__*/React.createElement("span", null, "표지 로고 이미지 선택"))), /*#__PURE__*/React.createElement("div", {
+  }), /*#__PURE__*/React.createElement("span", null, "\uD45C\uC9C0 \uB85C\uACE0 \uC774\uBBF8\uC9C0 \uC120\uD0DD"))), /*#__PURE__*/React.createElement("div", {
     className: "text-right"
   }, /*#__PURE__*/React.createElement("span", {
     className: "inline-block px-3 py-1 bg-fastfive-bg text-fastfive-main text-[10px] font-bold tracking-wider rounded"
@@ -9807,21 +9964,21 @@ function App() {
     className: "bg-fastfive-bg/80 border-l-4 border-fastfive-main p-6 rounded-r-xl space-y-4"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] font-bold text-fastfive-main tracking-wider uppercase mb-1"
-  }, "SITE LOCATION · 대상지 주소"), /*#__PURE__*/React.createElement("div", {
+  }, "SITE LOCATION \xB7 \uB300\uC0C1\uC9C0 \uC8FC\uC18C"), /*#__PURE__*/React.createElement("div", {
     className: "text-[17px] font-extrabold text-slate-900"
   }, address || '대지 위치를 입력해주세요')), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-3 gap-4 pt-3 border-t border-slate-200/80 text-[11px]"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-500 block mb-0.5"
-  }, "용도지역"), /*#__PURE__*/React.createElement("span", {
+  }, "\uC6A9\uB3C4\uC9C0\uC5ED"), /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-800"
   }, zoning.join(', '))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-500 block mb-0.5"
-  }, "대지면적"), /*#__PURE__*/React.createElement("span", {
+  }, "\uB300\uC9C0\uBA74\uC801"), /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-800 tabular-nums"
-  }, formatNum2(landAreaSqm), "㎡ (", formatNum2(landAreaPyung), "평)")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(landAreaSqm), "\u33A1 (", formatNum2(landAreaPyung), "\uD3C9)")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     className: "text-[10px] text-slate-500 block mb-0.5"
-  }, "검토 대안 구성"), /*#__PURE__*/React.createElement("span", {
+  }, "\uAC80\uD1A0 \uB300\uC548 \uAD6C\uC131"), /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-fastfive-main"
   }, enabledAlts.map(a => a.code).join(' · ')))))), /*#__PURE__*/React.createElement("div", {
     className: "pl-[26mm] pr-[18mm] pb-[18mm]"
@@ -9829,9 +9986,9 @@ function App() {
     className: "border-t border-slate-200 pt-4 flex justify-between items-end text-[11px] text-slate-500"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "font-bold text-slate-800"
-  }, "패스트파이브(주) 밸류컨설팅그룹"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD328\uC2A4\uD2B8\uD30C\uC774\uBE0C(\uC8FC) \uBC38\uB958\uCEE8\uC124\uD305\uADF8\uB8F9"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 mt-0.5"
-  }, "건물의 잠재력을 발견하고, 새로운 가치를 설계합니다.")), /*#__PURE__*/React.createElement("div", {
+  }, "\uAC74\uBB3C\uC758 \uC7A0\uC7AC\uB825\uC744 \uBC1C\uACAC\uD558\uACE0, \uC0C8\uB85C\uC6B4 \uAC00\uCE58\uB97C \uC124\uACC4\uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
     className: "text-right tabular-nums"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400"
@@ -9849,7 +10006,7 @@ function App() {
     className: "text-[10px] font-bold text-slate-400 tracking-widest"
   }, "BUILDING SOLUTION")), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] font-medium text-slate-500 truncate max-w-[115mm]"
-  }, projectTitle, " · ", address)), /*#__PURE__*/React.createElement("section", {
+  }, projectTitle, " \xB7 ", address)), /*#__PURE__*/React.createElement("section", {
     className: "mb-3"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between mb-1"
@@ -9857,31 +10014,31 @@ function App() {
     className: "text-[12.5px] font-extrabold text-fastfive-main flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement("span", {
     className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-  }), "00-1. 대상지 기본 개요"), /*#__PURE__*/React.createElement("span", {
+  }), "00-1. \uB300\uC0C1\uC9C0 \uAE30\uBCF8 \uAC1C\uC694"), /*#__PURE__*/React.createElement("span", {
     className: "text-[9.5px] text-slate-400"
-  }, "공통 대지 조건")), /*#__PURE__*/React.createElement("table", {
+  }, "\uACF5\uD1B5 \uB300\uC9C0 \uC870\uAC74")), /*#__PURE__*/React.createElement("table", {
     className: "a4-table tabular-nums"
   }, /*#__PURE__*/React.createElement("tbody", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
     className: "w-[15%]"
-  }, "대지 위치"), /*#__PURE__*/React.createElement("td", {
+  }, "\uB300\uC9C0 \uC704\uCE58"), /*#__PURE__*/React.createElement("td", {
     className: "w-[35%] font-bold text-slate-900"
   }, address), /*#__PURE__*/React.createElement("th", {
     className: "w-[15%]"
-  }, "대지 면적"), /*#__PURE__*/React.createElement("td", {
+  }, "\uB300\uC9C0 \uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
     className: "w-[35%] font-bold"
-  }, formatNum2(landAreaSqm), " ㎡ (", formatNum2(landAreaPyung), "평)")), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "용도 지역"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(landAreaSqm), " \u33A1 (", formatNum2(landAreaPyung), "\uD3C9)")), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uC6A9\uB3C4 \uC9C0\uC5ED"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
     className: "font-semibold"
   }, zoning.join(', ')), isDistrictPlan && /*#__PURE__*/React.createElement("span", {
     className: "text-[9.5px] text-rose-600 font-bold block mt-0.5"
-  }, "※ 지구단위계획구역 (", districtPlanNote || '제한사항 확인', ")")), /*#__PURE__*/React.createElement("th", null, "법정 건폐율 / 용적률"), /*#__PURE__*/React.createElement("td", {
+  }, "\u203B \uC9C0\uAD6C\uB2E8\uC704\uACC4\uD68D\uAD6C\uC5ED (", districtPlanNote || '제한사항 확인', ")")), /*#__PURE__*/React.createElement("th", null, "\uBC95\uC815 \uAC74\uD3D0\uC728 / \uC6A9\uC801\uB960"), /*#__PURE__*/React.createElement("td", {
     className: "font-bold text-slate-900"
-  }, "건폐율 ", /*#__PURE__*/React.createElement("span", {
+  }, "\uAC74\uD3D0\uC728 ", /*#__PURE__*/React.createElement("span", {
     className: "text-fastfive-main"
-  }, formatNum2(legalBcr), "%"), " 이하 / 용적률 ", /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(legalBcr), "%"), " \uC774\uD558 / \uC6A9\uC801\uB960 ", /*#__PURE__*/React.createElement("span", {
     className: "text-fastfive-main"
-  }, formatNum2(legalFar), "%"), " 이하")), addrInfo && (addrInfo.jimok || addrInfo.price) && /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "지목 / 공시지가"), /*#__PURE__*/React.createElement("td", {
+  }, formatNum2(legalFar), "%"), " \uC774\uD558")), addrInfo && (addrInfo.jimok || addrInfo.price) && /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uC9C0\uBAA9 / \uACF5\uC2DC\uC9C0\uAC00"), /*#__PURE__*/React.createElement("td", {
     className: "font-semibold"
-  }, addrInfo.jimok || '-', addrInfo.price ? ` · ${Number(String(addrInfo.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR')}원/㎡` : ''), /*#__PURE__*/React.createElement("th", null, "자료 기준"), /*#__PURE__*/React.createElement("td", null, "국토교통부 토지특성정보 ", addrInfo.stdr || '', addrInfo.pnu ? /*#__PURE__*/React.createElement("span", {
+  }, addrInfo.jimok || '-', addrInfo.price ? ` · ${Number(String(addrInfo.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR')}원/㎡` : ''), /*#__PURE__*/React.createElement("th", null, "\uC790\uB8CC \uAE30\uC900"), /*#__PURE__*/React.createElement("td", null, "\uAD6D\uD1A0\uAD50\uD1B5\uBD80 \uD1A0\uC9C0\uD2B9\uC131\uC815\uBCF4 ", addrInfo.stdr || '', addrInfo.pnu ? /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-400 block"
   }, "PNU ", addrInfo.pnu) : null))))), /*#__PURE__*/React.createElement("section", {
     className: "mb-2.5"
@@ -9891,13 +10048,13 @@ function App() {
     className: "text-[12.5px] font-extrabold text-fastfive-main flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement("span", {
     className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-  }), "00-2. 대안별(ALT) 사업성 종합 비교 장표"), /*#__PURE__*/React.createElement("span", {
+  }), "00-2. \uB300\uC548\uBCC4(ALT) \uC0AC\uC5C5\uC131 \uC885\uD569 \uBE44\uAD50 \uC7A5\uD45C"), /*#__PURE__*/React.createElement("span", {
     className: "text-[9.5px] text-slate-400"
-  }, "활성 대안 ", enabledAlts.length, "개안 비교 · 이자 월 단위 기준")), /*#__PURE__*/React.createElement("table", {
+  }, "\uD65C\uC131 \uB300\uC548 ", enabledAlts.length, "\uAC1C\uC548 \uBE44\uAD50 \xB7 \uC774\uC790 \uC6D4 \uB2E8\uC704 \uAE30\uC900")), /*#__PURE__*/React.createElement("table", {
     className: "a4-table tabular-nums"
   }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
     className: "w-[21%]"
-  }, "검토 항목"), enabledAlts.map(a => /*#__PURE__*/React.createElement("th", {
+  }, "\uAC80\uD1A0 \uD56D\uBAA9"), enabledAlts.map(a => /*#__PURE__*/React.createElement("th", {
     key: a.id,
     style: {
       width: `${79 / enabledAlts.length}%`
@@ -9909,119 +10066,119 @@ function App() {
     className: "text-[9.5px] font-bold text-slate-800"
   }, a.title))))), /*#__PURE__*/React.createElement("tbody", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "전체 사업기간"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uCCB4 \uC0AC\uC5C5\uAE30\uAC04"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right"
   }, /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-900"
-  }, "총 ", a.metrics.totalPeriodMonths, "개월"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, "\uCD1D ", a.metrics.totalPeriodMonths, "\uAC1C\uC6D4"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-500 block"
-  }, "설계", a.metrics.periodDesign, "(철거", a.metrics.periodDemolition, "병행)·건축공사", a.metrics.periodConstruction, "·인테리어공사", a.metrics.periodInterior)))), /*#__PURE__*/React.createElement("tr", {
+  }, "\uC124\uACC4", a.metrics.periodDesign, "(\uCCA0\uAC70", a.metrics.periodDemolition, "\uBCD1\uD589)\xB7\uAC74\uCD95\uACF5\uC0AC", a.metrics.periodConstruction, "\xB7\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC", a.metrics.periodInterior)))), /*#__PURE__*/React.createElement("tr", {
     className: "row-alt"
   }, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "건축 규모 (층수)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uAC74\uCD95 \uADDC\uBAA8 (\uCE35\uC218)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right"
   }, /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-900"
-  }, "지상 ", a.metrics.aboveCount, "층 / 지하 ", a.metrics.belowCount, "층"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, "\uC9C0\uC0C1 ", a.metrics.aboveCount, "\uCE35 / \uC9C0\uD558 ", a.metrics.belowCount, "\uCE35"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-500 block"
-  }, "전체 ", a.metrics.aboveCount + a.metrics.belowCount, "개층")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uCCB4 ", a.metrics.aboveCount + a.metrics.belowCount, "\uAC1C\uCE35")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "건축면적 (건폐율)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uAC74\uCD95\uBA74\uC801 (\uAC74\uD3D0\uC728)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right"
-  }, formatNum2(a.metrics.buildingAreaSqm), "㎡ (", formatNum2(a.metrics.buildingAreaPyung), "평)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(a.metrics.buildingAreaSqm), "\u33A1 (", formatNum2(a.metrics.buildingAreaPyung), "\uD3C9)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] font-semibold text-slate-600 block"
-  }, "계획 ", formatNum2(a.metrics.bcr), "% ", /*#__PURE__*/React.createElement("span", {
+  }, "\uACC4\uD68D ", formatNum2(a.metrics.bcr), "% ", /*#__PURE__*/React.createElement("span", {
     className: "text-slate-400"
-  }, "(법정 ", formatNum2(legalBcr), "%)"))))), /*#__PURE__*/React.createElement("tr", {
+  }, "(\uBC95\uC815 ", formatNum2(legalBcr), "%)"))))), /*#__PURE__*/React.createElement("tr", {
     className: "row-alt"
   }, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "연면적 / 전용면적"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 / \uC804\uC6A9\uBA74\uC801"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right"
-  }, "연 ", formatNum2(a.metrics.totalGrossAreaPyung), "평 (", formatNum2(a.metrics.totalGrossAreaSqm), "㎡)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, "\uC5F0 ", formatNum2(a.metrics.totalGrossAreaPyung), "\uD3C9 (", formatNum2(a.metrics.totalGrossAreaSqm), "\u33A1)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[9px] font-bold text-fastfive-main block"
-  }, "전용 ", formatNum2(a.metrics.totalExclusiveAreaPyung), "평 (", formatNum2(a.metrics.totalExclusiveAreaSqm), "㎡)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uC804\uC6A9 ", formatNum2(a.metrics.totalExclusiveAreaPyung), "\uD3C9 (", formatNum2(a.metrics.totalExclusiveAreaSqm), "\u33A1)")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "용적률 산정 / 용적률"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC6A9\uC801\uB960 \uC0B0\uC815 / \uC6A9\uC801\uB960"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right"
-  }, formatNum2(a.metrics.totalFarAreaPyung), "평 (", formatNum2(a.metrics.totalFarAreaSqm), "㎡)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, formatNum2(a.metrics.totalFarAreaPyung), "\uD3C9 (", formatNum2(a.metrics.totalFarAreaSqm), "\u33A1)", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[9px] font-bold text-fastfive-main block"
-  }, "계획 ", formatNum2(a.metrics.far), "% ", /*#__PURE__*/React.createElement("span", {
+  }, "\uACC4\uD68D ", formatNum2(a.metrics.far), "% ", /*#__PURE__*/React.createElement("span", {
     className: "font-normal text-slate-400"
-  }, "(법정 ", formatNum2(legalFar), "%)"))))), /*#__PURE__*/React.createElement("tr", {
+  }, "(\uBC95\uC815 ", formatNum2(legalFar), "%)"))))), /*#__PURE__*/React.createElement("tr", {
     className: "row-alt"
   }, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "공사비 합계 (건축+인테리어공사)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uACF5\uC0AC\uBE44 \uD569\uACC4 (\uAC74\uCD95+\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right font-bold text-fastfive-main"
   }, formatMoneyEuk(a.metrics.pureConstructionCost), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-500 font-normal block"
-  }, "연면적 ", formatNum(a.metrics.units.pureConstruction), "원/평")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+  }, "\uC5F0\uBA74\uC801 ", formatNum(a.metrics.units.pureConstruction), "\uC6D0/\uD3C9")))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "총 사업비 합계 (전체)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D \uC0AC\uC5C5\uBE44 \uD569\uACC4 (\uC804\uCCB4)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right font-extrabold text-slate-900"
   }, formatMoneyEuk(a.metrics.totalProjectCost), a.usePurchase && /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-amber-800 font-bold block"
-  }, "(매입가 ", formatMoneyEuk(a.purchasePrice), " 포함)"), /*#__PURE__*/React.createElement("span", {
+  }, "(\uB9E4\uC785\uAC00 ", formatMoneyEuk(a.purchasePrice), " \uD3EC\uD568)"), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] font-normal text-slate-500 block"
-  }, "연면적 ", formatNum(a.metrics.units.total), "원/평")))), /*#__PURE__*/React.createElement("tr", {
+  }, "\uC5F0\uBA74\uC801 ", formatNum(a.metrics.units.total), "\uC6D0/\uD3C9")))), /*#__PURE__*/React.createElement("tr", {
     className: "row-alt"
   }, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "[총 대출금액, 월 이자]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right font-bold text-slate-900"
   }, a.metrics.loanEnabled === false ? /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 font-semibold"
-  }, "대출 없음 (전액 자기자금)") : /*#__PURE__*/React.createElement(React.Fragment, null, "[", formatMoneyEuk(a.metrics.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+  }, "\uB300\uCD9C \uC5C6\uC74C (\uC804\uC561 \uC790\uAE30\uC790\uAE08)") : /*#__PURE__*/React.createElement(React.Fragment, null, "[", formatMoneyEuk(a.metrics.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
   }, formatMoneyEuk(a.metrics.totalMonthlyInterest)), "]", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-500 font-normal block"
-  }, "기성안분 기간이자 ", formatMoneyEuk(a.metrics.totalPeriodInterest)))))), /*#__PURE__*/React.createElement("tr", {
+  }, "\uAE30\uC131\uC548\uBD84 \uAE30\uAC04\uC774\uC790 ", formatMoneyEuk(a.metrics.totalPeriodInterest)))))), /*#__PURE__*/React.createElement("tr", {
     className: "row-alt"
   }, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "[각 대출금액, 월 이자]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "[\uAC01 \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right text-[8.5px] leading-[1.32]"
   }, a.metrics.loanEnabled === false ? /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 font-semibold"
-  }, "대출 없음") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", null, "매입 [", formatMoneyEuk(a.metrics.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+  }, "\uB300\uCD9C \uC5C6\uC74C") : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", null, "\uB9E4\uC785 [", formatMoneyEuk(a.metrics.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
-  }, formatMoneyEuk(a.metrics.purchaseMonthlyInterest)), "]"), /*#__PURE__*/React.createElement("div", null, "공사 [", formatMoneyEuk(a.metrics.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+  }, formatMoneyEuk(a.metrics.purchaseMonthlyInterest)), "]"), /*#__PURE__*/React.createElement("div", null, "\uACF5\uC0AC [", formatMoneyEuk(a.metrics.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
     className: "text-rose-600"
   }, formatMoneyEuk(a.metrics.constructionFullMonthlyInterest)), "]"))))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
     className: "font-bold bg-slate-50/80 text-center text-[9.5px]"
-  }, "목표 임대수익 (대표안)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uBAA9\uD45C \uC784\uB300\uC218\uC775 (\uB300\uD45C\uC548)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right font-bold text-slate-800"
-  }, "월 ", formatMoneyEuk(a.metrics.primaryScenario.monthly), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, "\uC6D4 ", formatMoneyEuk(a.metrics.primaryScenario.monthly), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     className: "text-[8.5px] text-slate-500 font-normal block"
-  }, "연 ", formatMoneyEuk(a.metrics.primaryScenario.annual), " (", a.metrics.primaryScenario.shortLabel, ")")))), /*#__PURE__*/React.createElement("tr", {
+  }, "\uC5F0 ", formatMoneyEuk(a.metrics.primaryScenario.annual), " (", a.metrics.primaryScenario.shortLabel, ")")))), /*#__PURE__*/React.createElement("tr", {
     className: "row-highlight"
   }, /*#__PURE__*/React.createElement("td", {
     className: "text-center text-[9.5px]"
-  }, "총사업비 대비 수익률"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uCD1D\uC0AC\uC5C5\uBE44 \uB300\uBE44 \uC218\uC775\uB960"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right text-[11px] font-extrabold"
   }, formatNum2(a.metrics.primaryScenario.yieldRate), "%"))), /*#__PURE__*/React.createElement("tr", {
     className: "row-primary"
   }, /*#__PURE__*/React.createElement("td", {
     className: "text-center text-[9.5px]"
-  }, "예상 매각가 (Exit Value)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
+  }, "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (Exit Value)"), enabledAlts.map(a => /*#__PURE__*/React.createElement("td", {
     key: a.id,
     className: "text-right text-[11px] font-extrabold"
   }, formatMoneyEuk(a.metrics.primaryScenario.salePrice), /*#__PURE__*/React.createElement("span", {
     className: "block text-[8.5px] font-medium text-emerald-200"
-  }, "Cap Rate ", formatNum2(a.capRate), "% 기준"))))))), /*#__PURE__*/React.createElement("section", {
+  }, "Cap Rate ", formatNum2(a.capRate), "% \uAE30\uC900"))))))), /*#__PURE__*/React.createElement("section", {
     className: "bg-fastfive-bg/75 border border-fastfive-light/30 rounded-xl p-2.5"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-[10.5px] font-extrabold text-fastfive-main mb-0.5 flex items-center gap-1.5"
@@ -10029,30 +10186,30 @@ function App() {
     name: "check-circle-2",
     size: 13,
     className: "text-fastfive-main"
-  }), " 대안별 종합 비교 및 검토 의견"), /*#__PURE__*/React.createElement("p", {
+  }), " \uB300\uC548\uBCC4 \uC885\uD569 \uBE44\uAD50 \uBC0F \uAC80\uD1A0 \uC758\uACAC"), /*#__PURE__*/React.createElement("p", {
     className: "text-[9.5px] leading-[1.48] text-slate-700 break-keep"
-  }, "대상지(", /*#__PURE__*/React.createElement("strong", {
+  }, "\uB300\uC0C1\uC9C0(", /*#__PURE__*/React.createElement("strong", {
     className: "text-slate-900"
-  }, address), ", 대지면적 ", formatNum2(landAreaPyung), "평, 법정 ", formatNum2(legalBcr), "% · ", formatNum2(legalFar), "%)에 대해 총 ", /*#__PURE__*/React.createElement("strong", {
+  }, address), ", \uB300\uC9C0\uBA74\uC801 ", formatNum2(landAreaPyung), "\uD3C9, \uBC95\uC815 ", formatNum2(legalBcr), "% \xB7 ", formatNum2(legalFar), "%)\uC5D0 \uB300\uD574 \uCD1D ", /*#__PURE__*/React.createElement("strong", {
     className: "text-fastfive-main"
-  }, enabledAlts.length, "개 대안(", enabledAlts.map(a => a.code).join(', '), ")"), "을 검토한 결과,", bestSaleAlt && /*#__PURE__*/React.createElement(React.Fragment, null, " 예상 매각가는 ", /*#__PURE__*/React.createElement("strong", {
+  }, enabledAlts.length, "\uAC1C \uB300\uC548(", enabledAlts.map(a => a.code).join(', '), ")"), "\uC744 \uAC80\uD1A0\uD55C \uACB0\uACFC,", bestSaleAlt && /*#__PURE__*/React.createElement(React.Fragment, null, " \uC608\uC0C1 \uB9E4\uAC01\uAC00\uB294 ", /*#__PURE__*/React.createElement("strong", {
     className: "text-slate-900"
-  }, bestSaleAlt.code, "(", bestSaleAlt.title, ")"), "가 ", /*#__PURE__*/React.createElement("strong", {
+  }, bestSaleAlt.code, "(", bestSaleAlt.title, ")"), "\uAC00 ", /*#__PURE__*/React.createElement("strong", {
     className: "text-fastfive-main"
-  }, formatMoneyEuk(bestSaleAlt.metrics.primaryScenario.salePrice)), "로 가장 높으며,"), bestYieldAlt && /*#__PURE__*/React.createElement(React.Fragment, null, " 수익률은 ", /*#__PURE__*/React.createElement("strong", {
+  }, formatMoneyEuk(bestSaleAlt.metrics.primaryScenario.salePrice)), "\uB85C \uAC00\uC7A5 \uB192\uC73C\uBA70,"), bestYieldAlt && /*#__PURE__*/React.createElement(React.Fragment, null, " \uC218\uC775\uB960\uC740 ", /*#__PURE__*/React.createElement("strong", {
     className: "text-slate-900"
-  }, bestYieldAlt.code, "(", bestYieldAlt.title, ")"), "가 ", /*#__PURE__*/React.createElement("strong", {
+  }, bestYieldAlt.code, "(", bestYieldAlt.title, ")"), "\uAC00 ", /*#__PURE__*/React.createElement("strong", {
     className: "text-fastfive-main"
-  }, formatNum2(bestYieldAlt.metrics.primaryScenario.yieldRate), "%"), "로 가장 우수합니다."), " ", "대안별 사업기간·대출 및 세부 수지는 후속 페이지에 수록되어 있습니다."), enabledAlts.some(a => a.customOpinion && a.customOpinion.trim() !== '') && /*#__PURE__*/React.createElement("div", {
+  }, formatNum2(bestYieldAlt.metrics.primaryScenario.yieldRate), "%"), "\uB85C \uAC00\uC7A5 \uC6B0\uC218\uD569\uB2C8\uB2E4."), " ", "\uB300\uC548\uBCC4 \uC0AC\uC5C5\uAE30\uAC04\xB7\uB300\uCD9C \uBC0F \uC138\uBD80 \uC218\uC9C0\uB294 \uD6C4\uC18D \uD398\uC774\uC9C0\uC5D0 \uC218\uB85D\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."), enabledAlts.some(a => a.customOpinion && a.customOpinion.trim() !== '') && /*#__PURE__*/React.createElement("div", {
     className: "mt-1.5 pt-1.5 border-t border-fastfive-main/20 space-y-0.5 text-[9px] leading-[1.45] text-slate-800 break-keep"
   }, enabledAlts.filter(a => a.customOpinion && a.customOpinion.trim() !== '').map(a => /*#__PURE__*/React.createElement("div", {
     key: a.id,
     className: "whitespace-pre-line"
   }, /*#__PURE__*/React.createElement("strong", {
     className: "text-fastfive-main"
-  }, "• [", a.code, "] 의견 : "), a.customOpinion))))), /*#__PURE__*/React.createElement("div", {
+  }, "\u2022 [", a.code, "] \uC758\uACAC : "), a.customOpinion))))), /*#__PURE__*/React.createElement("div", {
     className: "border-t border-slate-200 pt-1.5 flex justify-between items-center text-[9.5px] text-slate-400"
-  }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION · VALUE CONSULTING"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION \xB7 VALUE CONSULTING"), /*#__PURE__*/React.createElement("span", {
     className: "font-bold text-slate-600 tabular-nums"
   }, "02 / ", String(totalA4Pages).padStart(2, '0')))), enabledAlts.map((altItem, altIdx) => {
     const am = altItem.metrics;
@@ -10072,7 +10229,7 @@ function App() {
       className: "font-extrabold text-[12.5px] text-slate-900"
     }, altItem.title)), /*#__PURE__*/React.createElement("div", {
       className: "text-[10px] font-medium text-slate-500 truncate max-w-[90mm]"
-    }, projectTitle, " · ", address)), /*#__PURE__*/React.createElement("section", {
+    }, projectTitle, " \xB7 ", address)), /*#__PURE__*/React.createElement("section", {
       className: "mb-4"
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex items-center justify-between mb-1.5"
@@ -10080,73 +10237,73 @@ function App() {
       className: "text-[13px] font-extrabold text-fastfive-main flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement("span", {
       className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-    }), "[", altItem.code, "] 01. 사업·건축 개요 및 사업기간"), /*#__PURE__*/React.createElement("span", {
+    }), "[", altItem.code, "] 01. \uC0AC\uC5C5\xB7\uAC74\uCD95 \uAC1C\uC694 \uBC0F \uC0AC\uC5C5\uAE30\uAC04"), /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-400"
-    }, "단위: ㎡, 평, %, 개월")), /*#__PURE__*/React.createElement("table", {
+    }, "\uB2E8\uC704: \u33A1, \uD3C9, %, \uAC1C\uC6D4")), /*#__PURE__*/React.createElement("table", {
       className: "a4-table tabular-nums"
     }, /*#__PURE__*/React.createElement("tbody", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
       className: "w-[18%]"
-    }, "대지 위치"), /*#__PURE__*/React.createElement("td", {
+    }, "\uB300\uC9C0 \uC704\uCE58"), /*#__PURE__*/React.createElement("td", {
       className: "w-[32%] font-bold text-slate-900"
     }, address), /*#__PURE__*/React.createElement("th", {
       className: "w-[18%]"
-    }, "용도 지역"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC6A9\uB3C4 \uC9C0\uC5ED"), /*#__PURE__*/React.createElement("td", {
       className: "w-[32%]"
     }, /*#__PURE__*/React.createElement("span", {
       className: "font-semibold"
     }, zoning.join(', ')), isDistrictPlan && /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-rose-600 font-bold block mt-0.5"
-    }, "※ 지구단위계획구역 (", districtPlanNote || '제한사항 확인', ")"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "대지 면적"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
+    }, "\u203B \uC9C0\uAD6C\uB2E8\uC704\uACC4\uD68D\uAD6C\uC5ED (", districtPlanNote || '제한사항 확인', ")"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uB300\uC9C0 \uBA74\uC801"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
       className: "font-bold"
-    }, formatNum2(landAreaSqm)), " ㎡ (", formatNum2(landAreaPyung), "평)"), /*#__PURE__*/React.createElement("th", null, "건축 면적"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
+    }, formatNum2(landAreaSqm)), " \u33A1 (", formatNum2(landAreaPyung), "\uD3C9)"), /*#__PURE__*/React.createElement("th", null, "\uAC74\uCD95 \uBA74\uC801"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("span", {
       className: "font-bold"
-    }, formatNum2(am.buildingAreaSqm)), " ㎡ (", formatNum2(am.buildingAreaPyung), "평)")), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "건축 규모"), /*#__PURE__*/React.createElement("td", {
+    }, formatNum2(am.buildingAreaSqm)), " \u33A1 (", formatNum2(am.buildingAreaPyung), "\uD3C9)")), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uAC74\uCD95 \uADDC\uBAA8"), /*#__PURE__*/React.createElement("td", {
       colSpan: 3
     }, /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-900"
-    }, "지상 ", am.aboveCount, "층 / 지하 ", am.belowCount, "층"), /*#__PURE__*/React.createElement("span", {
+    }, "\uC9C0\uC0C1 ", am.aboveCount, "\uCE35 / \uC9C0\uD558 ", am.belowCount, "\uCE35"), /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-500"
-    }, " (전체 ", am.aboveCount + am.belowCount, "개층)"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "건폐율 / 용적률"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+    }, " (\uC804\uCCB4 ", am.aboveCount + am.belowCount, "\uAC1C\uCE35)"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uAC74\uD3D0\uC728 / \uC6A9\uC801\uB960"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
       className: "font-bold"
-    }, "계획 ", formatNum2(am.bcr), "%"), " ", /*#__PURE__*/React.createElement("span", {
+    }, "\uACC4\uD68D ", formatNum2(am.bcr), "%"), " ", /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-500"
-    }, "(법정 ", formatNum2(legalBcr), "%)"), ' / ', /*#__PURE__*/React.createElement("span", {
+    }, "(\uBC95\uC815 ", formatNum2(legalBcr), "%)"), ' / ', /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-fastfive-main"
-    }, "계획 ", formatNum2(am.far), "%"), " ", /*#__PURE__*/React.createElement("span", {
+    }, "\uACC4\uD68D ", formatNum2(am.far), "%"), " ", /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-500"
-    }, "(법정 ", formatNum2(legalFar), "%)"))), /*#__PURE__*/React.createElement("th", null, "연면적 / 전용면적"), /*#__PURE__*/React.createElement("td", null, "연 ", /*#__PURE__*/React.createElement("span", {
+    }, "(\uBC95\uC815 ", formatNum2(legalFar), "%)"))), /*#__PURE__*/React.createElement("th", null, "\uC5F0\uBA74\uC801 / \uC804\uC6A9\uBA74\uC801"), /*#__PURE__*/React.createElement("td", null, "\uC5F0 ", /*#__PURE__*/React.createElement("span", {
       className: "font-bold"
-    }, formatNum2(am.totalGrossAreaPyung), "평"), " / 전용 ", /*#__PURE__*/React.createElement("span", {
+    }, formatNum2(am.totalGrossAreaPyung), "\uD3C9"), " / \uC804\uC6A9 ", /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-fastfive-main"
-    }, formatNum2(am.totalExclusiveAreaPyung), "평"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "사업기간 합계"), /*#__PURE__*/React.createElement("td", {
+    }, formatNum2(am.totalExclusiveAreaPyung), "\uD3C9"))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\uC0AC\uC5C5\uAE30\uAC04 \uD569\uACC4"), /*#__PURE__*/React.createElement("td", {
       className: "font-extrabold text-fastfive-main"
-    }, "총 ", am.totalPeriodMonths, "개월"), /*#__PURE__*/React.createElement("th", null, "공정별 기간"), /*#__PURE__*/React.createElement("td", {
+    }, "\uCD1D ", am.totalPeriodMonths, "\uAC1C\uC6D4"), /*#__PURE__*/React.createElement("th", null, "\uACF5\uC815\uBCC4 \uAE30\uAC04"), /*#__PURE__*/React.createElement("td", {
       className: "text-[9.5px] font-semibold"
-    }, "설계 ", am.periodDesign, "M(철거 ", am.periodDemolition, "M 병행) · 건축공사 ", am.periodConstruction, "M · 인테리어공사 ", am.periodInterior, "M"))))), /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("div", {
+    }, "\uC124\uACC4 ", am.periodDesign, "M(\uCCA0\uAC70 ", am.periodDemolition, "M \uBCD1\uD589) \xB7 \uAC74\uCD95\uACF5\uC0AC ", am.periodConstruction, "M \xB7 \uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC ", am.periodInterior, "M"))))), /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("div", {
       className: "flex items-center justify-between mb-1.5"
     }, /*#__PURE__*/React.createElement("h2", {
       className: "text-[13px] font-extrabold text-fastfive-main flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement("span", {
       className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-    }), "[", altItem.code, "] 02. 층별 면적 및 활용 계획"), /*#__PURE__*/React.createElement("span", {
+    }), "[", altItem.code, "] 02. \uCE35\uBCC4 \uBA74\uC801 \uBC0F \uD65C\uC6A9 \uACC4\uD68D"), /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-400"
-    }, "전용률: ", formatNum2(am.exclusiveRatio), "%")), /*#__PURE__*/React.createElement("table", {
+    }, "\uC804\uC6A9\uB960: ", formatNum2(am.exclusiveRatio), "%")), /*#__PURE__*/React.createElement("table", {
       className: "a4-table tabular-nums"
     }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
       className: "w-[11%]"
-    }, "층수"), /*#__PURE__*/React.createElement("th", {
+    }, "\uCE35\uC218"), /*#__PURE__*/React.createElement("th", {
       className: "w-[17%]"
-    }, "용도"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC6A9\uB3C4"), /*#__PURE__*/React.createElement("th", {
       className: "w-[12%]"
-    }, "바닥(㎡)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uBC14\uB2E5(\u33A1)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[11%]"
-    }, "바닥(평)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uBC14\uB2E5(\uD3C9)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[12%]"
-    }, "전용(㎡)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC804\uC6A9(\u33A1)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[11%]"
-    }, "전용(평)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC804\uC6A9(\uD3C9)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[26%]"
-    }, "비고"))), /*#__PURE__*/React.createElement("tbody", null, am.sortedFloors.map((f, idx) => /*#__PURE__*/React.createElement("tr", {
+    }, "\uBE44\uACE0"))), /*#__PURE__*/React.createElement("tbody", null, am.sortedFloors.map((f, idx) => /*#__PURE__*/React.createElement("tr", {
       key: f.id,
       className: idx % 2 === 1 ? 'row-alt' : ''
     }, /*#__PURE__*/React.createElement("td", {
@@ -10165,11 +10322,11 @@ function App() {
       className: "text-left text-slate-600 text-[9.5px]"
     }, f.isAboveGround && f.excludeFromFar && /*#__PURE__*/React.createElement("span", {
       className: "inline-block text-[9px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded mr-1"
-    }, "용적률 제외"), f.note && f.note !== '-' ? f.note : !f.excludeFromFar ? '-' : ''))), /*#__PURE__*/React.createElement("tr", {
+    }, "\uC6A9\uC801\uB960 \uC81C\uC678"), f.note && f.note !== '-' ? f.note : !f.excludeFromFar ? '-' : ''))), /*#__PURE__*/React.createElement("tr", {
       className: "row-highlight"
     }, /*#__PURE__*/React.createElement("td", {
       className: "text-center"
-    }, "합계"), /*#__PURE__*/React.createElement("td", {
+    }, "\uD569\uACC4"), /*#__PURE__*/React.createElement("td", {
       className: "text-center"
     }, "-"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
@@ -10183,9 +10340,9 @@ function App() {
       className: "text-left text-[9.5px]"
     }, am.farExcludedAreaSqm > 0 ? `용적률 산정: ${formatNum2(am.totalFarAreaSqm)}㎡` : '-')))), /*#__PURE__*/React.createElement("p", {
       className: "text-[9.5px] text-slate-400 mt-1.5"
-    }, "※ 상기 건축 개요, 사업기간 및 층별 면적은 초기 기획 검토안으로, 향후 인허가 및 실시설계 과정에서 일부 조정될 수 있습니다."))), /*#__PURE__*/React.createElement("div", {
+    }, "\u203B \uC0C1\uAE30 \uAC74\uCD95 \uAC1C\uC694, \uC0AC\uC5C5\uAE30\uAC04 \uBC0F \uCE35\uBCC4 \uBA74\uC801\uC740 \uCD08\uAE30 \uAE30\uD68D \uAC80\uD1A0\uC548\uC73C\uB85C, \uD5A5\uD6C4 \uC778\uD5C8\uAC00 \uBC0F \uC2E4\uC2DC\uC124\uACC4 \uACFC\uC815\uC5D0\uC11C \uC77C\uBD80 \uC870\uC815\uB420 \uC218 \uC788\uC2B5\uB2C8\uB2E4."))), /*#__PURE__*/React.createElement("div", {
       className: "border-t border-slate-200 pt-1.5 flex justify-between items-center text-[9.5px] text-slate-400"
-    }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION · ", altItem.code, " (", altItem.title, ")"), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION \xB7 ", altItem.code, " (", altItem.title, ")"), /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-600 tabular-nums"
     }, String(pageNumA).padStart(2, '0'), " / ", String(totalA4Pages).padStart(2, '0')))), /*#__PURE__*/React.createElement("div", {
       className: "a4-page a4-content-page text-slate-800"
@@ -10199,7 +10356,7 @@ function App() {
       className: "font-extrabold text-[12.5px] text-slate-900"
     }, altItem.title)), /*#__PURE__*/React.createElement("div", {
       className: "text-[10px] font-medium text-slate-500 truncate max-w-[90mm]"
-    }, projectTitle, " · ", address)), /*#__PURE__*/React.createElement("section", {
+    }, projectTitle, " \xB7 ", address)), /*#__PURE__*/React.createElement("section", {
       className: "mb-3.5"
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex items-center justify-between mb-1"
@@ -10207,31 +10364,31 @@ function App() {
       className: "text-[13px] font-extrabold text-fastfive-main flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement("span", {
       className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-    }), "[", altItem.code, "] 03. 총 사업비 및 자금 조달 계획"), /*#__PURE__*/React.createElement("span", {
+    }), "[", altItem.code, "] 03. \uCD1D \uC0AC\uC5C5\uBE44 \uBC0F \uC790\uAE08 \uC870\uB2EC \uACC4\uD68D"), /*#__PURE__*/React.createElement("span", {
       className: "text-[9.5px] text-slate-400"
-    }, am.loanEnabled === false ? '대출 없음 (전액 자기자금)' : /*#__PURE__*/React.createElement(React.Fragment, null, "[총 대출금액, 월 이자]: [", formatMoneyEuk(am.totalLoanAmount), ", ", formatMoneyEuk(am.totalMonthlyInterest), "]"))), /*#__PURE__*/React.createElement("div", {
+    }, am.loanEnabled === false ? '대출 없음 (전액 자기자금)' : /*#__PURE__*/React.createElement(React.Fragment, null, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]: [", formatMoneyEuk(am.totalLoanAmount), ", ", formatMoneyEuk(am.totalMonthlyInterest), "]"))), /*#__PURE__*/React.createElement("div", {
       className: "grid grid-cols-3 gap-2.5 mb-2.5 tabular-nums"
     }, /*#__PURE__*/React.createElement("div", {
       className: "bg-fastfive-bg border border-fastfive-light/30 rounded-lg px-3 py-1.5"
     }, /*#__PURE__*/React.createElement("div", {
       className: "text-[9.5px] font-bold text-fastfive-main mb-0.5"
-    }, "총 예상 사업비 ", altItem.usePurchase ? '(매입가 포함)' : ''), /*#__PURE__*/React.createElement("div", {
+    }, "\uCD1D \uC608\uC0C1 \uC0AC\uC5C5\uBE44 ", altItem.usePurchase ? '(매입가 포함)' : ''), /*#__PURE__*/React.createElement("div", {
       className: "text-[14px] font-extrabold text-fastfive-main"
     }, formatMoneyEuk(am.totalProjectCost))), /*#__PURE__*/React.createElement("div", {
       className: "bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5"
     }, /*#__PURE__*/React.createElement("div", {
       className: "text-[9.5px] font-bold text-slate-500 mb-0.5"
-    }, "[총 대출금액, 월 이자]"), /*#__PURE__*/React.createElement("div", {
+    }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("div", {
       className: "text-[11px] font-extrabold text-slate-900"
     }, am.loanEnabled === false ? /*#__PURE__*/React.createElement("span", {
       className: "text-slate-500"
-    }, "대출 없음") : /*#__PURE__*/React.createElement(React.Fragment, null, "[", formatMoneyEuk(am.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
+    }, "\uB300\uCD9C \uC5C6\uC74C") : /*#__PURE__*/React.createElement(React.Fragment, null, "[", formatMoneyEuk(am.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
       className: "text-rose-600"
     }, formatMoneyEuk(am.totalMonthlyInterest)), "]"))), /*#__PURE__*/React.createElement("div", {
       className: "bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5"
     }, /*#__PURE__*/React.createElement("div", {
       className: "text-[9.5px] font-bold text-slate-500 mb-0.5"
-    }, "공사비 기성안분 기간이자 (", am.periodConstruction, "M)"), /*#__PURE__*/React.createElement("div", {
+    }, "\uACF5\uC0AC\uBE44 \uAE30\uC131\uC548\uBD84 \uAE30\uAC04\uC774\uC790 (", am.periodConstruction, "M)"), /*#__PURE__*/React.createElement("div", {
       className: "text-[14px] font-extrabold text-rose-600"
     }, formatMoneyEuk(am.constructionPeriodInterest)))), /*#__PURE__*/React.createElement("div", {
       className: "grid grid-cols-12 gap-3 items-stretch"
@@ -10241,35 +10398,35 @@ function App() {
       className: "a4-table tabular-nums"
     }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
       className: "w-[35%]"
-    }, "사업비 세부 항목"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC0AC\uC5C5\uBE44 \uC138\uBD80 \uD56D\uBAA9"), /*#__PURE__*/React.createElement("th", {
       className: "w-[15%]"
-    }, "기준"), /*#__PURE__*/React.createElement("th", {
+    }, "\uAE30\uC900"), /*#__PURE__*/React.createElement("th", {
       className: "w-[26%]"
-    }, "금액 (원)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uAE08\uC561 (\uC6D0)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[24%]"
-    }, "평당 (원/평)"))), /*#__PURE__*/React.createElement("tbody", null, altItem.usePurchase && /*#__PURE__*/React.createElement("tr", {
+    }, "\uD3C9\uB2F9 (\uC6D0/\uD3C9)"))), /*#__PURE__*/React.createElement("tbody", null, altItem.usePurchase && /*#__PURE__*/React.createElement("tr", {
       className: "bg-amber-50/70"
     }, /*#__PURE__*/React.createElement("td", {
       className: "font-bold text-center text-amber-900"
-    }, "부동산 매입비"), /*#__PURE__*/React.createElement("td", {
+    }, "\uBD80\uB3D9\uC0B0 \uB9E4\uC785\uBE44"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px] font-bold text-amber-900"
-    }, "대지"), /*#__PURE__*/React.createElement("td", {
+    }, "\uB300\uC9C0"), /*#__PURE__*/React.createElement("td", {
       className: "text-right font-bold text-slate-900"
     }, formatNum(altItem.purchasePrice)), /*#__PURE__*/React.createElement("td", {
       className: "text-right font-extrabold text-amber-900"
     }, formatNum(am.units.purchase))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
       className: "font-semibold text-center bg-slate-50/70"
-    }, "철거비"), /*#__PURE__*/React.createElement("td", {
+    }, "\uCCA0\uAC70\uBE44"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px] text-slate-500"
-    }, "기존 지상층"), /*#__PURE__*/React.createElement("td", {
+    }, "\uAE30\uC874 \uC9C0\uC0C1\uCE35"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(altItem.demolitionCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(am.units.demolition))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
       className: "font-semibold text-center bg-slate-50/70"
-    }, "건축공사비"), /*#__PURE__*/React.createElement("td", {
+    }, "\uAC74\uCD95\uACF5\uC0AC\uBE44"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px] text-slate-500"
-    }, "연면적"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(altItem.constructionCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
@@ -10277,25 +10434,25 @@ function App() {
       className: "bg-fastfive-bg/60"
     }, /*#__PURE__*/React.createElement("td", {
       className: "font-bold text-center text-fastfive-main"
-    }, "인테리어공사 (TI)"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC (TI)"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9.5px] font-bold text-fastfive-main"
-    }, "전용"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC804\uC6A9"), /*#__PURE__*/React.createElement("td", {
       className: "text-right font-bold text-slate-900"
     }, formatNum(altItem.tiCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right font-extrabold text-fastfive-main"
     }, formatNum(am.units.ti))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
       className: "font-semibold text-center bg-slate-50/70"
-    }, "컨설팅 (설계/PM 등)"), /*#__PURE__*/React.createElement("td", {
+    }, "\uCEE8\uC124\uD305 (\uC124\uACC4/PM \uB4F1)"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px] text-slate-500"
-    }, "연면적"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(altItem.consultingCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(am.units.consulting))), /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
       className: "font-semibold text-center bg-slate-50/70"
-    }, "기타 예비비"), /*#__PURE__*/React.createElement("td", {
+    }, "\uAE30\uD0C0 \uC608\uBE44\uBE44"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px] text-slate-500"
-    }, "연면적"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(altItem.otherCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
@@ -10303,9 +10460,9 @@ function App() {
       className: "row-highlight"
     }, /*#__PURE__*/React.createElement("td", {
       className: "text-center"
-    }, "공사비 합계 (건축+인테리어)"), /*#__PURE__*/React.createElement("td", {
+    }, "\uACF5\uC0AC\uBE44 \uD569\uACC4 (\uAC74\uCD95+\uC778\uD14C\uB9AC\uC5B4)"), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px]"
-    }, "연면적"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(am.pureConstructionCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
@@ -10313,9 +10470,9 @@ function App() {
       className: "row-primary"
     }, /*#__PURE__*/React.createElement("td", {
       className: "text-center"
-    }, "총 사업비 합계 ", altItem.usePurchase ? '(매입포함)' : '(전체)'), /*#__PURE__*/React.createElement("td", {
+    }, "\uCD1D \uC0AC\uC5C5\uBE44 \uD569\uACC4 ", altItem.usePurchase ? '(매입포함)' : '(전체)'), /*#__PURE__*/React.createElement("td", {
       className: "text-center text-[9px]"
-    }, "연면적"), /*#__PURE__*/React.createElement("td", {
+    }, "\uC5F0\uBA74\uC801"), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
     }, formatNum(am.totalProjectCost)), /*#__PURE__*/React.createElement("td", {
       className: "text-right"
@@ -10325,39 +10482,39 @@ function App() {
       className: "text-[11px] text-slate-600 leading-relaxed"
     }, /*#__PURE__*/React.createElement("div", {
       className: "text-[11px] font-extrabold text-slate-800 pb-1 mb-2 border-b border-slate-200"
-    }, "자금 조달"), "대출 없음 (전액 자기자금)", /*#__PURE__*/React.createElement("br", null), "대출금액·이자 0원 · 자기자금 ", /*#__PURE__*/React.createElement("b", {
+    }, "\uC790\uAE08 \uC870\uB2EC"), "\uB300\uCD9C \uC5C6\uC74C (\uC804\uC561 \uC790\uAE30\uC790\uAE08)", /*#__PURE__*/React.createElement("br", null), "\uB300\uCD9C\uAE08\uC561\xB7\uC774\uC790 0\uC6D0 \xB7 \uC790\uAE30\uC790\uAE08 ", /*#__PURE__*/React.createElement("b", {
       className: "text-slate-900"
     }, formatMoneyEuk(am.equityAmount))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: "space-y-2"
     }, /*#__PURE__*/React.createElement("div", {
       className: "text-[11px] font-extrabold text-slate-800 pb-1 border-b border-slate-200"
-    }, "대출 구분별 [금액, 월 이자]"), /*#__PURE__*/React.createElement("div", {
+    }, "\uB300\uCD9C \uAD6C\uBD84\uBCC4 [\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("div", {
       className: "text-[10px] space-y-0.5"
     }, /*#__PURE__*/React.createElement("div", {
       className: "font-bold text-slate-700"
-    }, "매입금액 대비 대출 (LTV ", formatNum2(altItem.purchaseLoanRatio), "% · ", formatNum2(altItem.purchaseInterestRate), "%)"), /*#__PURE__*/React.createElement("div", {
+    }, "\uB9E4\uC785\uAE08\uC561 \uB300\uBE44 \uB300\uCD9C (LTV ", formatNum2(altItem.purchaseLoanRatio), "% \xB7 ", formatNum2(altItem.purchaseInterestRate), "%)"), /*#__PURE__*/React.createElement("div", {
       className: "font-extrabold text-slate-900"
     }, "[", formatMoneyEuk(am.purchaseLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
       className: "text-rose-600"
-    }, formatMoneyEuk(am.purchaseMonthlyInterest), "/월"), "]")), /*#__PURE__*/React.createElement("div", {
+    }, formatMoneyEuk(am.purchaseMonthlyInterest), "/\uC6D4"), "]")), /*#__PURE__*/React.createElement("div", {
       className: "text-[10px] space-y-0.5 pt-1.5 border-t border-slate-200"
     }, /*#__PURE__*/React.createElement("div", {
       className: "font-bold text-fastfive-main"
-    }, "공사비 대출 (LTV ", formatNum2(altItem.constructionLoanRatio), "% · ", formatNum2(altItem.constructionInterestRate), "% · 인테리어공사 ", altItem.includeTiInConstructionLoan ? '포함' : '제외', ")"), /*#__PURE__*/React.createElement("div", {
+    }, "\uACF5\uC0AC\uBE44 \uB300\uCD9C (LTV ", formatNum2(altItem.constructionLoanRatio), "% \xB7 ", formatNum2(altItem.constructionInterestRate), "% \xB7 \uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC ", altItem.includeTiInConstructionLoan ? '포함' : '제외', ")"), /*#__PURE__*/React.createElement("div", {
       className: "font-extrabold text-slate-900"
     }, "[", formatMoneyEuk(am.constructionLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
       className: "text-rose-600"
-    }, formatMoneyEuk(am.constructionFullMonthlyInterest), "/월"), "]"), /*#__PURE__*/React.createElement("div", {
+    }, formatMoneyEuk(am.constructionFullMonthlyInterest), "/\uC6D4"), "]"), /*#__PURE__*/React.createElement("div", {
       className: "text-[9px] text-rose-600 font-bold"
-    }, "건축공사 ", am.periodConstruction, "M 기성안분 기간이자: ", formatMoneyEuk(am.constructionPeriodInterest)))), /*#__PURE__*/React.createElement("div", {
+    }, "\uAC74\uCD95\uACF5\uC0AC ", am.periodConstruction, "M \uAE30\uC131\uC548\uBD84 \uAE30\uAC04\uC774\uC790: ", formatMoneyEuk(am.constructionPeriodInterest)))), /*#__PURE__*/React.createElement("div", {
       className: "mt-2 pt-1.5 border-t border-slate-300 bg-fastfive-bg px-2.5 py-1.5 rounded text-[10px]"
     }, /*#__PURE__*/React.createElement("div", {
       className: "font-bold text-fastfive-main"
-    }, "[총 대출금액, 월 이자]"), /*#__PURE__*/React.createElement("div", {
+    }, "[\uCD1D \uB300\uCD9C\uAE08\uC561, \uC6D4 \uC774\uC790]"), /*#__PURE__*/React.createElement("div", {
       className: "font-extrabold text-slate-900"
     }, "[", formatMoneyEuk(am.totalLoanAmount), ", ", /*#__PURE__*/React.createElement("span", {
       className: "text-rose-600"
-    }, formatMoneyEuk(am.totalMonthlyInterest), "/월"), "]")))))), /*#__PURE__*/React.createElement("section", {
+    }, formatMoneyEuk(am.totalMonthlyInterest), "/\uC6D4"), "]")))))), /*#__PURE__*/React.createElement("section", {
       className: "mb-3"
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex items-center justify-between mb-1"
@@ -10365,21 +10522,21 @@ function App() {
       className: "text-[13px] font-extrabold text-fastfive-main flex items-center gap-1.5"
     }, /*#__PURE__*/React.createElement("span", {
       className: "inline-block w-1.5 h-3.5 bg-fastfive-main rounded-sm"
-    }), "[", altItem.code, "] 04. 임대 수익 시나리오 및 예상 매각가 분석"), /*#__PURE__*/React.createElement("span", {
+    }), "[", altItem.code, "] 04. \uC784\uB300 \uC218\uC775 \uC2DC\uB098\uB9AC\uC624 \uBC0F \uC608\uC0C1 \uB9E4\uAC01\uAC00 \uBD84\uC11D"), /*#__PURE__*/React.createElement("span", {
       className: "text-[10px] font-bold text-fastfive-main bg-fastfive-bg px-2 py-0.5 rounded"
-    }, "적용 Cap Rate: ", formatNum2(altItem.capRate), "%")), /*#__PURE__*/React.createElement("table", {
+    }, "\uC801\uC6A9 Cap Rate: ", formatNum2(altItem.capRate), "%")), /*#__PURE__*/React.createElement("table", {
       className: "a4-table tabular-nums"
     }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
       className: "w-[24%]"
-    }, "수익 시나리오 구분"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC218\uC775 \uC2DC\uB098\uB9AC\uC624 \uAD6C\uBD84"), /*#__PURE__*/React.createElement("th", {
       className: "w-[19%]"
-    }, "월 임대료"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC6D4 \uC784\uB300\uB8CC"), /*#__PURE__*/React.createElement("th", {
       className: "w-[21%]"
-    }, "연 임대료 (NOI 대용)"), /*#__PURE__*/React.createElement("th", {
+    }, "\uC5F0 \uC784\uB300\uB8CC (NOI \uB300\uC6A9)"), /*#__PURE__*/React.createElement("th", {
       className: "w-[14%]"
-    }, "총사업비 수익률"), /*#__PURE__*/React.createElement("th", {
+    }, "\uCD1D\uC0AC\uC5C5\uBE44 \uC218\uC775\uB960"), /*#__PURE__*/React.createElement("th", {
       className: "w-[22%]"
-    }, "예상 매각가 (Exit Value)"))), /*#__PURE__*/React.createElement("tbody", null, am.activeScenarios.map(sc => {
+    }, "\uC608\uC0C1 \uB9E4\uAC01\uAC00 (Exit Value)"))), /*#__PURE__*/React.createElement("tbody", null, am.activeScenarios.map(sc => {
       const isPrimaryRow = sc.isPrimary;
       const isSubHighlight = (sc.key === 'mg' || sc.key === 'fixed') && !isPrimaryRow;
       return /*#__PURE__*/React.createElement("tr", {
@@ -10404,29 +10561,29 @@ function App() {
       name: "check-circle-2",
       size: 13,
       className: "text-fastfive-main"
-    }), "[", altItem.code, "] ", altItem.title, " · 검토 의견"), /*#__PURE__*/React.createElement("p", {
+    }), "[", altItem.code, "] ", altItem.title, " \xB7 \uAC80\uD1A0 \uC758\uACAC"), /*#__PURE__*/React.createElement("p", {
       className: "text-[9.5px] leading-[1.5] text-slate-700 break-keep"
     }, /*#__PURE__*/React.createElement("strong", {
       className: "text-slate-900"
-    }, altItem.code, "(", altItem.title, ")"), "은 전체 사업기간 ", /*#__PURE__*/React.createElement("strong", {
+    }, altItem.code, "(", altItem.title, ")"), "\uC740 \uC804\uCCB4 \uC0AC\uC5C5\uAE30\uAC04 ", /*#__PURE__*/React.createElement("strong", {
       className: "text-slate-900"
-    }, am.totalPeriodMonths, "개월"), "(설계 ", am.periodDesign, "M[철거 ", am.periodDemolition, "M 병행]·건축공사 ", am.periodConstruction, "M·인테리어공사 ", am.periodInterior, "M), 총 사업비 ", /*#__PURE__*/React.createElement("strong", {
+    }, am.totalPeriodMonths, "\uAC1C\uC6D4"), "(\uC124\uACC4 ", am.periodDesign, "M[\uCCA0\uAC70 ", am.periodDemolition, "M \uBCD1\uD589]\xB7\uAC74\uCD95\uACF5\uC0AC ", am.periodConstruction, "M\xB7\uC778\uD14C\uB9AC\uC5B4\uACF5\uC0AC ", am.periodInterior, "M), \uCD1D \uC0AC\uC5C5\uBE44 ", /*#__PURE__*/React.createElement("strong", {
       className: "text-fastfive-main"
-    }, formatMoneyEuk(am.totalProjectCost)), "으로 계획되었습니다. 총 대출은 ", /*#__PURE__*/React.createElement("strong", {
+    }, formatMoneyEuk(am.totalProjectCost)), "\uC73C\uB85C \uACC4\uD68D\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uCD1D \uB300\uCD9C\uC740 ", /*#__PURE__*/React.createElement("strong", {
       className: "text-slate-900"
-    }, "[", formatMoneyEuk(am.totalLoanAmount), ", 월 이자 ", formatMoneyEuk(am.totalMonthlyInterest), "]"), "(매입대출 [", formatMoneyEuk(am.purchaseLoanAmount), ", ", formatMoneyEuk(am.purchaseMonthlyInterest), "/월], 공사비대출 [", formatMoneyEuk(am.constructionLoanAmount), ", ", formatMoneyEuk(am.constructionFullMonthlyInterest), "/월], 기성안분 기간이자 ", formatMoneyEuk(am.constructionPeriodInterest), ")이며,", /*#__PURE__*/React.createElement("strong", {
+    }, "[", formatMoneyEuk(am.totalLoanAmount), ", \uC6D4 \uC774\uC790 ", formatMoneyEuk(am.totalMonthlyInterest), "]"), "(\uB9E4\uC785\uB300\uCD9C [", formatMoneyEuk(am.purchaseLoanAmount), ", ", formatMoneyEuk(am.purchaseMonthlyInterest), "/\uC6D4], \uACF5\uC0AC\uBE44\uB300\uCD9C [", formatMoneyEuk(am.constructionLoanAmount), ", ", formatMoneyEuk(am.constructionFullMonthlyInterest), "/\uC6D4], \uAE30\uC131\uC548\uBD84 \uAE30\uAC04\uC774\uC790 ", formatMoneyEuk(am.constructionPeriodInterest), ")\uC774\uBA70,", /*#__PURE__*/React.createElement("strong", {
       className: "text-slate-900"
-    }, " ", am.primaryScenario.label), " 기준 수익률 ", /*#__PURE__*/React.createElement("strong", {
+    }, " ", am.primaryScenario.label), " \uAE30\uC900 \uC218\uC775\uB960 ", /*#__PURE__*/React.createElement("strong", {
       className: "text-fastfive-main"
-    }, formatNum2(am.primaryScenario.yieldRate), "%"), ", 예상 매각가 ", /*#__PURE__*/React.createElement("strong", {
+    }, formatNum2(am.primaryScenario.yieldRate), "%"), ", \uC608\uC0C1 \uB9E4\uAC01\uAC00 ", /*#__PURE__*/React.createElement("strong", {
       className: "text-fastfive-main"
-    }, formatMoneyEuk(am.primaryScenario.salePrice)), "로 분석됩니다."), altItem.customOpinion && altItem.customOpinion.trim() !== '' && /*#__PURE__*/React.createElement("div", {
+    }, formatMoneyEuk(am.primaryScenario.salePrice)), "\uB85C \uBD84\uC11D\uB429\uB2C8\uB2E4."), altItem.customOpinion && altItem.customOpinion.trim() !== '' && /*#__PURE__*/React.createElement("div", {
       className: "mt-1.5 pt-1.5 border-t border-fastfive-main/20 text-[9.5px] leading-[1.5] text-slate-800 whitespace-pre-line break-keep"
     }, /*#__PURE__*/React.createElement("strong", {
       className: "text-fastfive-main mr-1"
-    }, "• 추가 검토 의견 :"), altItem.customOpinion))), /*#__PURE__*/React.createElement("div", {
+    }, "\u2022 \uCD94\uAC00 \uAC80\uD1A0 \uC758\uACAC :"), altItem.customOpinion))), /*#__PURE__*/React.createElement("div", {
       className: "border-t border-slate-200 pt-1.5 flex justify-between items-center text-[9.5px] text-slate-400"
-    }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION · ", altItem.code, " (", altItem.title, ")"), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION \xB7 ", altItem.code, " (", altItem.title, ")"), /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-600 tabular-nums"
     }, String(pageNumB).padStart(2, '0'), " / ", String(totalA4Pages).padStart(2, '0')))));
   })));
@@ -10449,7 +10606,7 @@ class ErrorBoundary extends React.Component {
         className: "p-8 max-w-2xl mx-auto my-10 bg-rose-50 border border-rose-200 rounded-2xl text-rose-900"
       }, /*#__PURE__*/React.createElement("div", {
         className: "font-extrabold text-base mb-2"
-      }, "화면 렌더링 중 오류가 발생했습니다"), /*#__PURE__*/React.createElement("pre", {
+      }, "\uD654\uBA74 \uB80C\uB354\uB9C1 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4"), /*#__PURE__*/React.createElement("pre", {
         className: "text-xs bg-white p-4 rounded-xl border border-rose-200 overflow-auto"
       }, String(this.state.error && this.state.error.message || this.state.error)));
     }

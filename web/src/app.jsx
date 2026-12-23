@@ -25,17 +25,33 @@
       };
     };
 
-    // Google 드라이브 저장 설정(엔드포인트·토큰) — 이 브라우저 localStorage 에만 저장
+    // Google 드라이브 직접 저장 설정(Google OAuth 클라이언트 ID) — 이 브라우저 localStorage 에만 저장
     const DRIVE_CFG_STORE = 'fastfive_drive_cfg';
+    const DRIVE_AUTH_STORE = 'fastfive_drive_auth';
     const readDriveCfg = () => {
       try {
         const raw = localStorage.getItem(DRIVE_CFG_STORE);
         const o = raw ? JSON.parse(raw) : null;
-        return { url: (o && typeof o.url === 'string') ? o.url : '', token: (o && typeof o.token === 'string') ? o.token : '' };
-      } catch (e) { return { url: '', token: '' }; }
+        return { clientId: (o && typeof o.clientId === 'string') ? o.clientId : '' };
+      } catch (e) { return { clientId: '' }; }
     };
     const writeDriveCfg = (cfg) => {
-      try { localStorage.setItem(DRIVE_CFG_STORE, JSON.stringify({ url: (cfg && cfg.url) || '', token: (cfg && cfg.token) || '' })); } catch (e) {}
+      try { localStorage.setItem(DRIVE_CFG_STORE, JSON.stringify({ clientId: (cfg && cfg.clientId) || '' })); } catch (e) {}
+    };
+    // 액세스 토큰·이메일은 이 탭(sessionStorage)에만 보관한다. 탭을 닫으면 사라진다.
+    const readDriveAuth = () => {
+      try {
+        const raw = sessionStorage.getItem(DRIVE_AUTH_STORE);
+        const o = raw ? JSON.parse(raw) : null;
+        if (!o || typeof o.accessToken !== 'string' || !o.accessToken) return null;
+        return { accessToken: o.accessToken, email: typeof o.email === 'string' ? o.email : '', expiresAt: Number(o.expiresAt) || 0 };
+      } catch (e) { return null; }
+    };
+    const writeDriveAuth = (auth) => {
+      try {
+        if (auth && auth.accessToken) sessionStorage.setItem(DRIVE_AUTH_STORE, JSON.stringify({ accessToken: auth.accessToken, email: auth.email || '', expiresAt: auth.expiresAt || 0 }));
+        else sessionStorage.removeItem(DRIVE_AUTH_STORE);
+      } catch (e) {}
     };
 
     const Icon = ({ name, size = 18, className = "" }) => {
@@ -1316,8 +1332,12 @@
       const [showApiModal, setShowApiModal] = useState(false);
       const [showDriveModal, setShowDriveModal] = useState(false);
       const [driveCfg, setDriveCfg] = useState(() => readDriveCfg());
+      const [driveAuth, setDriveAuth] = useState(() => readDriveAuth());
       const [driveBusy, setDriveBusy] = useState(null);
+      const [driveLoggingIn, setDriveLoggingIn] = useState(false);
       const [driveMsg, setDriveMsg] = useState(null);
+      const driveTokenClientRef = useRef(null);
+      const drivePendingRef = useRef(null);
       const [addrQuery, setAddrQuery] = useState('');
       const [addrResults, setAddrResults] = useState([]);
       const [addrLoading, setAddrLoading] = useState(false);
@@ -3923,23 +3943,17 @@
         reader.readAsText(file); e.target.value = null;
       };
 
-      // ── Google 드라이브 JSON 저장소 (Google Apps Script 웹 앱) ──
-      //  · 설정(엔드포인트 URL·토큰)은 이 브라우저 localStorage 에만 저장한다.
+      // ── Google 드라이브 직접 저장소 (Google Identity Services + Drive API v3) ──
+      //  · 로그인 계정은 @fastfive.co.kr 회사 계정만 허용한다(ID 토큰 JWT 의 email 로 판정).
+      //  · 클라이언트 ID 는 localStorage, 액세스 토큰·이메일은 sessionStorage(탭)에만 둔다.
       //  · 기존 로컬 파일 저장/열기(Data 저장·Data 열기)는 그대로 유지한다.
+      const FastFiveDrive = window.FastFiveDrive;
       const updateDriveCfg = (patch) => {
         setDriveCfg((prev) => {
           const next = Object.assign({}, prev, patch);
           writeDriveCfg(next);
           return next;
         });
-      };
-      const driveWithParams = (baseUrl, params) => {
-        const u = new URL(String(baseUrl || '').trim());
-        Object.keys(params || {}).forEach((k) => {
-          const v = params[k];
-          if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
-        });
-        return u.toString();
       };
       const driveTimeLabel = (iso) => {
         if (!iso) return '';
@@ -3950,53 +3964,136 @@
       const driveErrorText = (err) => {
         const raw = (err && err.message) ? String(err.message) : String(err || '');
         if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
-          return '드라이브 서버에 연결하지 못했습니다. 인터넷 연결과 웹 앱 배포 주소(/exec), 배포 권한(Anyone)을 확인해 주세요.';
+          return 'Google Drive 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
         }
         return raw || '알 수 없는 오류';
       };
-      const handleDriveLoad = async () => {
-        const url = (driveCfg.url || '').trim();
-        if (!url) { setDriveMsg({ type: 'error', text: '먼저 Google Apps Script 웹 앱 주소(…/exec)를 입력해 주세요.' }); return; }
+      const clearDriveAuth = () => {
+        writeDriveAuth(null);
+        setDriveAuth(null);
+      };
+      const runDriveLoad = async (auth) => {
+        const check = FastFiveDrive.checkAccount(auth && auth.email);
+        if (!check.ok) { clearDriveAuth(); setDriveMsg({ type: 'error', text: check.message }); return; }
         setDriveBusy('load');
         setDriveMsg({ type: 'info', text: '드라이브에서 불러오는 중…' });
         try {
-          // 현재 화면 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 찾는다 (서버 규칙)
-          const res = await fetch(driveWithParams(url, { action: 'load', token: driveCfg.token, address: address }), { method: 'GET', redirect: 'follow', cache: 'no-store' });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const json = await res.json();
-          if (!json || !json.ok) throw new Error((json && json.error) || '드라이브 응답이 올바르지 않습니다.');
-          if (!json.data || typeof json.data !== 'object') throw new Error((json && json.message) || '드라이브에 저장된 JSON 데이터가 없습니다.');
+          const api = FastFiveDrive.createApi({ accessToken: auth.accessToken });
+          // 현재 화면 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 찾는다
+          const json = await api.load({ address: address });
+          if (!json || !json.exists || !json.data || typeof json.data !== 'object') {
+            throw new Error((json && json.message) || '드라이브에 저장된 JSON 데이터가 없습니다.');
+          }
           applyLoadedData(json.data);
           const label = [json.district, json.fileName].filter(Boolean).join(' / ');
           setDriveMsg({ type: 'ok', text: '드라이브에서 불러왔습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (' + json.version + ')' : '') + (json.updatedAt ? ' · 수정 ' + driveTimeLabel(json.updatedAt) : '') });
         } catch (err) {
+          if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
           setDriveMsg({ type: 'error', text: '불러오지 못했습니다: ' + driveErrorText(err) });
         } finally {
           setDriveBusy(null);
         }
       };
-      const handleDriveSave = async () => {
-        const url = (driveCfg.url || '').trim();
-        if (!url) { setDriveMsg({ type: 'error', text: '먼저 Google Apps Script 웹 앱 주소(…/exec)를 입력해 주세요.' }); return; }
+      const runDriveSave = async (auth) => {
+        const check = FastFiveDrive.checkAccount(auth && auth.email);
+        if (!check.ok) { clearDriveAuth(); setDriveMsg({ type: 'error', text: check.message }); return; }
         setDriveBusy('save');
         setDriveMsg({ type: 'info', text: '드라이브에 저장하는 중…' });
         try {
-          const payload = { action: 'save', token: driveCfg.token || '', data: generateDataToSave() };
-          const res = await fetch(url, {
-            method: 'POST', redirect: 'follow',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify(payload)
-          });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const json = await res.json();
-          if (!json || !json.ok) throw new Error((json && json.error) || '드라이브 응답이 올바르지 않습니다.');
+          const api = FastFiveDrive.createApi({ accessToken: auth.accessToken });
+          const json = await api.save(generateDataToSave());
           const label = [json.district, json.fileName].filter(Boolean).join(' / ');
           setDriveMsg({ type: 'ok', text: 'Google 드라이브에 저장했습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (새 버전 ' + json.version + ')' : '') + (json.updatedAt ? ' · ' + driveTimeLabel(json.updatedAt) : '') });
         } catch (err) {
+          if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
           setDriveMsg({ type: 'error', text: '저장하지 못했습니다: ' + driveErrorText(err) });
         } finally {
           setDriveBusy(null);
         }
+      };
+      const handleDriveTokenResponse = (resp) => {
+        setDriveLoggingIn(false);
+        if (!resp || resp.error || !resp.access_token) {
+          const reason = (resp && resp.error) ? String(resp.error) : '';
+          setDriveMsg({ type: 'error', text: 'Google 로그인을 완료하지 못했습니다.' + (reason ? ' (' + reason + ')' : '') });
+          return;
+        }
+        // ID 토큰(JWT)에서 이메일을 꺼내 회사 도메인(@fastfive.co.kr)인지 검사한다
+        const email = FastFiveDrive.parseIdTokenEmail(resp.id_token || '');
+        const check = FastFiveDrive.checkAccount(email);
+        if (!check.ok) {
+          try { window.google.accounts.oauth2.revoke(resp.access_token); } catch (e) {}
+          clearDriveAuth();
+          drivePendingRef.current = null;
+          setDriveMsg({ type: 'error', text: check.message });
+          return;
+        }
+        const auth = {
+          accessToken: resp.access_token,
+          email: email,
+          expiresAt: Date.now() + ((Number(resp.expires_in) || 3600) * 1000) - 60000
+        };
+        writeDriveAuth(auth);
+        setDriveAuth(auth);
+        const pending = drivePendingRef.current;
+        drivePendingRef.current = null;
+        if (pending === 'load') runDriveLoad(auth);
+        else if (pending === 'save') runDriveSave(auth);
+        else setDriveMsg({ type: 'ok', text: email + ' 계정으로 로그인했습니다.' });
+      };
+      const requestDriveLogin = (action) => {
+        const clientId = (driveCfg.clientId || '').trim();
+        if (!clientId) { setDriveMsg({ type: 'error', text: '먼저 Google OAuth 클라이언트 ID를 입력해 주세요.' }); return; }
+        const gis = window.google && window.google.accounts && window.google.accounts.oauth2;
+        if (!gis) { setDriveMsg({ type: 'error', text: 'Google 로그인 스크립트를 아직 불러오지 못했습니다. 잠시 후 다시 시도하거나 페이지를 새로고침해 주세요.' }); return; }
+        drivePendingRef.current = action || null;
+        setDriveLoggingIn(true);
+        setDriveMsg({ type: 'info', text: 'Google 로그인 창에서 회사 계정(@fastfive.co.kr)을 선택해 주세요…' });
+        try {
+          if (!driveTokenClientRef.current || driveTokenClientRef.current.__clientId !== clientId) {
+            const client = gis.initTokenClient({
+              client_id: clientId,
+              scope: FastFiveDrive.CFG.OAUTH_SCOPES,
+              callback: (resp) => handleDriveTokenResponse(resp),
+              error_callback: (err) => {
+                setDriveLoggingIn(false);
+                const reason = (err && (err.message || err.type)) || '';
+                setDriveMsg({ type: 'error', text: 'Google 로그인을 완료하지 못했습니다.' + (reason ? ' (' + reason + ')' : '') });
+              }
+            });
+            client.__clientId = clientId;
+            driveTokenClientRef.current = client;
+          }
+          driveTokenClientRef.current.requestAccessToken({ prompt: driveAuth ? '' : 'select_account' });
+        } catch (err) {
+          setDriveLoggingIn(false);
+          setDriveMsg({ type: 'error', text: 'Google 로그인을 시작하지 못했습니다: ' + driveErrorText(err) });
+        }
+      };
+      const handleDriveLogin = () => requestDriveLogin(null);
+      const ensureDriveAuth = async (action) => {
+        if (driveAuth) {
+          const check = FastFiveDrive.checkAccount(driveAuth.email);
+          if (!check.ok) { clearDriveAuth(); setDriveMsg({ type: 'error', text: check.message }); return; }
+          if (driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
+            if (action === 'load') await runDriveLoad(driveAuth);
+            else await runDriveSave(driveAuth);
+            return;
+          }
+          clearDriveAuth();
+        }
+        requestDriveLogin(action);
+      };
+      const handleDriveLoad = () => { ensureDriveAuth('load'); };
+      const handleDriveSave = () => { ensureDriveAuth('save'); };
+      const handleDriveLogout = () => {
+        const auth = driveAuth;
+        if (auth && auth.accessToken && window.google && window.google.accounts && window.google.accounts.oauth2 && window.google.accounts.oauth2.revoke) {
+          try { window.google.accounts.oauth2.revoke(auth.accessToken); } catch (e) {}
+        }
+        clearDriveAuth();
+        drivePendingRef.current = null;
+        setDriveMsg({ type: 'info', text: '로그아웃했습니다. 다음 저장·불러오기 때 회사 계정으로 다시 로그인합니다.' });
       };
 
       const totalA4Pages = 2 + enabledAlts.length * 2;
@@ -4294,7 +4391,7 @@
                       <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100">
                         <div>
                           <div className="text-base font-extrabold text-slate-900">Google 드라이브 저장소</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">새 서버 없이 Google Apps Script 웹 앱을 통해 회사 Google 드라이브의 구(자치구) 폴더에 날짜·버전별 JSON 파일로 저장합니다.</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">회사 계정(fastfive.co.kr)으로 Google 로그인을 하고, 회사 공유드라이브의 구(자치구) 폴더에 날짜·버전별 JSON 파일로 직접 저장합니다.</div>
                         </div>
                         <button type="button" data-testid="drive-close" onClick={() => setShowDriveModal(false)} className="text-slate-400 hover:text-slate-700 shrink-0">
                           <Icon name="x" size={18} />
@@ -4302,28 +4399,53 @@
                       </div>
                       <div className="px-5 py-4 space-y-4">
                         <div className="space-y-1.5">
-                          <label className="text-xs font-bold text-slate-700">웹 앱 주소 <span className="font-normal text-slate-400">— Apps Script 배포 URL (…/exec)</span></label>
+                          <label className="text-xs font-bold text-slate-700">Google OAuth 클라이언트 ID <span className="font-normal text-slate-400">— 웹 애플리케이션 OAuth 2.0 클라이언트 ID</span></label>
                           <input
-                            type="url"
-                            data-testid="drive-url"
-                            value={driveCfg.url || ''}
-                            onChange={(e) => updateDriveCfg({ url: e.target.value })}
-                            placeholder="https://script.google.com/macros/s/…/exec"
-                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-xs font-bold text-slate-700">액세스 토큰 <span className="font-normal text-slate-400">— Apps Script 스크립트 속성 TOKEN 값</span></label>
-                          <input
-                            type="password"
-                            data-testid="drive-token"
-                            value={driveCfg.token || ''}
-                            onChange={(e) => updateDriveCfg({ token: e.target.value })}
-                            placeholder="토큰"
+                            type="text"
+                            data-testid="drive-client-id"
+                            value={driveCfg.clientId || ''}
+                            onChange={(e) => updateDriveCfg({ clientId: e.target.value })}
+                            placeholder="1234567890-xxxxxxxx.apps.googleusercontent.com"
                             autoComplete="off"
+                            spellCheck={false}
                             className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
                           />
-                          <div className="text-[11px] text-slate-500 leading-relaxed">주소와 토큰은 이 브라우저에만 저장되며(다른 사람에게 전달되지 않음) 사이트에는 포함되지 않습니다.</div>
+                          <div className="text-[11px] text-slate-500 leading-relaxed">클라이언트 ID는 이 브라우저(localStorage)에만 저장되며 사이트에는 포함되지 않습니다. Google Cloud 콘솔에서 Drive API 사용 설정, OAuth 동의 화면 <b>내부(Internal)</b>, 승인된 자바스크립트 원본 <code>https://fastfive-vc.github.io</code> 를 등록해야 합니다.</div>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                          {driveAuth ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-[11px] text-slate-500">로그인한 계정</div>
+                                <div data-testid="drive-email" className="text-xs font-bold text-slate-800 truncate">{driveAuth.email}</div>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid="drive-logout-btn"
+                                onClick={handleDriveLogout}
+                                className="px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
+                              >
+                                로그아웃
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-[11px] text-slate-500 leading-relaxed">
+                                저장·불러오기를 누르면 Google 로그인 창이 열립니다.<br />
+                                <span className="text-slate-400">회사 계정(@fastfive.co.kr)만 사용할 수 있습니다.</span>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid="drive-login-btn"
+                                disabled={driveLoggingIn || !!driveBusy}
+                                onClick={handleDriveLogin}
+                                className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
+                              >
+                                {driveLoggingIn ? '로그인 중…' : 'Google 로그인'}
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         {driveMsg && (
@@ -4336,7 +4458,7 @@
                           <button
                             type="button"
                             data-testid="drive-load-btn"
-                            disabled={!!driveBusy}
+                            disabled={!!driveBusy || driveLoggingIn}
                             onClick={handleDriveLoad}
                             className="px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
                           >
@@ -4345,7 +4467,7 @@
                           <button
                             type="button"
                             data-testid="drive-save-btn"
-                            disabled={!!driveBusy}
+                            disabled={!!driveBusy || driveLoggingIn}
                             onClick={handleDriveSave}
                             className="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
                           >
@@ -4354,10 +4476,11 @@
                         </div>
 
                         <div className="text-[11px] text-slate-500 leading-relaxed space-y-1">
-                          <div>현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 아래 그 구 폴더에 <code>&lt;주소&gt;_&lt;YYMMDD&gt;_v1.json</code> 파일로 저장합니다.</div>
+                          <div>현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 폴더 아래 그 구 폴더에 <code>&lt;주소&gt;_&lt;YYMMDD&gt;_v1.json</code> 파일로 저장합니다(없는 구 폴더는 자동 생성).</div>
                           <div>같은 날 같은 주소를 다시 저장하면 기존 파일을 덮어쓰지 않고 <b>v1.1 → v1.2</b> 순으로 새 버전 파일을 만듭니다. 날짜가 바뀌면 그 날 v1부터 다시 시작합니다.</div>
                           <div><b>드라이브에서 불러오기</b>는 현재 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽습니다(같은 주소 파일이 없으면 그 구 폴더의 가장 최근 파일).</div>
                           <div>현재 화면의 대지 조건과 ALT 4개가 저장 대상이며, API 키·위치도 이미지·규모도 입력은 이 브라우저에만 남습니다. 기존 <b>Data 저장</b>·<b>Data 열기</b>(로컬 파일)도 그대로 쓸 수 있습니다.</div>
+                          <div><b>로그인한 회사 계정이 저장 공유드라이브와 저장 루트 폴더에 접근 권한이 있어야</b> 저장·불러오기가 됩니다. 권한이 없으면 Drive API 오류로 안내됩니다.</div>
                         </div>
                       </div>
                     </div>

@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+// web/drive.js — Google 드라이브 직접 저장소 로직 검증 (Node 목/스텁 테스트)
+//
+// 사용법: node tools/test-drive.mjs
+//
+// · 순수 함수: 구 추출, 슬러그, 날짜(YYMMDD), 파일명·버전 산정, 정렬, ID 토큰 이메일, 도메인 검사
+// · Drive API 스텁(fetch 가짜 구현)으로 save/load 흐름과 요청 파라미터(공유드라이브 대응)를 검증
+// · 실제 Google 로그인·실제 Drive 저장은 여기서 검증하지 않는다(NOT TESTED).
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const drive = require(path.join(here, '..', 'web', 'drive.js'));
+
+let total = 0;
+let failed = 0;
+function check(name, ok, detail) {
+  total++;
+  if (!ok) failed++;
+  console.log((ok ? 'PASS' : 'FAIL') + ' | ' + name + (detail !== undefined && detail !== '' ? ' | ' + String(detail) : ''));
+}
+
+const FOLDER_MIME = drive.CFG.FOLDER_MIME;
+const ROOT_ID = drive.CFG.ROOT_FOLDER_ID;
+
+// ── base64url JWT 도우미 ──
+const b64url = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+const fakeJwt = (payload) => b64url({ alg: 'RS256', typ: 'JWT' }) + '.' + b64url(payload) + '.sig';
+
+// ── Drive API v3 목 서버 (fetch 스텁) ──
+function createMockDrive() {
+  const folders = new Map(); // id -> folder
+  const files = new Map();   // id -> file (content 포함)
+  const calls = [];
+  let seq = 0;
+  let forceStatus = null;
+
+  const nowIso = () => '2026-12-23T09:00:00.000Z';
+  const addFolder = (name, parentId) => {
+    const id = 'folder-' + (++seq);
+    folders.set(id, { id, name, parents: [parentId || ROOT_ID], mimeType: FOLDER_MIME, modifiedTime: nowIso() });
+    return id;
+  };
+  const addFile = (parentId, name, content, modifiedTime) => {
+    const id = 'file-' + (++seq);
+    files.set(id, {
+      id, name, parents: [parentId], mimeType: 'application/json',
+      modifiedTime: modifiedTime || nowIso(), content
+    });
+    return id;
+  };
+  const unescape = (s) => String(s || '').replace(/\\(.)/g, '$1');
+  const jsonRes = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = String(init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    const params = {};
+    u.searchParams.forEach((v, k) => { params[k] = v; });
+    calls.push({ url: String(url), path: u.pathname, method, params, headers, body: init.body || '' });
+
+    if (forceStatus) {
+      const s = forceStatus;
+      forceStatus = null;
+      return jsonRes(s, { error: { message: 'forced ' + s, status: s === 401 ? 'UNAUTHENTICATED' : 'FORBIDDEN' } });
+    }
+    if (!headers.Authorization || !/^Bearer .+/.test(headers.Authorization)) {
+      return jsonRes(401, { error: { message: 'Invalid Credentials' } });
+    }
+
+    // files.list
+    if (u.hostname === 'www.googleapis.com' && u.pathname === '/drive/v3/files' && method === 'GET') {
+      const q = String(params.q || '');
+      const mp = q.match(/^'((?:[^'\\]|\\.)*)' in parents/);
+      if (!mp) return jsonRes(400, { error: { message: 'invalid q' } });
+      const parentId = unescape(mp[1]);
+      const mContains = q.match(/name contains '((?:[^'\\]|\\.)*)'/);
+      const mName = q.match(/name = '((?:[^'\\]|\\.)*)'/);
+      const mType = q.match(/mimeType = '([^']+)'/);
+      const wantFolder = mType && mType[1] === FOLDER_MIME;
+      let pool = wantFolder ? Array.from(folders.values()) : Array.from(files.values());
+      pool = pool.filter((x) => x.parents && x.parents.indexOf(parentId) >= 0);
+      if (mContains) {
+        const needle = unescape(mContains[1]).toLowerCase();
+        pool = pool.filter((x) => String(x.name || '').toLowerCase().indexOf(needle) >= 0);
+      }
+      if (mName) {
+        const exact = unescape(mName[1]);
+        pool = pool.filter((x) => x.name === exact);
+      }
+      if (mType && mType[1] !== FOLDER_MIME) pool = pool.filter((x) => x.mimeType === mType[1]);
+      const out = pool.map((x) => ({ id: x.id, name: x.name, parents: x.parents, modifiedTime: x.modifiedTime }));
+      return jsonRes(200, { files: out });
+    }
+
+    // folders.create (POST /drive/v3/files)
+    if (u.hostname === 'www.googleapis.com' && u.pathname === '/drive/v3/files' && method === 'POST') {
+      const meta = JSON.parse(String(init.body || '{}'));
+      if (meta.mimeType !== FOLDER_MIME) return jsonRes(400, { error: { message: 'unsupported create' } });
+      const id = 'folder-' + (++seq);
+      const folder = { id, name: meta.name, parents: meta.parents || [ROOT_ID], mimeType: FOLDER_MIME, modifiedTime: nowIso() };
+      folders.set(id, folder);
+      return jsonRes(200, { id, name: folder.name, parents: folder.parents, modifiedTime: folder.modifiedTime });
+    }
+
+    // files.create multipart (POST /upload/drive/v3/files?uploadType=multipart)
+    if (u.hostname === 'www.googleapis.com' && u.pathname === '/upload/drive/v3/files' && method === 'POST') {
+      const ctype = String(headers['Content-Type'] || '');
+      const bm = ctype.match(/boundary=([^;]+)/);
+      if (!bm) return jsonRes(400, { error: { message: 'no boundary' } });
+      const boundary = bm[1];
+      const sections = String(init.body || '').split('--' + boundary)
+        .filter((s) => s.trim() !== '' && s.trim() !== '--');
+      const parts = sections.map((s) => {
+        const raw = s.replace(/^\r\n/, '').replace(/\r\n$/, '');
+        const idx = raw.indexOf('\r\n\r\n');
+        return { head: raw.slice(0, idx), body: raw.slice(idx + 4) };
+      });
+      if (parts.length !== 2) return jsonRes(400, { error: { message: 'expected 2 parts, got ' + parts.length } });
+      const meta = JSON.parse(parts[0].body);
+      const media = parts[1].body;
+      const id = 'file-' + (++seq);
+      const file = {
+        id, name: meta.name, parents: meta.parents || [ROOT_ID], mimeType: meta.mimeType || 'application/json',
+        modifiedTime: nowIso(), content: media
+      };
+      files.set(id, file);
+      return jsonRes(200, { id, name: file.name, parents: file.parents, modifiedTime: file.modifiedTime });
+    }
+
+    // files.get?alt=media
+    if (u.hostname === 'www.googleapis.com' && u.pathname.startsWith('/drive/v3/files/') && method === 'GET') {
+      const id = decodeURIComponent(u.pathname.slice('/drive/v3/files/'.length));
+      const f = files.get(id);
+      if (!f) return jsonRes(404, { error: { message: 'File not found: ' + id } });
+      if (params.alt === 'media') return new Response(f.content, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return jsonRes(200, { id: f.id, name: f.name, parents: f.parents, modifiedTime: f.modifiedTime });
+    }
+
+    return jsonRes(404, { error: { message: 'unhandled ' + method + ' ' + u.pathname } });
+  };
+
+  const api = (opts) => drive.createApi(Object.assign({
+    accessToken: 'test-access-token',
+    fetch: mockFetch,
+    now: () => new Date('2026-12-23T10:00:00Z') // 서울 19:00 → 261223
+  }, opts || {}));
+
+  return {
+    folders, files, calls, addFolder, addFile, api,
+    setNow: (d) => d,
+    failNext: (status) => { forceStatus = status; },
+    resetCalls: () => { calls.length = 0; }
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 1. 순수 함수 — 구 추출·슬러그·파일명·버전
+// ═══════════════════════════════════════════════════════════════
+check('CFG 루트 폴더 ID', drive.CFG.ROOT_FOLDER_ID === '1vhIitLiBKfFpWCoMYOZKYbR4Zgwhrbsg', drive.CFG.ROOT_FOLDER_ID);
+check('CFG 공유드라이브 ID', drive.CFG.SHARED_DRIVE_ID === '0AE74UKX7RvtVUk9PVA', drive.CFG.SHARED_DRIVE_ID);
+check('CFG 도메인 fastfive.co.kr', drive.CFG.ALLOWED_DOMAIN === 'fastfive.co.kr');
+check('CFG OAuth 스코프에 Drive + openid + email 포함',
+  drive.CFG.OAUTH_SCOPES.indexOf('https://www.googleapis.com/auth/drive') >= 0 &&
+  /\bopenid\b/.test(drive.CFG.OAUTH_SCOPES) && /\bemail\b/.test(drive.CFG.OAUTH_SCOPES),
+  drive.CFG.OAUTH_SCOPES);
+check('서울 자치구 25개', drive.SEOUL_GU.length === 25 && drive.SEOUL_GU.indexOf('강남구') >= 0 && drive.SEOUL_GU.indexOf('송파구') >= 0, drive.SEOUL_GU.length);
+
+check('districtOf 서울 송파구', drive.districtOf('서울시 송파구 석촌동 286-1') === '송파구', drive.districtOf('서울시 송파구 석촌동 286-1'));
+check('districtOf 서울특별시 중구', drive.districtOf('서울특별시 중구 을지로 100') === '중구');
+check('districtOf 서울 강남구', drive.districtOf('서울시 강남구 역삼동 831-36') === '강남구');
+check('districtOf 경기도 성남시 분당구', drive.districtOf('경기도 성남시 분당구 판교동 1') === '분당구');
+check('districtOf 부산 해운대구', drive.districtOf('부산광역시 해운대구 우동 1') === '해운대구');
+check('districtOf 빈 주소 → 구미지정', drive.districtOf('') === '구미지정' && drive.districtOf('   ') === '구미지정');
+check('districtOf 구 없는 주소 → 구미지정', drive.districtOf('서울시 어딘가 123') === '구미지정');
+
+check('cleanDistrictParam 유효/무효', drive.cleanDistrictParam('송파구') === '송파구' && drive.cleanDistrictParam('구미지정') === '구미지정' && drive.cleanDistrictParam('../x') === '' && drive.cleanDistrictParam('') === '');
+
+check('sanitizeSlug 공백→_', drive.sanitizeSlug('서울시 송파구 석촌동 286-1') === '서울시_송파구_석촌동_286-1', drive.sanitizeSlug('서울시 송파구 석촌동 286-1'));
+check('sanitizeSlug 금지문자 제거', drive.sanitizeSlug('a/b:c*?"<>|d') === 'a_b_c_d', drive.sanitizeSlug('a/b:c*?"<>|d'));
+check('sanitizeSlug 앞뒤 _ 제거·중복 _ 축약', drive.sanitizeSlug('  __a   b__  ') === 'a_b', drive.sanitizeSlug('  __a   b__  '));
+check('sanitizeSlug 빈 값 → 제목없음', drive.sanitizeSlug('') === '제목없음' && drive.sanitizeSlug('  ') === '제목없음');
+check('sanitizeSlug 60자 제한·끝 _ 없음', (() => { const s = drive.sanitizeSlug('가'.repeat(80)); return s.length === 60; })(), drive.sanitizeSlug('가'.repeat(80)).length);
+
+check('slugOfData 주소 우선', drive.slugOfData({ address: '서울시 송파구 석촌동 286-1', projectTitle: '제목' }) === '서울시_송파구_석촌동_286-1');
+check('slugOfData 주소 없으면 projectTitle', drive.slugOfData({ address: '', projectTitle: '석촌역 프로젝트' }) === '석촌역_프로젝트');
+check('slugOfAddress 공백 주소 → 제목없음', drive.slugOfAddress('') === '제목없음');
+
+check('dateStamp KST 2026-12-23 14:59:59Z → 261223', drive.dateStamp(new Date('2026-12-23T14:59:59Z')) === '261223', drive.dateStamp(new Date('2026-12-23T14:59:59Z')));
+check('dateStamp KST 2026-12-23 15:00:00Z → 261224 (한국 자정)', drive.dateStamp(new Date('2026-12-23T15:00:00Z')) === '261224', drive.dateStamp(new Date('2026-12-23T15:00:00Z')));
+check('dateStamp 2026-01-05 03:00Z → 260105', drive.dateStamp(new Date('2026-01-05T03:00:00Z')) === '260105');
+
+check('versionFileName v1', drive.versionFileName('서울시_송파구_석촌동_286-1', '261223', 1, 0) === '서울시_송파구_석촌동_286-1_261223_v1.json');
+check('versionFileName v2.1', drive.versionFileName('A', '261223', 2, 1) === 'A_261223_v2.1.json');
+
+const p1 = drive.parseVersionFile('서울시_송파구_석촌동_286-1_261223_v1.json');
+check('parseVersionFile v1', p1 && p1.slug === '서울시_송파구_석촌동_286-1' && p1.date === '261223' && p1.major === 1 && p1.minor === 0 && p1.version === 'v1', JSON.stringify(p1));
+const p11 = drive.parseVersionFile('서울시_송파구_석촌동_286-1_261223_v1.1.json');
+check('parseVersionFile v1.1', p11 && p11.major === 1 && p11.minor === 1 && p11.version === 'v1.1', JSON.stringify(p11));
+check('parseVersionFile 규칙 외 null', drive.parseVersionFile('fastfive_project.json') === null && drive.parseVersionFile('서울시_261223.json') === null && drive.parseVersionFile('a_261223_v1.txt') === null);
+
+check('nextVersion 첫 저장 → v1', (() => { const n = drive.nextVersion([], 'A', '261223'); return n.version === 'v1' && n.fileName === 'A_261223_v1.json'; })());
+check('nextVersion 같은 날 재저장 → v1.1', (() => { const n = drive.nextVersion([{ slug: 'A', date: '261223', major: 1, minor: 0 }], 'A', '261223'); return n.version === 'v1.1' && n.fileName === 'A_261223_v1.1.json'; })(), JSON.stringify(drive.nextVersion([{ slug: 'A', date: '261223', major: 1, minor: 0 }], 'A', '261223')));
+check('nextVersion v1·v1.1 있으면 v1.2', (() => { const n = drive.nextVersion([{ slug: 'A', date: '261223', major: 1, minor: 0 }, { slug: 'A', date: '261223', major: 1, minor: 1 }], 'A', '261223'); return n.version === 'v1.2'; })());
+check('nextVersion major 유지(v2 → v2.1)', (() => { const n = drive.nextVersion([{ slug: 'A', date: '261223', major: 2, minor: 0 }], 'A', '261223'); return n.version === 'v2.1' && n.major === 2 && n.minor === 1; })());
+check('nextVersion 날짜 바뀌면 v1', (() => { const n = drive.nextVersion([{ slug: 'A', date: '261223', major: 1, minor: 5 }], 'A', '261224'); return n.version === 'v1' && n.fileName === 'A_261224_v1.json'; })());
+check('nextVersion 다른 슬러그 무시', (() => { const n = drive.nextVersion([{ slug: 'B', date: '261223', major: 3, minor: 2 }], 'A', '261223'); return n.version === 'v1'; })());
+
+const sorted = drive.sortVersionFiles([
+  { slug: 'A', date: '261223', major: 1, minor: 0, version: 'v1', updated: 1 },
+  { slug: 'A', date: '261223', major: 1, minor: 1, version: 'v1.1', updated: 2 },
+  { slug: 'A', date: '261224', major: 1, minor: 0, version: 'v1', updated: 3 },
+  { slug: 'A', date: '261223', major: 2, minor: 0, version: 'v2', updated: 4 }
+]);
+check('sortVersionFiles 날짜→major→minor 내림차순',
+  sorted.map((e) => e.date + ':' + e.version).join(',') === '261224:v1,261223:v2,261223:v1.1,261223:v1',
+  sorted.map((e) => e.date + ':' + e.version).join(','));
+
+// ═══════════════════════════════════════════════════════════════
+// 2. ID 토큰(JWT) 이메일·도메인 검사
+// ═══════════════════════════════════════════════════════════════
+const jwt = fakeJwt({ email: 'Kim.Minji@FastFive.co.kr', email_verified: true, sub: '12345' });
+check('parseIdTokenEmail JWT payload 이메일 소문자 정규화', drive.parseIdTokenEmail(jwt) === 'kim.minji@fastfive.co.kr', drive.parseIdTokenEmail(jwt));
+check('parseIdTokenEmail 잘못된 토큰 → 빈 문자열', drive.parseIdTokenEmail('') === '' && drive.parseIdTokenEmail('not.a.jwt') === '');
+check('parseIdTokenEmail email 없는 토큰 → 빈 문자열', drive.parseIdTokenEmail(fakeJwt({ sub: 'x' })) === '');
+
+const okAcc = drive.checkAccount('kim@fastfive.co.kr');
+check('checkAccount @fastfive.co.kr 허용', okAcc.ok === true && okAcc.message === '');
+const gmailAcc = drive.checkAccount('kim@gmail.com');
+check('checkAccount @gmail.com 차단 + 회사 계정 안내', gmailAcc.ok === false && gmailAcc.message.indexOf('회사 계정만 사용할 수 있습니다') >= 0, gmailAcc.message);
+// 정확히 @fastfive.co.kr 만 허용 — sub.fastfive.co.kr 는 차단이어야 한다
+check('checkAccount sub.fastfive.co.kr 차단', drive.checkAccount('kim@sub.fastfive.co.kr').ok === false, drive.checkAccount('kim@sub.fastfive.co.kr').message);
+check('checkAccount @fastfive.co.kr.evil.com 차단', drive.checkAccount('kim@fastfive.co.kr.evil.com').ok === false);
+check('checkAccount 빈 이메일 차단', drive.checkAccount('').ok === false && drive.checkAccount('fastfive.co.kr').ok === false);
+
+// ═══════════════════════════════════════════════════════════════
+// 3. Drive API 스텁 — 저장 흐름
+// ═══════════════════════════════════════════════════════════════
+{
+  const mock = createMockDrive();
+  const songpaId = mock.addFolder('송파구', ROOT_ID);
+  mock.addFolder('강남구', ROOT_ID);
+  mock.addFolder('중구', ROOT_ID);
+  let currentNow = new Date('2026-12-23T10:00:00Z'); // 서울 19:00 → 261223
+  const makeApi = () => mock.api({ now: () => currentNow });
+
+  const data1 = { projectTitle: '석촌역 신축', address: '서울시 송파구 석촌동 286-1', landAreaSqm: 434.8, alts: [{ name: 'ALT1' }] };
+  const save1 = await makeApi().save(data1);
+  check('save1 반환 구·파일명·버전', save1.district === '송파구' && save1.fileName === '서울시_송파구_석촌동_286-1_261223_v1.json' && save1.version === 'v1' && save1.date === '261223', JSON.stringify({ district: save1.district, fileName: save1.fileName, version: save1.version }));
+  const folder1 = mock.folders.get(songpaId);
+  const file1 = Array.from(mock.files.values())[0];
+  check('save1 파일이 송파구 폴더에 생성됨', file1.parents[0] === songpaId && file1.name === '서울시_송파구_석촌동_286-1_261223_v1.json' && !!folder1);
+  check('save1 파일 내용이 JSON 그대로', JSON.stringify(JSON.parse(file1.content)) === JSON.stringify(data1));
+  check('save1 반환 fileUrl', /^https:\/\/drive\.google\.com\/file\/d\/.+\/view$/.test(save1.fileUrl), save1.fileUrl);
+
+  const save2 = await makeApi().save(data1);
+  check('같은 날 두 번째 저장 → v1.1', save2.version === 'v1.1' && save2.fileName === '서울시_송파구_석촌동_286-1_261223_v1.1.json', save2.fileName);
+  check('덮어쓰지 않고 v1 파일 유지', mock.files.size === 2 && Array.from(mock.files.values()).some((f) => f.name === '서울시_송파구_석촌동_286-1_261223_v1.json'));
+
+  const save3 = await makeApi().save(data1);
+  check('같은 날 세 번째 저장 → v1.2', save3.version === 'v1.2', save3.fileName);
+
+  // 날짜가 바뀌면 v1 부터
+  currentNow = new Date('2026-12-23T16:00:00Z'); // 서울 2026-12-24 01:00 → 261224
+  const saveNextDay = await makeApi().save(data1);
+  check('다음 날 저장 → 261224 v1', saveNextDay.date === '261224' && saveNextDay.version === 'v1' && saveNextDay.fileName === '서울시_송파구_석촌동_286-1_261224_v1.json', saveNextDay.fileName);
+
+  // 없는 구 폴더 자동 생성
+  mock.resetCalls();
+  const dataGangseo = { projectTitle: '마곡 프로젝트', address: '서울시 강서구 마곡동 1', alts: [] };
+  const saveGangseo = await makeApi().save(dataGangseo);
+  const gangseoFolder = Array.from(mock.folders.values()).find((f) => f.name === '강서구');
+  check('없는 구 폴더 자동 생성 후 저장', saveGangseo.district === '강서구' && !!gangseoFolder && saveGangseo.folderId === gangseoFolder.id, JSON.stringify({ district: saveGangseo.district, folderId: saveGangseo.folderId }));
+  const folderCreateCall = mock.calls.find((c) => c.method === 'POST' && c.path === '/drive/v3/files');
+  check('folders.create 호출 파라미터(supportsAllDrives, mimeType folder, parents, 이름)',
+    !!folderCreateCall && folderCreateCall.params.supportsAllDrives === 'true' &&
+    JSON.parse(folderCreateCall.body).mimeType === FOLDER_MIME &&
+    JSON.parse(folderCreateCall.body).name === '강서구' &&
+    JSON.parse(folderCreateCall.body).parents[0] === ROOT_ID,
+    folderCreateCall ? folderCreateCall.url : 'no call');
+
+  // 주소가 없으면 projectTitle 슬러그·구미지정
+  const dataNoAddr = { projectTitle: '신규 프로젝트', address: '', alts: [] };
+  const saveNoAddr = await makeApi().save(dataNoAddr);
+  check('주소 없음 → 구미지정 폴더 + projectTitle 슬러그',
+    saveNoAddr.district === '구미지정' && saveNoAddr.slug === '신규_프로젝트' && saveNoAddr.fileName === '신규_프로젝트_261224_v1.json',
+    JSON.stringify({ district: saveNoAddr.district, fileName: saveNoAddr.fileName }));
+
+  // 요청 파라미터: files.list 공유드라이브 대응
+  const listCalls = mock.calls.filter((c) => c.method === 'GET' && c.path === '/drive/v3/files');
+  check('files.list 호출 있음', listCalls.length > 0, listCalls.length);
+  check('모든 files.list 에 supportsAllDrives/includeItemsFromAllDrives/corpora=drive/driveId',
+    listCalls.every((c) => c.params.supportsAllDrives === 'true' && c.params.includeItemsFromAllDrives === 'true' &&
+      c.params.corpora === 'drive' && c.params.driveId === '0AE74UKX7RvtVUk9PVA'),
+    listCalls.length + ' calls');
+  check('files.list fields 에 id,name,parents,modifiedTime 포함',
+    listCalls.every((c) => /files\(([^)]*)\)/.test(c.params.fields || '') &&
+      ['id', 'name', 'parents', 'modifiedTime'].every((f) => c.params.fields.indexOf(f) >= 0)),
+    listCalls[0] ? listCalls[0].params.fields : '');
+  check('files.list q 에 parents·name contains·trashed=false 사용',
+    listCalls.every((c) => /' in parents/.test(c.params.q || '') && /name contains '/.test(c.params.q || '') && /trashed = false/.test(c.params.q || '')),
+    listCalls[0] ? listCalls[0].params.q : '');
+  check('모든 요청에 Bearer 액세스 토큰', mock.calls.every((c) => c.headers.Authorization === 'Bearer test-access-token'));
+
+  const uploadCalls = mock.calls.filter((c) => c.method === 'POST' && c.path === '/upload/drive/v3/files');
+  check('files.create multipart 업로드 호출(uploadType=multipart,supportsAllDrives=true)',
+    uploadCalls.length === 2 && uploadCalls.every((c) => c.params.uploadType === 'multipart' && c.params.supportsAllDrives === 'true'),
+    uploadCalls.length + ' calls' + (uploadCalls[0] ? ' | ' + uploadCalls[0].url : ''));
+  check('multipart Content-Type 에 boundary', /^multipart\/related; boundary=/.test(uploadCalls[0].headers['Content-Type'] || ''));
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 4. Drive API 스텁 — 불러오기 규칙
+// ═══════════════════════════════════════════════════════════════
+{
+  const mock = createMockDrive();
+  const songpaId = mock.addFolder('송파구', ROOT_ID);
+  const gangnamId = mock.addFolder('강남구', ROOT_ID);
+  const jungguId = mock.addFolder('중구', ROOT_ID);
+  const backupId = mock.addFolder('_백업', ROOT_ID);
+
+  // 송파구: 같은 슬러그 여러 날짜·버전 + 다른 주소 최신 파일
+  mock.addFile(songpaId, '서울시_송파구_석촌동_286-1_261223_v1.json', JSON.stringify({ address: '서울시 송파구 석촌동 286-1', tag: 'v1' }), '2026-12-23T01:00:00Z');
+  mock.addFile(songpaId, '서울시_송파구_석촌동_286-1_261223_v1.1.json', JSON.stringify({ address: '서울시 송파구 석촌동 286-1', tag: 'v1.1' }), '2026-12-23T02:00:00Z');
+  mock.addFile(songpaId, '서울시_송파구_석촌동_286-1_261224_v1.json', JSON.stringify({ address: '서울시 송파구 석촌동 286-1', tag: '261224_v1' }), '2026-12-24T01:00:00Z');
+  mock.addFile(songpaId, '서울시_송파구_가락동_100_261225_v1.json', JSON.stringify({ address: '서울시 송파구 가락동 100', tag: 'other' }), '2026-12-25T01:00:00Z');
+  mock.addFile(songpaId, 'fastfive_project.json', JSON.stringify({ tag: 'legacy-songpa' }), '2026-12-01T00:00:00Z');
+
+  // 강남구: 더 최신 날짜 파일
+  mock.addFile(gangnamId, '서울시_강남구_역삼동_831-36_261226_v2.json', JSON.stringify({ address: '서울시 강남구 역삼동 831-36', tag: 'gangnam' }), '2026-12-26T01:00:00Z');
+  // 중구: 레거시 고정 이름만
+  mock.addFile(jungguId, 'fastfive_project.json', JSON.stringify({ tag: 'legacy-junggu' }), '2026-12-20T00:00:00Z');
+  // _백업: 스캔에서 제외돼야 함
+  mock.addFile(backupId, '서울시_송파구_석촌동_999_261231_v1.json', JSON.stringify({ tag: 'backup' }), '2026-12-31T00:00:00Z');
+
+  const api = mock.api();
+
+  const loadAddress = await api.load({ address: '서울시 송파구 석촌동 286-1' });
+  check('load 같은 주소 → 최근 날짜·같은 슬러그', loadAddress.exists === true && loadAddress.data.tag === '261224_v1' && loadAddress.matched === 'address' && loadAddress.version === 'v1' && loadAddress.district === '송파구', JSON.stringify({ tag: loadAddress.data && loadAddress.data.tag, matched: loadAddress.matched, fileName: loadAddress.fileName }));
+  check('load 반환 파일명·URL·크기', loadAddress.fileName === '서울시_송파구_석촌동_286-1_261224_v1.json' && /drive\.google\.com\/file\/d\//.test(loadAddress.fileUrl) && loadAddress.size > 0);
+
+  const loadSlugOlder = await api.load({ address: '서울시 송파구 석촌동 286-1' });
+  // (같은 테스트) 같은 슬러그가 최신 날짜 파일보다 오래돼도 같은 슬러그를 우선한다
+  check('load 같은 슬러그 우선(다른 주소 최신 파일 무시)', loadSlugOlder.slug === '서울시_송파구_석촌동_286-1' && loadSlugOlder.matched === 'address');
+
+  const loadOtherInSongpa = await api.load({ address: '서울시 송파구 신천동 1' });
+  check('load 구 폴더에 같은 주소 없음 → 구 폴더 최신(district)', loadOtherInSongpa.exists && loadOtherInSongpa.matched === 'district' && loadOtherInSongpa.data.tag === 'other', JSON.stringify({ matched: loadOtherInSongpa.matched, tag: loadOtherInSongpa.data && loadOtherInSongpa.data.tag }));
+
+  const loadNoAddress = await api.load({ address: '' });
+  check('load 주소 없음 → 전체 구 폴더 최신(_백업 제외)', loadNoAddress.exists && loadNoAddress.matched === 'scan' && loadNoAddress.district === '강남구' && loadNoAddress.data.tag === 'gangnam', JSON.stringify({ district: loadNoAddress.district, matched: loadNoAddress.matched, tag: loadNoAddress.data && loadNoAddress.data.tag }));
+
+  const loadLegacy = await api.load({ address: '서울시 중구 을지로 100' });
+  check('load 버전 파일 없고 fastfive_project.json 있음 → legacy', loadLegacy.exists && loadLegacy.source === 'legacy' && loadLegacy.data.tag === 'legacy-junggu' && loadLegacy.matched === 'district', JSON.stringify({ source: loadLegacy.source, tag: loadLegacy.data && loadLegacy.data.tag }));
+
+  const loadMissingDistrict = await api.load({ address: '서울시 도봉구 창동 1' });
+  check('load 폴더 없는 구 → exists false + 안내', loadMissingDistrict.exists === false && loadMissingDistrict.data === null && /도봉구/.test(loadMissingDistrict.message || '') && /폴더에 저장된 데이터가 없습니다/.test(loadMissingDistrict.message || ''), loadMissingDistrict.message);
+
+  const loadExplicitDistrict = await api.load({ address: '', district: '송파구' });
+  check('load district 명시 → 그 구 최신', loadExplicitDistrict.exists && loadExplicitDistrict.district === '송파구' && loadExplicitDistrict.matched === 'district' && loadExplicitDistrict.data.tag === 'other');
+
+  // 미디어 조회 파라미터 확인
+  const mediaCalls = mock.calls.filter((c) => c.method === 'GET' && /^\/drive\/v3\/files\/file-/.test(c.path));
+  check('load 미디어 조회에 alt=media & supportsAllDrives=true',
+    mediaCalls.length > 0 && mediaCalls.every((c) => c.params.alt === 'media' && c.params.supportsAllDrives === 'true'),
+    mediaCalls.length + ' calls');
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 5. 오류 처리
+// ═══════════════════════════════════════════════════════════════
+{
+  const mock = createMockDrive();
+  const songpaId = mock.addFolder('송파구', ROOT_ID);
+  mock.addFile(songpaId, '서울시_송파구_석촌동_286-1_261223_v1.json', '{ broken json', '2026-12-23T01:00:00Z');
+  const api = mock.api();
+
+  let err401 = null;
+  mock.failNext(401);
+  try { await api.load({ address: '서울시 송파구 석촌동 286-1' }); } catch (e) { err401 = e; }
+  check('401 → AUTH_EXPIRED 오류 메시지', !!err401 && err401.code === 'AUTH_EXPIRED' && /로그인이 만료/.test(err401.message), err401 && err401.message);
+
+  let err403 = null;
+  mock.failNext(403);
+  try { await api.save({ address: '서울시 송파구 석촌동 286-1' }); } catch (e) { err403 = e; }
+  check('403 → Drive 권한/공유드라이브 안내', !!err403 && err403.status === 403 && /권한/.test(err403.message) && /공유드라이브/.test(err403.message), err403 && err403.message);
+
+  let errJson = null;
+  try { await api.load({ address: '서울시 송파구 석촌동 286-1' }); } catch (e) { errJson = e; }
+  check('깨진 JSON 파일 → 형식 오류 메시지', !!errJson && /JSON 형식이 올바르지 않습니다/.test(errJson.message), errJson && errJson.message);
+
+  let errData = null;
+  try { await api.save(null); } catch (e) { errData = e; }
+  check('data 가 객체가 아니면 저장 거부', !!errData && /JSON 객체/.test(errData.message));
+
+  // data 없음(빈 드라이브)
+  const emptyMock = createMockDrive();
+  const emptyApi = emptyMock.api();
+  const loadEmpty = await emptyApi.load({ address: '' });
+  check('저장된 데이터 없는 루트 → exists false 안내', loadEmpty.exists === false && /저장 루트에 저장된 JSON 데이터가 없습니다/.test(loadEmpty.message || ''), loadEmpty.message);
+}
+
+console.log('\nchecks=' + total + ' fails=' + failed);
+if (failed > 0) process.exit(1);

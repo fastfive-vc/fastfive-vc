@@ -2,7 +2,8 @@
   "name": "fastfive-web-build",
   "private": true,
   "scripts": {
-    "build": "node tools/build-app.mjs ."
+    "build": "node tools/build-app.mjs .",
+    "test": "node tools/test-drive.mjs"
   },
   "devDependencies": {
     "@babel/core": "^7.26.0",

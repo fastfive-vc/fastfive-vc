@@ -1,0 +1,538 @@
+/* FASTFIVE 밸류애드 사업성검토 — Google Drive 직접 저장소 (Google Identity Services + Drive API v3)
+ *
+ * 브라우저: <script src="drive.js"></script> → window.FastFiveDrive
+ * Node 테스트: const drive = require('./drive.js')
+ *
+ * ■ 저장 구조 (확정 — 기존 Apps Script Code.gs 규칙 그대로)
+ *   저장 루트 폴더 ID: 1vhIitLiBKfFpWCoMYOZKYbR4Zgwhrbsg  (공유드라이브 0AE74UKX7RvtVUk9PVA 소속)
+ *     ├─ 강남구/ 강동구/ … 송파구/ 중랑구/   ← 서울 25개 자치구 폴더 (없으면 자동 생성)
+ *     │     ├─ 서울시_송파구_석촌동_286-1_261223_v1.json
+ *     │     ├─ 서울시_송파구_석촌동_286-1_261223_v1.1.json   ← 같은 날 다시 저장
+ *     │     └─ 서울시_송파구_석촌동_286-1_261224_v1.json     ← 다음 날은 그 날의 v1 부터
+ *   · 파일명: <주소슬러그>_<YYMMDD>_v<버전>.json (Asia/Seoul 날짜, 덮어쓰지 않고 새 버전 파일)
+ *   · 불러오기: 현재 address 의 구 폴더에서 같은 슬러그의 가장 최근 날짜·가장 높은 버전 →
+ *              없으면 그 구 폴더의 가장 최근 파일 → address 없으면 전체 구 폴더에서 가장 최근 파일
+ *   · Drive API 호출은 모두 supportsAllDrives=true, 목록은 includeItemsFromAllDrives=true &
+ *     corpora=drive & driveId=<공유드라이브> 로 공유드라이브를 지원한다.
+ */
+(function (root) {
+  'use strict';
+
+  const CFG = {
+    ROOT_FOLDER_ID: '1vhIitLiBKfFpWCoMYOZKYbR4Zgwhrbsg',
+    SHARED_DRIVE_ID: '0AE74UKX7RvtVUk9PVA',
+    FALLBACK_DISTRICT: '구미지정',
+    FALLBACK_SLUG: '제목없음',
+    LEGACY_FILE_NAME: 'fastfive_project.json',
+    DATE_TZ: 'Asia/Seoul',
+    MAX_SLUG_LENGTH: 60,
+    MAX_TEXT_LENGTH: 5 * 1024 * 1024,
+    ALLOWED_DOMAIN: 'fastfive.co.kr',
+    DRIVE_SCOPE: 'https://www.googleapis.com/auth/drive',
+    OAUTH_SCOPES: 'https://www.googleapis.com/auth/drive openid email',
+    API_BASE: 'https://www.googleapis.com/drive/v3',
+    UPLOAD_BASE: 'https://www.googleapis.com/upload/drive/v3',
+    FOLDER_MIME: 'application/vnd.google-apps.folder',
+    LIST_FIELDS: 'id,name,parents,modifiedTime'
+  };
+
+  // 서울특별시 25개 자치구 (주소 문자열에서 우선 탐색)
+  const SEOUL_GU = [
+    '종로구', '중구', '용산구', '성동구', '광진구', '동대문구', '중랑구', '성북구', '강북구', '도봉구',
+    '노원구', '은평구', '서대문구', '마포구', '양천구', '강서구', '구로구', '금천구', '영등포구', '동작구',
+    '관악구', '서초구', '강남구', '송파구', '강동구'
+  ];
+
+  // <슬러그>_<YYMMDD>_v<정수>[.<증가번호>].json
+  const VERSION_FILE_RE = /^(.+)_(\d{6})_v(\d+)(?:\.(\d+))?\.json$/i;
+
+  // ── 구 추출·파일명 규칙 ────────────────────────────────────────
+  const districtOf = (address) => {
+    const raw = String(address || '');
+    const compact = raw.replace(/\s+/g, '');
+    if (!compact) return CFG.FALLBACK_DISTRICT;
+    for (let i = 0; i < SEOUL_GU.length; i++) {
+      if (compact.indexOf(SEOUL_GU[i]) >= 0) return SEOUL_GU[i];
+    }
+    const m = raw.match(/([가-힣]{1,4}구)(?=\s|[0-9]|$)/);
+    if (m && m[1] && m[1].length >= 2) return m[1];
+    return CFG.FALLBACK_DISTRICT;
+  };
+
+  const cleanDistrictParam = (district) => {
+    const d = String(district || '').trim();
+    if (!d) return '';
+    if (d === CFG.FALLBACK_DISTRICT) return d;
+    if (/^[가-힣]{1,6}구$/.test(d)) return d;
+    return '';
+  };
+
+  const sanitizeSlug = (s) => {
+    let out = String(s || '').trim();
+    if (!out) return CFG.FALLBACK_SLUG;
+    out = out.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+    if (!out) out = CFG.FALLBACK_SLUG;
+    if (out.length > CFG.MAX_SLUG_LENGTH) out = out.slice(0, CFG.MAX_SLUG_LENGTH).replace(/_+$/g, '');
+    return out;
+  };
+
+  // 주소 → 슬러그 (주소가 없으면 프로젝트명)
+  const slugOfData = (data) => {
+    let s = String((data && data.address) || '').trim();
+    if (!s) s = String((data && data.projectTitle) || '').trim();
+    return sanitizeSlug(s);
+  };
+
+  const slugOfAddress = (address) => sanitizeSlug(String(address || '').trim());
+
+  // 저장 날짜(YYMMDD) — Asia/Seoul 기준
+  const dateStamp = (date) => {
+    const d = date instanceof Date ? date : new Date(date === undefined ? Date.now() : date);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: CFG.DATE_TZ, year: '2-digit', month: '2-digit', day: '2-digit'
+    }).formatToParts(d);
+    const get = (type) => {
+      const hit = parts.find((p) => p.type === type);
+      return hit ? hit.value : '';
+    };
+    return get('year') + get('month') + get('day');
+  };
+
+  const versionFileName = (slug, date, major, minor) => (
+    slug + '_' + date + '_v' + major + (minor > 0 ? ('.' + minor) : '') + '.json'
+  );
+
+  // 파일 이름에서 슬러그·날짜·버전 파싱 (규칙에 맞지 않으면 null)
+  const parseVersionFile = (name) => {
+    const m = VERSION_FILE_RE.exec(String(name || ''));
+    if (!m) return null;
+    const major = parseInt(m[3], 10);
+    const minor = m[4] !== undefined ? parseInt(m[4], 10) : 0;
+    return {
+      slug: m[1], date: m[2], major: major, minor: minor,
+      version: 'v' + major + (minor > 0 ? ('.' + minor) : '')
+    };
+  };
+
+  // 버전 파일 정렬: 날짜 내림차순 → major 내림차순 → minor 내림차순 → 수정 시각 내림차순
+  const sortVersionFiles = (list) => list.slice().sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    if (a.major !== b.major) return b.major - a.major;
+    if (a.minor !== b.minor) return b.minor - a.minor;
+    return (Number(b.updated) || 0) - (Number(a.updated) || 0);
+  });
+
+  // 같은 슬러그·같은 날짜의 다음 버전 (첫 저장 v1, 다음 v1.1 → v1.2 → …)
+  const nextVersion = (parsedList, slug, date) => {
+    let top = null;
+    (parsedList || []).forEach((e) => {
+      if (!e || e.slug !== slug || e.date !== date) return;
+      if (!top || e.major > top.major || (e.major === top.major && e.minor > top.minor)) top = e;
+    });
+    if (!top) {
+      return { major: 1, minor: 0, version: 'v1', fileName: versionFileName(slug, date, 1, 0) };
+    }
+    const major = top.major;
+    const minor = top.minor + 1;
+    return {
+      major: major, minor: minor,
+      version: 'v' + major + '.' + minor,
+      fileName: versionFileName(slug, date, major, minor)
+    };
+  };
+
+  // ── 계정(도메인) 검사: ID 토큰(JWT) 디코딩 ─────────────────────
+  const decodeJwtPayload = (jwt) => {
+    try {
+      const parts = String(jwt || '').split('.');
+      if (parts.length < 2) return null;
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      let json;
+      if (typeof atob === 'function' && typeof TextDecoder !== 'undefined') {
+        const bin = atob(pad);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        json = new TextDecoder('utf-8').decode(bytes);
+      } else if (typeof Buffer !== 'undefined') {
+        json = Buffer.from(pad, 'base64').toString('utf8');
+      } else {
+        return null;
+      }
+      return JSON.parse(json);
+    } catch (e) {
+      return null;
+    }
+  };
+
+  const parseIdTokenEmail = (jwt) => {
+    const payload = decodeJwtPayload(jwt);
+    return (payload && typeof payload.email === 'string') ? payload.email.trim().toLowerCase() : '';
+  };
+
+  const checkAccount = (email) => {
+    const e = String(email || '').trim().toLowerCase();
+    const domain = '@' + CFG.ALLOWED_DOMAIN;
+    if (!e || e.indexOf('@') <= 0) {
+      return { ok: false, message: '로그인한 Google 계정의 이메일을 확인하지 못했습니다. 다시 로그인해 주세요.' };
+    }
+    if (e.slice(-domain.length) !== domain) {
+      return {
+        ok: false,
+        message: '회사 계정만 사용할 수 있습니다. (' + e + ' — @' + CFG.ALLOWED_DOMAIN + ' 계정으로 로그인해 주세요)'
+      };
+    }
+    return { ok: true, message: '' };
+  };
+
+  // ── Drive API 클라이언트 ───────────────────────────────────────
+  const escapeQueryValue = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+  const apiUrl = (base, path, params) => {
+    const u = new URL(base + path);
+    Object.keys(params || {}).forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null) u.searchParams.set(k, String(v));
+    });
+    return u.toString();
+  };
+
+  const driveFileUrl = (id) => 'https://drive.google.com/file/d/' + encodeURIComponent(String(id || '')) + '/view';
+  const driveFolderUrl = (id) => 'https://drive.google.com/drive/folders/' + encodeURIComponent(String(id || ''));
+
+  const createApi = (opts) => {
+    const o = opts || {};
+    const accessToken = o.accessToken || '';
+    const fetchImpl = o.fetch || (typeof fetch !== 'undefined' ? fetch.bind(root) : null);
+    const rootFolderId = o.rootFolderId || CFG.ROOT_FOLDER_ID;
+    const sharedDriveId = o.sharedDriveId !== undefined ? o.sharedDriveId : CFG.SHARED_DRIVE_ID;
+    const now = o.now || (() => new Date());
+    if (!fetchImpl) throw new Error('fetch 를 사용할 수 없습니다.');
+
+    const request = async (url, init) => {
+      const headers = Object.assign({ Authorization: 'Bearer ' + accessToken }, (init && init.headers) || {});
+      let res;
+      try {
+        res = await fetchImpl(url, Object.assign({}, init, { headers }));
+      } catch (err) {
+        throw new Error('Google Drive 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.');
+      }
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const j = await res.json();
+          detail = (j && j.error && (j.error.message || j.error.status)) || '';
+        } catch (e) {}
+        if (res.status === 401) {
+          const e = new Error('로그인이 만료되었거나 권한이 없습니다. Google 로그인을 다시 해 주세요.');
+          e.status = 401;
+          e.code = 'AUTH_EXPIRED';
+          throw e;
+        }
+        if (res.status === 403) {
+          const e = new Error('Google Drive 권한이 없습니다' + (detail ? ' (' + detail + ')' : '') +
+            '. 로그인한 회사 계정이 저장 공유드라이브에 접근 권한이 있는지, Drive API 가 사용 설정되어 있는지 확인해 주세요.');
+          e.status = 403;
+          throw e;
+        }
+        const e = new Error('Google Drive API 오류 (HTTP ' + res.status + ')' + (detail ? ': ' + detail : ''));
+        e.status = res.status;
+        throw e;
+      }
+      return res;
+    };
+
+    // files.list — 공유드라이브 대응 (supportsAllDrives / includeItemsFromAllDrives / corpora=drive&driveId)
+    const listFiles = async (q, fields) => {
+      const files = [];
+      let pageToken = '';
+      let guard = 0;
+      do {
+        const params = {
+          q: q,
+          fields: 'nextPageToken, files(' + (fields || CFG.LIST_FIELDS) + ')',
+          pageSize: '1000',
+          supportsAllDrives: 'true',
+          includeItemsFromAllDrives: 'true'
+        };
+        if (sharedDriveId) {
+          params.corpora = 'drive';
+          params.driveId = sharedDriveId;
+        }
+        if (pageToken) params.pageToken = pageToken;
+        const res = await request(apiUrl(CFG.API_BASE, '/files', params), { method: 'GET' });
+        const json = await res.json();
+        (json.files || []).forEach((f) => files.push(f));
+        pageToken = json.nextPageToken || '';
+        guard++;
+      } while (pageToken && guard < 50);
+      return files;
+    };
+
+    // 루트 아래 이름이 정확히 같은 폴더 (q 는 name contains 로 넓게 조회 후 정확 일치 필터)
+    const findChildFolder = async (parentId, name) => {
+      const q = "'" + escapeQueryValue(parentId) + "' in parents and name contains '" +
+        escapeQueryValue(name) + "' and mimeType = '" + CFG.FOLDER_MIME + "' and trashed = false";
+      const files = await listFiles(q);
+      const exact = files.filter((f) => f && f.name === name && (!f.parents || f.parents.indexOf(parentId) >= 0));
+      return exact.length ? exact[0] : null;
+    };
+
+    // 구 폴더 (없으면 create=true 일 때 folders.create = POST /files + mimeType folder)
+    const ensureDistrictFolder = async (district, create) => {
+      const found = await findChildFolder(rootFolderId, district);
+      if (found || !create) return found;
+      const res = await request(apiUrl(CFG.API_BASE, '/files', {
+        supportsAllDrives: 'true',
+        fields: CFG.LIST_FIELDS
+      }), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({ name: district, mimeType: CFG.FOLDER_MIME, parents: [rootFolderId] })
+      });
+      const json = await res.json();
+      return {
+        id: json.id, name: json.name || district,
+        parents: json.parents || [rootFolderId], modifiedTime: json.modifiedTime || null
+      };
+    };
+
+    // 구 폴더 안의 버전 파일 목록 (정렬: 최신 날짜·가장 높은 버전 우선)
+    const listVersionFiles = async (folderId) => {
+      const q = "'" + escapeQueryValue(folderId) + "' in parents and name contains '.json' and trashed = false";
+      const files = await listFiles(q);
+      const out = [];
+      files.forEach((f) => {
+        if (!f || !f.name) return;
+        const p = parseVersionFile(f.name);
+        if (!p) return;
+        out.push(Object.assign({
+          file: f, id: f.id, name: f.name,
+          parents: f.parents || [folderId],
+          modifiedTime: f.modifiedTime || null,
+          updated: f.modifiedTime ? (Date.parse(f.modifiedTime) || 0) : 0
+        }, p));
+      });
+      return sortVersionFiles(out);
+    };
+
+    const findFileExact = async (folderId, fileName) => {
+      const q = "'" + escapeQueryValue(folderId) + "' in parents and name contains '" +
+        escapeQueryValue(fileName) + "' and trashed = false";
+      const files = await listFiles(q);
+      const exact = files.filter((f) => f && f.name === fileName);
+      return exact.length ? exact[0] : null;
+    };
+
+    // 구 폴더에서 최신 항목: 같은 슬러그(주소) 우선 → 없으면 구 폴더 전체 최신 → 이전 고정 이름 호환
+    const resolveInFolder = async (folderId, slug) => {
+      const list = await listVersionFiles(folderId);
+      if (list.length) {
+        if (slug) {
+          const same = list.filter((e) => e.slug === slug);
+          if (same.length) {
+            return {
+              file: same[0].file, slug: same[0].slug, date: same[0].date,
+              version: same[0].version, source: 'version', matched: 'address'
+            };
+          }
+        }
+        return {
+          file: list[0].file, slug: list[0].slug, date: list[0].date,
+          version: list[0].version, source: 'version', matched: 'district'
+        };
+      }
+      const legacy = await findFileExact(folderId, CFG.LEGACY_FILE_NAME);
+      if (legacy) {
+        return { file: legacy, slug: null, date: null, version: null, source: 'legacy', matched: 'district' };
+      }
+      return null;
+    };
+
+    // 루트 아래 모든 구 폴더에서 가장 최근 날짜·가장 높은 버전 찾기 (address 없이 불러올 때)
+    const resolveAcrossDistricts = async () => {
+      const q = "'" + escapeQueryValue(rootFolderId) + "' in parents and mimeType = '" +
+        CFG.FOLDER_MIME + "' and trashed = false";
+      const folders = await listFiles(q);
+      const candidates = [];
+      for (let i = 0; i < folders.length; i++) {
+        const folder = folders[i];
+        if (!folder || !folder.id) continue;
+        const name = folder.name || '';
+        if (name === '_백업') continue;
+        const list = await listVersionFiles(folder.id);
+        list.forEach((e) => {
+          candidates.push({
+            folder: folder, district: name, file: e.file, slug: e.slug, date: e.date,
+            major: e.major, minor: e.minor, version: e.version, updated: e.updated, source: 'version'
+          });
+        });
+        if (list.length === 0) {
+          const legacy = await findFileExact(folder.id, CFG.LEGACY_FILE_NAME);
+          if (legacy) {
+            candidates.push({
+              folder: folder, district: name, file: legacy, slug: null, date: null,
+              major: 0, minor: 0, version: null,
+              updated: legacy.modifiedTime ? (Date.parse(legacy.modifiedTime) || 0) : 0,
+              source: 'legacy'
+            });
+          }
+        }
+      }
+      if (!candidates.length) return null;
+      candidates.sort((a, b) => {
+        const da = a.date || '';
+        const db = b.date || '';
+        if (da !== db) return da < db ? 1 : -1;
+        if (a.major !== b.major) return b.major - a.major;
+        if (a.minor !== b.minor) return b.minor - a.minor;
+        return (Number(b.updated) || 0) - (Number(a.updated) || 0);
+      });
+      return candidates[0];
+    };
+
+    const readFileText = async (fileId) => {
+      const res = await request(apiUrl(CFG.API_BASE, '/files/' + encodeURIComponent(fileId), {
+        alt: 'media',
+        supportsAllDrives: 'true'
+      }), { method: 'GET' });
+      return await res.text();
+    };
+
+    const readLoadFrom = async (file, district, meta, scanned) => {
+      const text = await readFileText(file.id);
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch (err) {
+        throw new Error('드라이브 파일의 JSON 형식이 올바르지 않습니다 (' + (file.name || file.id) + '): ' + err);
+      }
+      return {
+        ok: true, action: 'load', exists: true, data: data,
+        district: district, folderName: district,
+        fileName: file.name || null, fileId: file.id || null, fileUrl: driveFileUrl(file.id),
+        updatedAt: file.modifiedTime || null, size: text.length,
+        date: (meta && meta.date) || null, version: (meta && meta.version) || null, slug: (meta && meta.slug) || null,
+        source: (meta && meta.source) || 'version',
+        matched: scanned ? 'scan' : ((meta && meta.matched) || 'district')
+      };
+    };
+
+    const load = async (req) => {
+      const address = String((req && req.address) || '').trim();
+      const requestedDistrict = cleanDistrictParam(req && req.district);
+      const district = requestedDistrict || (address ? districtOf(address) : '');
+
+      if (!district) {
+        const best = await resolveAcrossDistricts();
+        if (!best) {
+          return {
+            ok: true, action: 'load', exists: false, data: null, district: null,
+            message: '저장 루트에 저장된 JSON 데이터가 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요.'
+          };
+        }
+        return readLoadFrom(best.file, best.district, best, true);
+      }
+
+      const folder = await findChildFolder(rootFolderId, district);
+      if (!folder) {
+        return {
+          ok: true, action: 'load', exists: false, data: null, district: district,
+          message: "'" + district + "' 폴더에 저장된 데이터가 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요."
+        };
+      }
+      const hit = await resolveInFolder(folder.id, address ? slugOfAddress(address) : '');
+      if (!hit) {
+        return {
+          ok: true, action: 'load', exists: false, data: null, district: district,
+          message: "'" + district + "' 폴더에 저장된 데이터가 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요."
+        };
+      }
+      return readLoadFrom(hit.file, district, hit, false);
+    };
+
+    const save = async (data) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('data 는 JSON 객체여야 합니다.');
+      }
+      const text = JSON.stringify(data, null, 2);
+      if (text.length > CFG.MAX_TEXT_LENGTH) {
+        throw new Error('데이터가 너무 큽니다 (' + text.length + '자). 위치도 이미지 등 큰 값은 저장 대상에서 빼고 다시 시도해 주세요.');
+      }
+
+      const address = (data.address !== undefined && data.address !== null) ? String(data.address) : '';
+      const district = districtOf(address);
+      const folder = await ensureDistrictFolder(district, true); // 없으면 자동 생성
+      const slug = slugOfData(data);
+      const date = dateStamp(now());
+      const parsed = (await listVersionFiles(folder.id)).map((e) => ({
+        name: e.name, slug: e.slug, date: e.date, major: e.major, minor: e.minor, updated: e.updated
+      }));
+      let next = nextVersion(parsed, slug, date);
+
+      // 안전장치: 같은 이름의 파일이 이미 있으면 버전을 더 올린다 (덮어쓰지 않는다)
+      let tries = 0;
+      while (parsed.some((e) => e.name === next.fileName) && tries < 50) {
+        parsed.push({ slug: slug, date: date, major: next.major, minor: next.minor });
+        next = nextVersion(parsed, slug, date);
+        tries++;
+      }
+
+      // files.create — multipart/related (metadata + JSON media) 업로드
+      const boundary = 'fastfive_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      const metadata = {
+        name: next.fileName,
+        mimeType: 'application/json',
+        parents: [folder.id],
+        description: 'FASTFIVE 밸류애드 사업성검토 JSON (' + district + ' · ' + date + ' · ' + next.version + ')'
+      };
+      const body = '--' + boundary + '\r\n' +
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+        JSON.stringify(metadata) + '\r\n' +
+        '--' + boundary + '\r\n' +
+        'Content-Type: application/json\r\n\r\n' +
+        text + '\r\n' +
+        '--' + boundary + '--';
+
+      const res = await request(apiUrl(CFG.UPLOAD_BASE, '/files', {
+        uploadType: 'multipart',
+        supportsAllDrives: 'true',
+        fields: CFG.LIST_FIELDS
+      }), {
+        method: 'POST',
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+        body: body
+      });
+      const json = await res.json();
+      const fileName = json.name || next.fileName;
+
+      return {
+        ok: true, action: 'save',
+        district: district, folderName: district,
+        folderId: folder.id, folderUrl: driveFolderUrl(folder.id),
+        fileName: fileName, fileId: json.id || null,
+        fileUrl: driveFileUrl(json.id),
+        updatedAt: json.modifiedTime || null,
+        size: text.length, date: date, version: next.version, slug: slug,
+        created: true, overwritten: false,
+        message: district + ' / ' + fileName + ' (새 버전 ' + next.version + ') 으로 저장했습니다.'
+      };
+    };
+
+    return {
+      accessToken, rootFolderId, sharedDriveId, now,
+      listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles,
+      resolveInFolder, resolveAcrossDistricts, readFileText, load, save
+    };
+  };
+
+  const api = {
+    CFG, SEOUL_GU,
+    districtOf, cleanDistrictParam, sanitizeSlug, slugOfData, slugOfAddress,
+    dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
+    decodeJwtPayload, parseIdTokenEmail, checkAccount,
+    escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.FastFiveDrive = api;
+})(typeof window !== 'undefined' ? window : globalThis);
