@@ -1,0 +1,59 @@
+/* FASTFIVE 밸류애드 사업성검토 — v10.8 스타일 */
+*, *::before, *::after, html, body, input, button, select, textarea, table, th, td, p, span, div {
+  font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif !important;
+  letter-spacing: -0.02em;
+}
+
+body {
+  background-color: #F4F6F5;
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
+
+.tabular-nums { font-variant-numeric: tabular-nums; letter-spacing: 0em; }
+
+.a4-container {
+  display: flex; flex-direction: column; align-items: center;
+  gap: 28px; padding: 28px 16px 48px;
+}
+.a4-page {
+  width: 210mm; min-height: 297mm;
+  background: #FFFFFF;
+  box-shadow: 0 12px 36px rgba(16, 84, 61, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
+  box-sizing: border-box; position: relative; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+.a4-content-page { padding: 13mm 15mm 12mm 15mm; justify-content: space-between; }
+
+/* A4 전용 정갈한 테이블 스타일 */
+.a4-table { 
+  width: 100%; border-collapse: collapse; font-size: 10px; line-height: 1.38; 
+  border-top: 2px solid #10543D;
+}
+.a4-table th {
+  background-color: #F4F7F6; color: #0F172A; font-weight: 700;
+  padding: 6.5px 8px; border-bottom: 1.5px solid #CBD5E1;
+  border-left: 1px solid #E2E8F0; border-right: 1px solid #E2E8F0; 
+  text-align: center; white-space: nowrap;
+}
+.a4-table td { padding: 6px 8px; border: 1px solid #E2E8F0; color: #334155; vertical-align: middle; }
+.a4-table tr.row-alt td { background-color: #FAFBFB; }
+.a4-table tr.row-highlight td {
+  background-color: #F2F6F4; color: #10543D; font-weight: 700;
+  border-top: 1.5px solid #10543D; border-bottom: 1.5px solid #10543D;
+}
+.a4-table tr.row-primary td {
+  background-color: #10543D; color: #FFFFFF; font-weight: 700; border-color: #10543D;
+}
+
+@media print {
+  .print\:hidden { display: none !important; }
+  body { background-color: #FFFFFF !important; margin: 0 !important; padding: 0 !important; }
+  .a4-container { gap: 0; padding: 0; display: block; }
+  .a4-page {
+    width: 210mm; height: 297mm; box-shadow: none !important; margin: 0 !important;
+    page-break-after: always; break-after: page;
+  }
+  .a4-page:last-child { page-break-after: auto; break-after: auto; }
+  @page { size: A4 portrait; margin: 0; }
+}
