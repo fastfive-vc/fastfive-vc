@@ -36,7 +36,7 @@
 ├─ .github/workflows/pages.yml   GitHub Pages 자동 배포 (web/ 를 아티팩트로 업로드)
 ├─ apps-script/                  (참고용, 더 이상 사이트에서 쓰지 않음) 예전 Apps Script Code.gs — 규칙 원본으로만 보관
 ├─ tools/build-app.mjs           src/app.jsx → app.js 빌드 스크립트
-├─ tools/test-drive.mjs          drive.js 로직 Node 목/스텁 테스트 (저장·불러오기·버전·도메인 검사)
+├─ tools/test-drive.mjs          drive.js 로직 Node 목/스텁 테스트 (저장·불러오기·목록·버전·도메인 검사)
 ├─ package.json                  build / test 스크립트, devDependencies (@babel/core, @babel/preset-react)
 └─ docs/                         이 문서
 ```
@@ -48,7 +48,7 @@
 | 계산 모델 | `<script>` 안에 혼재 | `calc.js` 로 분리 (DOM·React 무관, Node 테스트 가능) |
 | 기본값 | 코드에 하드코딩 | `data.json` 에서 부팅 시 fetch (같은 스키마 = `Data 저장` JSON) |
 | 로고 | 인라인 base64 2개(180KB) | `img/*.png` 파일로 분리, 부팅 시 fetch→data URI |
-| 드라이브 저장 | 없음 | 헤더 **[드라이브]** → 회사 계정 Google 로그인 → Drive API 로 구 폴더에 날짜·버전 파일 저장/불러오기 |
+| 드라이브 저장 | 없음 | 헤더 **[드라이브]** → 회사 계정 Google 로그인 → Drive API 로 구 폴더에 날짜·버전 파일 저장/불러오기 + **저장된 프로젝트 목록에서 클릭해 바로 열기** |
 | 아이콘 | lucide UMD 키 불일치로 아이콘이 렌더되지 않던 문제 | `Icon` 컴포넌트에서 PascalCase 변환 조회를 추가해 복구 |
 | 저장 JSON | 기본 로고(data URI ≈111KB)가 `coverLogoSrc`로 매번 포함 | 기본 로고는 제외(사용자가 바꾼 로고만 포함) → 11KB |
 
@@ -127,7 +127,11 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
    - 메시지에 `구 / 파일명 (새 버전 v1.1) · 수정 시각` 이 표시된다.
 5. **[드라이브에서 불러오기]** — 현재 화면 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽어 화면에 적용한다.
    - 저장된 데이터가 없으면 "구 폴더에 저장된 데이터가 없습니다" 안내가 나온다.
-6. 로그인 상태가 아니거나 토큰이 만료되었으면 저장·불러오기를 누를 때 Google 로그인 창이 이어서 열린다(로그인 후 해당 동작을 자동 실행).
+6. **저장된 프로젝트** — 모달 아래 목록에서 저장 루트 아래 모든 구 폴더(`_백업` 제외)의 저장 JSON 파일을 **최신 날짜·버전 순**으로 보여 준다.
+   - 로그인 상태면 모달을 열 때 자동으로 조회하고, **[목록 새로고침]** 으로 다시 불러온다. 각 행에 구·주소(슬러그를 읽기 쉽게)·파일명·저장 날짜(YYYY-MM-DD)·버전(v1.1 등)을 표시한다.
+   - **행을 클릭하면** 파일을 직접 고르지 않고 그 파일 내용을 읽어 대시보드에 바로 적용한다(기존 [드라이브에서 불러오기]와 같은 경로·같은 메시지 톤).
+   - **[드라이브에 저장]** 직후에도 목록이 자동으로 갱신되어 새 항목이 맨 위에 온다.
+7. 로그인 상태가 아니거나 토큰이 만료되었으면 저장·불러오기·목록 조회를 누를 때 Google 로그인 창이 이어서 열린다(로그인 후 해당 동작을 자동 실행).
 
 참고:
 - 로그인 토큰·이메일은 **탭을 닫으면 사라진다**(sessionStorage). 클라이언트 ID 만 localStorage 에 남는다.
@@ -157,7 +161,7 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
 ## 7. Drive API 호출 요약
 
 모든 호출에 `Authorization: Bearer <access_token>` 을 붙이고, 공유드라이브 대응 파라미터를 넣는다.
-(`window.FastFiveDrive.createApi({ accessToken }).load / .save`)
+(`window.FastFiveDrive.createApi({ accessToken }).load / .save / .listSavedProjects / .loadSavedProject`)
 
 | 동작 | 요청 | 주요 파라미터 |
 |---|---|---|
@@ -200,14 +204,16 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
 ## 10. 검증 결과 (실행한 명령·결과)
 
 - `npm run build` (`node tools/build-app.mjs .`) → `built web/app.js … chars` 성공.
-- `npm test` (`node tools/test-drive.mjs`) → **checks=76 fails=0** (2026-12-23).
+- `npm test` (`node tools/test-drive.mjs`) → **checks=102 fails=0** (2026-12-24).
   - 구 추출(서울 25구·외곽 ○○구·구미지정), 슬러그 정규화·60자 제한, YYMMDD(KST 자정 경계), 파일명·`parseVersionFile`·`nextVersion`(v1→v1.1→v1.2, 날짜 바뀜 v1, major 유지), 정렬
   - ID 토큰(JWT) payload 이메일 추출·소문자 정규화, `@fastfive.co.kr` 만 허용(gmail·하위 도메인·유사 도메인·빈 값 차단, "회사 계정만 사용할 수 있습니다" 메시지)
   - Drive API 스텁(가짜 fetch)으로: 송파구 저장 v1 → 같은 날 v1.1 → v1.2 → 다음 날 261224 v1, 덮어쓰지 않음, 없는 구(강서구) 폴더 자동 생성, 주소 없음(구미지정 + projectTitle 슬러그)
   - 불러오기: 같은 주소 최신 날짜·같은 슬러그 우선, 같은 주소 없으면 구 폴더 최신, 주소 없으면 전체 구 최신(`_백업` 제외), 레거시 `fastfive_project.json`, 없는 구 안내
+  - 저장된 프로젝트 목록: 버전 파일만(`_백업`·레거시·비버전 제외), 최신 날짜→major→minor 순 정렬, 행 필드(구·주소라벨·날짜 라벨·버전·파일명·ID·URL), 목록 `files.list` 공유드라이브 파라미터·Bearer, 클릭 로드(`loadSavedProject` = 해당 파일 미디어 조회 → `data` 반환), 최소 항목·ID 없음·깨진 JSON·401·403·빈 루트
   - 모든 `files.list` 에 `supportsAllDrives=true`·`includeItemsFromAllDrives=true`·`corpora=drive`·`driveId=0AE74UKX7RvtVUk9PVA`, `fields`/`q` 형식, 폴더 생성·multipart 업로드·미디어 조회의 `supportsAllDrives=true`, Bearer 토큰
   - 오류: 401(로그인 만료), 403(권한·공유드라이브 안내), 깨진 JSON, 잘못된 data
-- 브라우저 목 테스트(Chrome headless + Playwright, `web/` 로컬 서빙, GIS 스크립트와 `googleapis.com` 응답을 목으로 대체) → **26/26 PASS** (2026-12-23)
+- 브라우저 목 테스트(Chrome headless + Playwright, `web/` 로컬 서빙, GIS 스크립트와 `googleapis.com` 응답을 목으로 대체) → **16/16 PASS** (저장된 프로젝트 목록, 2026-12-24) + **26/26 PASS** (기존 OAuth·저장·불러오기 회귀, 2026-12-24)
+  - 저장된 프로젝트: 로그인 전 안내 → [목록 새로고침] 누르면 로그인 후 자동 조회(레거시·`_백업` 제외, 최신순 2행) → 행 클릭으로 송파구/강남구 저장본을 제목·주소까지 바로 적용·해당 파일 미디어 조회 확인 → 저장 직후 목록 3개로 갱신·새 항목 맨 위 → 모달 다시 열면 로그인 상태에서 자동 조회 → 401 시 만료 안내·로그인 해제, pageerror 0
   - 모달: 클라이언트 ID 입력 존재, 기존 Apps Script URL/토큰 입력·문구 제거, 클라이언트 ID localStorage 저장
   - 개인 계정 로그인 → "회사 계정만 사용할 수 있습니다" + 토큰 저장 안 함 + revoke
   - 회사 계정 로그인 → 이메일 표시, 로그아웃 버튼, GIS `initTokenClient` client_id·스코프(drive+openid+email)
@@ -217,7 +223,7 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
   - pageerror 0
 
 ### NOT TESTED (검증하지 못한 것)
-- **실제 Google 로그인과 실제 Drive API 저장·불러오기** — 실제 OAuth 클라이언트 ID·회사 계정·공유드라이브 접근 권한이 이 샌드박스에 없어 실행하지 못했다. 위 검증은 모두 목/스텁이다.
+- **실제 Google 로그인과 실제 Drive API 저장·불러오기·저장된 프로젝트 목록 조회** — 실제 OAuth 클라이언트 ID·회사 계정·공유드라이브 접근 권한이 이 샌드박스에 없어 실행하지 못했다. 위 검증은 모두 목/스텁이다.
 - 실제 Google Cloud 콘솔에서의 설정 단계(동의 화면 내부·승인된 자바스크립트 원본 등록)와 실제 조직 정책에서의 동의 화면 동작.
 - 실제 공유드라이브에서 `files.list` 의 `corpora=drive&driveId=…` 동작(스펙상 요구 파라미터 기준으로 구현).
 - GitHub Pages 실제 배포 반영(푸시 후 Actions 실행 결과로 확인 필요).
@@ -231,8 +237,8 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
   - `createApi({ accessToken, fetch, rootFolderId, sharedDriveId, now })` — `fetch`/`now` 주입 가능(테스트용)
 - `web/src/app.jsx`
   - 상단: `readDriveCfg/writeDriveCfg`(localStorage `fastfive_drive_cfg`, `{clientId}`), `readDriveAuth/writeDriveAuth`(sessionStorage `fastfive_drive_auth`)
-  - App 상태: `driveAuth`, `driveLoggingIn`, `driveMsg`, `driveBusy`, `driveTokenClientRef`, `drivePendingRef`
-  - 핸들러: `handleDriveTokenResponse`(ID 토큰 이메일 검사·로그인), `requestDriveLogin`, `ensureDriveAuth`, `runDriveLoad`, `runDriveSave`, `handleDriveLogout`
-  - 모달: `data-testid="drive-modal"`, `drive-client-id`, `drive-login-btn`, `drive-email`, `drive-logout-btn`, `drive-load-btn`, `drive-save-btn`, `drive-msg`
+  - App 상태: `driveAuth`, `driveLoggingIn`, `driveMsg`, `driveBusy`, `driveList`, `driveListLoaded`, `driveOpenId`, `driveTokenClientRef`, `drivePendingRef`
+  - 핸들러: `handleDriveTokenResponse`(ID 토큰 이메일 검사·로그인), `requestDriveLogin`, `ensureDriveAuth`, `runDriveLoad`, `runDriveSave`, `runDriveList`, `runDriveOpen`, `handleDriveList`, `handleDriveOpen`, `handleDriveLogout`
+  - 모달: `data-testid="drive-modal"`, `drive-client-id`, `drive-login-btn`, `drive-email`, `drive-logout-btn`, `drive-load-btn`, `drive-save-btn`, `drive-list`, `drive-list-refresh-btn`, `drive-list-item`, `drive-msg`
 - `web/index.html` — `accounts.google.com/gsi/client` 스크립트와 `drive.js` 로드.
 - 변경 후: `npm run build` → `npm test` → 커밋·푸시.

@@ -12,6 +12,8 @@
  *   · 파일명: <주소슬러그>_<YYMMDD>_v<버전>.json (Asia/Seoul 날짜, 덮어쓰지 않고 새 버전 파일)
  *   · 불러오기: 현재 address 의 구 폴더에서 같은 슬러그의 가장 최근 날짜·가장 높은 버전 →
  *              없으면 그 구 폴더의 가장 최근 파일 → address 없으면 전체 구 폴더에서 가장 최근 파일
+ *   · 저장된 프로젝트 목록: 루트 아래 모든 구 폴더(_백업 제외)의 버전 파일을 최신 날짜·버전 순으로 조회
+ *              (listSavedProjects) → 항목 하나를 골라 읽기 (loadSavedProject)
  *   · Drive API 호출은 모두 supportsAllDrives=true, 목록은 includeItemsFromAllDrives=true &
  *     corpora=drive & driveId=<공유드라이브> 로 공유드라이브를 지원한다.
  */
@@ -122,6 +124,14 @@
     if (a.minor !== b.minor) return b.minor - a.minor;
     return (Number(b.updated) || 0) - (Number(a.updated) || 0);
   });
+
+  // 목록에 보여 줄 주소 라벨(슬러그의 _ → 공백) · 저장 날짜 라벨(YYMMDD → YYYY-MM-DD)
+  const slugToAddressLabel = (slug) => String(slug || '').replace(/_+/g, ' ').trim();
+  const versionDateLabel = (date) => {
+    const s = String(date || '');
+    if (!/^\d{6}$/.test(s)) return s;
+    return '20' + s.slice(0, 2) + '-' + s.slice(2, 4) + '-' + s.slice(4, 6);
+  };
 
   // 같은 슬러그·같은 날짜의 다음 버전 (첫 저장 v1, 다음 v1.1 → v1.2 → …)
   const nextVersion = (parsedList, slug, date) => {
@@ -415,6 +425,40 @@
       return candidates[0];
     };
 
+    // 루트 아래 모든 구 폴더(_백업 제외)의 저장 JSON 파일 목록 — 최신 날짜·가장 높은 버전 우선
+    const listSavedProjects = async () => {
+      const q = "'" + escapeQueryValue(rootFolderId) + "' in parents and mimeType = '" +
+        CFG.FOLDER_MIME + "' and trashed = false";
+      const folders = await listFiles(q);
+      const items = [];
+      for (let i = 0; i < folders.length; i++) {
+        const folder = folders[i];
+        if (!folder || !folder.id) continue;
+        const district = folder.name || '';
+        if (district === '_백업') continue;
+        const list = await listVersionFiles(folder.id);
+        list.forEach((e) => {
+          items.push({
+            id: e.id, fileId: e.id, name: e.name, fileName: e.name,
+            district: district, folderName: district, folderId: folder.id,
+            slug: e.slug, addressLabel: slugToAddressLabel(e.slug),
+            date: e.date, dateLabel: versionDateLabel(e.date),
+            major: e.major, minor: e.minor, version: e.version,
+            updated: e.updated, updatedAt: e.modifiedTime || null,
+            modifiedTime: e.modifiedTime || null,
+            fileUrl: driveFileUrl(e.id), source: 'version'
+          });
+        });
+      }
+      items.sort((a, b) => {
+        if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+        if (a.major !== b.major) return b.major - a.major;
+        if (a.minor !== b.minor) return b.minor - a.minor;
+        return (Number(b.updated) || 0) - (Number(a.updated) || 0);
+      });
+      return { ok: true, action: 'list', items: items, count: items.length };
+    };
+
     const readFileText = async (fileId) => {
       const res = await request(apiUrl(CFG.API_BASE, '/files/' + encodeURIComponent(fileId), {
         alt: 'media',
@@ -440,6 +484,26 @@
         source: (meta && meta.source) || 'version',
         matched: scanned ? 'scan' : ((meta && meta.matched) || 'district')
       };
+    };
+
+    // 목록에서 고른 저장 파일 하나를 읽어 data 까지 반환 (기존 불러오기와 같은 결과 형태)
+    const loadSavedProject = async (item) => {
+      const id = item && (item.fileId || item.id);
+      if (!id) throw new Error('불러올 저장 파일 정보가 없습니다.');
+      const name = (item && (item.fileName || item.name)) || String(id);
+      const parsed = parseVersionFile(name) || {};
+      const file = {
+        id: id,
+        name: name,
+        modifiedTime: (item && (item.updatedAt || item.modifiedTime)) || null
+      };
+      return readLoadFrom(file, (item && (item.district || item.folderName)) || '', {
+        date: (item && item.date) || parsed.date || null,
+        version: (item && item.version) || parsed.version || null,
+        slug: (item && item.slug) || parsed.slug || null,
+        source: 'version',
+        matched: 'list'
+      }, false);
     };
 
     const load = async (req) => {
@@ -546,7 +610,8 @@
     return {
       accessToken, rootFolderId, sharedDriveId, now,
       listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles,
-      resolveInFolder, resolveAcrossDistricts, readFileText, load, save
+      resolveInFolder, resolveAcrossDistricts, listSavedProjects, readFileText,
+      loadSavedProject, load, save
     };
   };
 
@@ -554,6 +619,7 @@
     CFG, SEOUL_GU,
     districtOf, cleanDistrictParam, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
+    slugToAddressLabel, versionDateLabel,
     decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, hasDriveScope, checkAccount,
     escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi
   };

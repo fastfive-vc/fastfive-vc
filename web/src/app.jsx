@@ -1336,6 +1336,10 @@
       const [driveBusy, setDriveBusy] = useState(null);
       const [driveLoggingIn, setDriveLoggingIn] = useState(false);
       const [driveMsg, setDriveMsg] = useState(null);
+      // 저장된 프로젝트 목록(구·주소·날짜·버전·파일명) — 항목을 누르면 파일을 고르지 않고 바로 열린다
+      const [driveList, setDriveList] = useState([]);
+      const [driveListLoaded, setDriveListLoaded] = useState(false);
+      const [driveOpenId, setDriveOpenId] = useState(null);
       const driveTokenClientRef = useRef(null);
       const drivePendingRef = useRef(null);
       const [addrQuery, setAddrQuery] = useState('');
@@ -4004,11 +4008,89 @@
           const json = await api.save(generateDataToSave());
           const label = [json.district, json.fileName].filter(Boolean).join(' / ');
           setDriveMsg({ type: 'ok', text: 'Google 드라이브에 저장했습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (새 버전 ' + json.version + ')' : '') + (json.updatedAt ? ' · ' + driveTimeLabel(json.updatedAt) : '') });
+          // 저장 직후 목록에도 반영 — 다시 조회해 새 항목이 맨 위에 오게 한다
+          try {
+            const listed = await api.listSavedProjects();
+            const items = (listed && Array.isArray(listed.items)) ? listed.items : [];
+            if (items.length) {
+              setDriveList(items);
+              setDriveListLoaded(true);
+            } else {
+              // 목록 조회가 비어 오면 방금 저장한 항목만이라도 맨 위에 둔다
+              throw new Error('empty list');
+            }
+          } catch (listErr) {
+            const slugLabel = FastFiveDrive.slugToAddressLabel
+              ? FastFiveDrive.slugToAddressLabel(json.slug)
+              : String(json.slug || '').replace(/_+/g, ' ').trim();
+            const dateLabel = FastFiveDrive.versionDateLabel
+              ? FastFiveDrive.versionDateLabel(json.date)
+              : (json.date || '');
+            const savedItem = {
+              id: json.fileId, fileId: json.fileId, name: json.fileName, fileName: json.fileName,
+              district: json.district, folderName: json.district, folderId: json.folderId || null,
+              slug: json.slug, addressLabel: slugLabel, date: json.date, dateLabel: dateLabel,
+              version: json.version, updatedAt: json.updatedAt || null, modifiedTime: json.updatedAt || null,
+              fileUrl: json.fileUrl || null, source: 'version'
+            };
+            setDriveList((prev) => [savedItem].concat((prev || []).filter((it) => it && (it.fileId || it.id) !== json.fileId)));
+            setDriveListLoaded(true);
+          }
         } catch (err) {
           if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
           setDriveMsg({ type: 'error', text: '저장하지 못했습니다: ' + driveErrorText(err) });
         } finally {
           setDriveBusy(null);
+        }
+      };
+      const runDriveList = async (auth) => {
+        const check = FastFiveDrive.checkAccount(auth && auth.email);
+        if (!check.ok) { clearDriveAuth(); setDriveList([]); setDriveListLoaded(false); setDriveMsg({ type: 'error', text: check.message }); return; }
+        setDriveBusy('list');
+        setDriveOpenId(null);
+        setDriveMsg({ type: 'info', text: '저장된 프로젝트 목록을 불러오는 중…' });
+        try {
+          const api = FastFiveDrive.createApi({ accessToken: auth.accessToken });
+          const json = await api.listSavedProjects();
+          const items = (json && Array.isArray(json.items)) ? json.items : [];
+          setDriveList(items);
+          setDriveListLoaded(true);
+          setDriveMsg({
+            type: items.length ? 'ok' : 'info',
+            text: items.length
+              ? '저장된 프로젝트 ' + items.length + '개를 불러왔습니다. 항목을 누르면 바로 대시보드에 열립니다.'
+              : '저장 루트에 저장된 프로젝트가 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요.'
+          });
+        } catch (err) {
+          if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
+          setDriveMsg({ type: 'error', text: '저장된 프로젝트 목록을 불러오지 못했습니다: ' + driveErrorText(err) });
+        } finally {
+          setDriveBusy(null);
+        }
+      };
+      const runDriveOpen = async (item, auth) => {
+        const check = FastFiveDrive.checkAccount(auth && auth.email);
+        if (!check.ok) { clearDriveAuth(); setDriveMsg({ type: 'error', text: check.message }); return; }
+        const itemId = item && (item.fileId || item.id);
+        if (!itemId) { setDriveMsg({ type: 'error', text: '불러올 저장 파일 정보가 없습니다.' }); return; }
+        setDriveBusy('open');
+        setDriveOpenId(itemId);
+        setDriveMsg({ type: 'info', text: '저장된 프로젝트를 여는 중…' + (item.fileName ? ' (' + item.fileName + ')' : '') });
+        try {
+          const api = FastFiveDrive.createApi({ accessToken: auth.accessToken });
+          const json = await api.loadSavedProject(item);
+          if (!json || !json.exists || !json.data || typeof json.data !== 'object') {
+            throw new Error((json && json.message) || '드라이브에 저장된 JSON 데이터가 없습니다.');
+          }
+          applyLoadedData(json.data);
+          const label = [json.district, json.fileName].filter(Boolean).join(' / ');
+          setDriveMsg({ type: 'ok', text: '드라이브에서 불러왔습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (' + json.version + ')' : '') + (json.updatedAt ? ' · 수정 ' + driveTimeLabel(json.updatedAt) : '') });
+        } catch (err) {
+          if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
+          setDriveMsg({ type: 'error', text: '불러오지 못했습니다: ' + driveErrorText(err) });
+        } finally {
+          setDriveBusy(null);
+          setDriveOpenId(null);
         }
       };
       const handleDriveTokenResponse = async (resp) => {
@@ -4050,6 +4132,8 @@
         drivePendingRef.current = null;
         if (pending === 'load') runDriveLoad(auth);
         else if (pending === 'save') runDriveSave(auth);
+        else if (pending === 'list') runDriveList(auth);
+        else if (pending && pending.type === 'open') runDriveOpen(pending.item, auth);
         else setDriveMsg({ type: 'ok', text: email + ' 계정으로 로그인했습니다.' });
       };
       const requestDriveLogin = (action) => {
@@ -4083,12 +4167,17 @@
       };
       const handleDriveLogin = () => requestDriveLogin(null);
       const ensureDriveAuth = async (action) => {
+        const runAction = async (auth) => {
+          if (action === 'load') await runDriveLoad(auth);
+          else if (action === 'save') await runDriveSave(auth);
+          else if (action === 'list') await runDriveList(auth);
+          else if (action && action.type === 'open') await runDriveOpen(action.item, auth);
+        };
         if (driveAuth) {
           const check = FastFiveDrive.checkAccount(driveAuth.email);
           if (!check.ok) { clearDriveAuth(); setDriveMsg({ type: 'error', text: check.message }); return; }
           if (driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
-            if (action === 'load') await runDriveLoad(driveAuth);
-            else await runDriveSave(driveAuth);
+            await runAction(driveAuth);
             return;
           }
           clearDriveAuth();
@@ -4097,6 +4186,8 @@
       };
       const handleDriveLoad = () => { ensureDriveAuth('load'); };
       const handleDriveSave = () => { ensureDriveAuth('save'); };
+      const handleDriveList = () => { ensureDriveAuth('list'); };
+      const handleDriveOpen = (item) => { ensureDriveAuth({ type: 'open', item: item }); };
       const handleDriveLogout = () => {
         const auth = driveAuth;
         if (auth && auth.accessToken && window.google && window.google.accounts && window.google.accounts.oauth2 && window.google.accounts.oauth2.revoke) {
@@ -4104,6 +4195,9 @@
         }
         clearDriveAuth();
         drivePendingRef.current = null;
+        setDriveList([]);
+        setDriveListLoaded(false);
+        setDriveOpenId(null);
         setDriveMsg({ type: 'info', text: '로그아웃했습니다. 다음 저장·불러오기 때 회사 계정으로 다시 로그인합니다.' });
       };
 
@@ -4166,7 +4260,17 @@
                     <button onClick={handleExportJSON} className="px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5">
                       <Icon name="download" size={14} /> Data 저장
                     </button>
-                    <button onClick={() => { setDriveMsg(null); setShowDriveModal(true); }} className="px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5">
+                    <button
+                      onClick={() => {
+                        setDriveMsg(null);
+                        setShowDriveModal(true);
+                        // 로그인 상태(토큰 유효)면 모달을 열 때 저장된 프로젝트 목록을 바로 불러온다
+                        if (driveAuth && driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
+                          runDriveList(driveAuth);
+                        }
+                      }}
+                      className="px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
+                    >
                       <Icon name="cloud" size={14} /> 드라이브
                     </button>
                     <button onClick={handleGenerateExcel} className="px-4 py-2 bg-[#107C41] text-white text-xs font-bold rounded-lg hover:bg-[#0B5A2F] flex items-center gap-1.5 shadow-sm">
@@ -4486,9 +4590,69 @@
                           </button>
                         </div>
 
+                        <div className="rounded-lg border border-slate-200 overflow-hidden">
+                          <div className="flex items-start justify-between gap-2 px-3 py-2.5 bg-slate-50 border-b border-slate-100">
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-800">저장된 프로젝트</div>
+                              <div className="text-[10.5px] text-slate-500 mt-0.5 leading-relaxed">드라이브에 저장된 JSON을 날짜·버전 최신순으로 보여 줍니다. 항목을 누르면 파일을 고르지 않고 바로 대시보드에 열립니다.</div>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="drive-list-refresh-btn"
+                              disabled={!!driveBusy || driveLoggingIn}
+                              onClick={handleDriveList}
+                              className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                            >
+                              <Icon name="refresh-cw" size={13} /> {driveBusy === 'list' ? '목록 불러오는 중…' : '목록 새로고침'}
+                            </button>
+                          </div>
+                          <div data-testid="drive-list" className="max-h-64 overflow-auto divide-y divide-slate-100">
+                            {driveList.length === 0 ? (
+                              <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
+                                {driveBusy === 'list'
+                                  ? '저장된 프로젝트 목록을 불러오는 중…'
+                                  : driveListLoaded
+                                    ? '저장된 프로젝트가 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요.'
+                                    : (driveAuth
+                                      ? '[목록 새로고침]을 누르면 드라이브에 저장된 프로젝트를 불러옵니다.'
+                                      : 'Google 로그인 후 [목록 새로고침]을 누르면 저장된 프로젝트를 불러옵니다.')}
+                              </div>
+                            ) : driveList.map((item, idx) => {
+                              const itemId = item.fileId || item.id;
+                              const opening = driveBusy === 'open' && driveOpenId === itemId;
+                              return (
+                                <button
+                                  key={(itemId || 'item') + '-' + idx}
+                                  type="button"
+                                  data-testid="drive-list-item"
+                                  data-file-id={itemId || ''}
+                                  data-district={item.district || ''}
+                                  data-version={item.version || ''}
+                                  disabled={!!driveBusy || driveLoggingIn}
+                                  onClick={() => handleDriveOpen(item)}
+                                  className="w-full text-left px-3 py-2 hover:bg-slate-50 disabled:opacity-50 flex items-start justify-between gap-2"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="px-1.5 py-0.5 rounded bg-fastfive-bg text-fastfive-main text-[10px] font-bold shrink-0">{item.district || item.folderName || '구미지정'}</span>
+                                      <span className="text-xs font-bold text-slate-800 break-all">{item.addressLabel || item.slug || item.fileName}</span>
+                                    </div>
+                                    <div className="text-[10.5px] text-slate-500 mt-0.5 font-mono truncate">{item.fileName}</div>
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <div className="text-[11px] font-bold text-slate-700 tabular-nums">{item.dateLabel || item.date || '-'}</div>
+                                    <div className="text-[10.5px] text-slate-500">{opening ? '여는 중…' : (item.version || '')}</div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
                         <div className="text-[11px] text-slate-500 leading-relaxed space-y-1">
                           <div>현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 폴더 아래 그 구 폴더에 <code>&lt;주소&gt;_&lt;YYMMDD&gt;_v1.json</code> 파일로 저장합니다(없는 구 폴더는 자동 생성).</div>
                           <div>같은 날 같은 주소를 다시 저장하면 기존 파일을 덮어쓰지 않고 <b>v1.1 → v1.2</b> 순으로 새 버전 파일을 만듭니다. 날짜가 바뀌면 그 날 v1부터 다시 시작합니다.</div>
+                          <div><b>저장된 프로젝트</b>는 저장 루트 아래 모든 구 폴더(<code>_백업</code> 제외)의 저장 파일을 최신 날짜·버전 순으로 보여 주며, 항목을 누르면 그 파일을 읽어 화면에 바로 적용합니다.</div>
                           <div><b>드라이브에서 불러오기</b>는 현재 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽습니다(같은 주소 파일이 없으면 그 구 폴더의 가장 최근 파일).</div>
                           <div>현재 화면의 대지 조건과 ALT 4개가 저장 대상이며, API 키·위치도 이미지·규모도 입력은 이 브라우저에만 남습니다. 기존 <b>Data 저장</b>·<b>Data 열기</b>(로컬 파일)도 그대로 쓸 수 있습니다.</div>
                           <div><b>로그인한 회사 계정이 저장 공유드라이브와 저장 루트 폴더에 접근 권한이 있어야</b> 저장·불러오기가 됩니다. 권한이 없으면 Drive API 오류로 안내됩니다.</div>
