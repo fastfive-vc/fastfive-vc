@@ -7783,6 +7783,19 @@ function App() {
       });
       return;
     }
+    // 토큰에 Drive 범위가 없으면 저장·불러오기가 403(insufficient scopes)으로 실패하므로 여기서 미리 막는다
+    if (!FastFiveDrive.hasDriveScope(resp.scope)) {
+      try {
+        window.google.accounts.oauth2.revoke(resp.access_token);
+      } catch (e) {}
+      clearDriveAuth();
+      drivePendingRef.current = null;
+      setDriveMsg({
+        type: 'error',
+        text: 'Google 로그인에서 드라이브 권한이 허용되지 않았습니다. Google Cloud 콘솔 > Google 인증 플랫폼 > 데이터 액세스에 https://www.googleapis.com/auth/drive 범위를 추가한 뒤 다시 로그인해 주세요.'
+      });
+      return;
+    }
     const auth = {
       accessToken: resp.access_token,
       email: email,

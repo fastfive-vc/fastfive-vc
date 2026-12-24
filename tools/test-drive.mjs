@@ -236,6 +236,11 @@ check('checkAccount sub.fastfive.co.kr 차단', drive.checkAccount('kim@sub.fast
 check('checkAccount @fastfive.co.kr.evil.com 차단', drive.checkAccount('kim@fastfive.co.kr.evil.com').ok === false);
 check('checkAccount 빈 이메일 차단', drive.checkAccount('').ok === false && drive.checkAccount('fastfive.co.kr').ok === false);
 
+// hasDriveScope — 부여된 스코프에 Drive 범위가 있는지
+check('hasDriveScope drive 포함 → true', drive.hasDriveScope('https://www.googleapis.com/auth/drive openid email') === true);
+check('hasDriveScope drive.file 만 있음 → false', drive.hasDriveScope('https://www.googleapis.com/auth/drive.file openid email') === false, drive.hasDriveScope('https://www.googleapis.com/auth/drive.file openid email'));
+check('hasDriveScope scope 없음 → 통과(true)', drive.hasDriveScope('') === true && drive.hasDriveScope(undefined) === true);
+
 // fetchUserEmail — GIS 토큰 응답에 id_token 이 없을 때 액세스 토큰으로 userinfo 조회
 {
   const calls = [];

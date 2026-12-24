@@ -97,7 +97,7 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
 3. **OAuth 동의 화면 설정** — `API 및 서비스 → OAuth 동의 화면` (새 UI 에서는 왼쪽 **`Google 인증 플랫폼 → 브랜딩 / 대상`**) →
    - 사용자 유형: **내부(Internal)** — `fastfive.co.kr` Workspace 조직 안의 사용자만 로그인할 수 있다(외부 개인 계정 차단).
    - 앱 이름·지원 이메일 등 필수 항목 입력 후 저장.
-   - 데이터 액세스 범위(scopes)는 `데이터 액세스` 메뉴에서 `https://www.googleapis.com/auth/drive` 를 추가하면 되지만, 내부 사용자 유형에서는 **비워 둬도** 로그인 시 동의 창에 요청 범위가 그대로 표시된다.
+   - 데이터 액세스 범위(scopes): 왼쪽 **`데이터 액세스` → `범위 추가`** 에서 `https://www.googleapis.com/auth/drive` 를 **반드시 추가**한다. 이 범위를 등록하지 않으면 Google 이 요청 스코프를 빼고 토큰을 발급해 저장 시 403(`Request had insufficient authentication scopes`)이 난다. 추가 후 사이트에서 [로그아웃] → [Google 로그인] 을 다시 해야 새 토큰이 드라이브 권한을 받는다.
    - 게시 상태는 내부(Internal)이므로 Google 검증 절차 없이 조직 내 사용 가능하다. (`인증 센터` 에 "앱이 내부 사용자 유형으로 구성되어 있으므로 인증이 필요하지 않습니다" 로 표시된다.)
 4. **OAuth 클라이언트 ID 생성** — `API 및 서비스 → 사용자 인증 정보 → 사용자 인증 정보 만들기 → OAuth 클라이언트 ID` (새 UI: 왼쪽 **`Google 인증 플랫폼 → 클라이언트` → `클라이언트 만들기`**) →
    - 애플리케이션 유형: **웹 애플리케이션**

@@ -186,6 +186,14 @@
     }
   };
 
+  // GIS 토큰 응답의 scope 문자열에 Drive 범위가 실제로 부여됐는지 확인한다.
+  // (OAuth 동의 화면 '데이터 액세스'에 드라이브 범위가 없으면 Google 이 스코프를 빼고 토큰을 발급한다)
+  const hasDriveScope = (scope) => {
+    const s = String(scope || '').trim();
+    if (!s) return true;
+    return s.split(/\s+/).indexOf(CFG.DRIVE_SCOPE) >= 0;
+  };
+
   const checkAccount = (email) => {
     const e = String(email || '').trim().toLowerCase();
     const domain = '@' + CFG.ALLOWED_DOMAIN;
@@ -546,7 +554,7 @@
     CFG, SEOUL_GU,
     districtOf, cleanDistrictParam, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
-    decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, checkAccount,
+    decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, hasDriveScope, checkAccount,
     escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
