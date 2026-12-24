@@ -582,16 +582,17 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   // 구 폴더 목록
   const folderRes = await api.listDistrictFolders();
   const folderNames = folderRes.folders.map((f) => f.name);
-  check('listDistrictFolders: 구 폴더만·구 폴더 아닌 항목/_백업 제외',
-    folderRes.ok === true && folderRes.action === 'folders' && folderRes.count === 3 &&
-    folderNames.join(',') === '강남구,송파구,중구', folderNames.join(','));
+  check('listDistrictFolders: 구 폴더만·빈 구 폴더(중구)·구 폴더 아닌 항목/_백업 제외',
+    folderRes.ok === true && folderRes.action === 'folders' && folderRes.count === 2 &&
+    folderNames.join(',') === '강남구,송파구', folderNames.join(','));
   const fSongpa = folderRes.folders.find((f) => f.name === '송파구');
   const fGangnam = folderRes.folders.find((f) => f.name === '강남구');
   const fJunggu = folderRes.folders.find((f) => f.name === '중구');
-  check('listDistrictFolders: 폴더명 가나다순 정렬', folderNames.join(',') === ['강남구', '송파구', '중구'].join(','), folderNames.join(','));
+  check('listDistrictFolders: 저장 파일 없는 빈 구 폴더(중구) 목록에서 제외', !fJunggu && folderNames.indexOf('중구') < 0, folderNames.join(','));
+  check('listDistrictFolders: 폴더명 가나다순 정렬', folderNames.join(',') === ['강남구', '송파구'].join(','), folderNames.join(','));
   check('listDistrictFolders: 폴더별 파일 개수·전체 파일 수',
     fSongpa && fSongpa.count === 3 && fGangnam && fGangnam.count === 1 &&
-    fJunggu && fJunggu.count === 0 && folderRes.totalFiles === 4,
+    folderRes.totalFiles === 4,
     JSON.stringify(folderRes.folders.map((f) => [f.name, f.count])));
   check('listDistrictFolders: 폴더 행 필드(폴더 ID·최근 저장 날짜·버전·주소)',
     fSongpa.folderId === songpa && fSongpa.district === '송파구' &&
@@ -619,7 +620,7 @@ check('filterSavedProjects 여러 낱말 모두 일치',
     folderRes.items.map((e) => e.fileId).join(',') === listedForSearch.items.map((e) => e.fileId).join(','),
     JSON.stringify((folderRes.items || []).map((e) => e.fileName)));
   check('listDistrictFolders: items 에 _백업·루트 파일 제외',
-    folderRes.items.every((e) => e.district !== '_백업' && e.district !== '임시폴더' && ['강남구', '송파구', '중구'].indexOf(e.district) >= 0),
+    folderRes.items.every((e) => e.district !== '_백업' && e.district !== '임시폴더' && ['강남구', '송파구'].indexOf(e.district) >= 0),
     JSON.stringify(Array.from(new Set(folderRes.items.map((e) => e.district)))));
 
   // mapLimit — 입력 순서 보존 + 동시 실행 수 제한

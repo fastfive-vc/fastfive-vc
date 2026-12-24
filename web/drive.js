@@ -519,9 +519,10 @@
       return { ok: true, action: 'list', items: sorted, count: sorted.length };
     };
 
-    // 루트 아래 구 폴더 목록 — 폴더명 가나다순, 폴더별 저장 파일 개수·최근 저장 정보 포함
+    // 루트 아래 구 폴더 목록 — 폴더명 가나다순, 폴더별 저장 파일 개수·최근 저장 정보 포함.
+    // 저장 파일이 하나도 없는 빈 구 폴더는 목록에서 제외한다.
     const listDistrictFolders = async () => {
-      const records = await listDistrictFolderRecords();
+      const records = (await listDistrictFolderRecords()).filter((rec) => rec.list.length > 0);
       const folders = records.map((rec) => {
         const top = rec.list.length ? rec.list[0] : null;
         return {
