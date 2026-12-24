@@ -96,6 +96,32 @@ const writeDriveAuth = auth => {
     }));else sessionStorage.removeItem(DRIVE_AUTH_STORE);
   } catch (e) {}
 };
+
+// 위치도 이미지 비율 자동 맞춤 — 업로드한 이미지의 원본 크기를 읽어 정사각형 슬롯 안에 잘리거나 늘어나지 않게 맞춘다
+const loadImageNaturalSize = src => new Promise(resolve => {
+  try {
+    const img = new Image();
+    img.onload = () => resolve({
+      w: img.naturalWidth || img.width || 0,
+      h: img.naturalHeight || img.height || 0
+    });
+    img.onerror = () => resolve(null);
+    img.src = src;
+  } catch (e) {
+    resolve(null);
+  }
+});
+const squareImageFit = (boxX, boxY, boxSize, dims) => {
+  const r = dims && dims.w > 0 && dims.h > 0 ? dims.w / dims.h : 1;
+  const w = r >= 1 ? boxSize : boxSize * r;
+  const h = r >= 1 ? boxSize / r : boxSize;
+  return {
+    x: Number((boxX + (boxSize - w) / 2).toFixed(3)),
+    y: Number((boxY + (boxSize - h) / 2).toFixed(3)),
+    w: Number(w.toFixed(3)),
+    h: Number(h.toFixed(3))
+  };
+};
 const Icon = ({
   name,
   size = 18,
@@ -3592,28 +3618,37 @@ function App() {
         });
       }
 
-      // 위치도 (5.00×2.11, 2.37:1)
-      const pImgW = 5.00,
-        pImgH = 2.11;
+      // 위치도 — 정사각형 슬롯, 업로드한 이미지의 원본 비율로 자동 맞춤(잘림·왜곡 없음)
+      const pMapDims = siteMapImg ? await loadImageNaturalSize(siteMapImg) : null;
+      const pMapSize = 4.7;
+      const pMapX = 7.68 + (5.00 - pMapSize) / 2;
       const pMapY = 1.66;
+      const pMapBox = {
+        x: pMapX,
+        y: pMapY,
+        w: pMapSize,
+        h: pMapSize
+      };
+      slideSite.addShape(pptx.ShapeType.rect, {
+        ...pMapBox,
+        fill: {
+          color: 'FFFFFF'
+        },
+        line: {
+          type: 'none'
+        }
+      });
       if (siteMapImg) {
+        const fit = squareImageFit(pMapX, pMapY, pMapSize, pMapDims);
         slideSite.addImage({
           data: siteMapImg,
-          x: 7.68,
-          y: pMapY,
-          w: pImgW,
-          h: pImgH,
-          sizing: {
-            type: 'cover',
-            w: pImgW,
-            h: pImgH
-          }
+          x: fit.x,
+          y: fit.y,
+          w: fit.w,
+          h: fit.h
         });
         slideSite.addShape(pptx.ShapeType.rect, {
-          x: 7.68,
-          y: pMapY,
-          w: pImgW,
-          h: pImgH,
+          ...pMapBox,
           fill: {
             type: 'none'
           },
@@ -3624,10 +3659,7 @@ function App() {
         });
       } else {
         slideSite.addShape(pptx.ShapeType.rect, {
-          x: 7.68,
-          y: pMapY,
-          w: pImgW,
-          h: pImgH,
+          ...pMapBox,
           fill: {
             color: 'FAFBFB'
           },
@@ -3638,10 +3670,7 @@ function App() {
           }
         });
         slideSite.addText('[IMAGE SLOT]', {
-          x: 7.68,
-          y: pMapY,
-          w: pImgW,
-          h: pImgH,
+          ...pMapBox,
           fontSize: 7.5,
           color: '94A3A8',
           align: 'center',
@@ -3651,9 +3680,9 @@ function App() {
         });
       }
       slideSite.addText(mapCaption, {
-        x: 7.68,
-        y: pMapY + pImgH + 0.02,
-        w: pImgW,
+        x: pMapX,
+        y: pMapY + pMapSize + 0.06,
+        w: pMapSize,
         h: 0.14,
         fontSize: 6.8,
         color: '64748B',
@@ -5138,30 +5167,41 @@ function App() {
         rowH: 0.46
       });
 
-      // 위치도 슬롯 (4.73×2.0), 캡션은 지도 아래
+      // 위치도 — 정사각형 슬롯, 업로드한 이미지의 원본 비율로 자동 맞춤(잘림·왜곡 없음), 캡션은 지도 아래
+      const sMapDims = siteMapImg ? await loadImageNaturalSize(siteMapImg) : null;
       const slotFill = {
         type: 'solid',
         color: 'FAFBFB'
       };
+      const sMapSize = 4.2;
+      const sMapX = 7.95 + (4.73 - sMapSize) / 2;
       const sMapY = 2.05;
+      const sMapBox = {
+        x: sMapX,
+        y: sMapY,
+        w: sMapSize,
+        h: sMapSize
+      };
+      s3.addShape(pptx.ShapeType.rect, {
+        ...sMapBox,
+        fill: {
+          color: 'FFFFFF'
+        },
+        line: {
+          type: 'none'
+        }
+      });
       if (siteMapImg) {
+        const fit = squareImageFit(sMapX, sMapY, sMapSize, sMapDims);
         s3.addImage({
           data: siteMapImg,
-          x: 7.95,
-          y: sMapY,
-          w: 4.73,
-          h: 2.0,
-          sizing: {
-            type: 'cover',
-            w: 4.73,
-            h: 2.0
-          }
+          x: fit.x,
+          y: fit.y,
+          w: fit.w,
+          h: fit.h
         });
         s3.addShape(pptx.ShapeType.rect, {
-          x: 7.95,
-          y: sMapY,
-          w: 4.73,
-          h: 2.0,
+          ...sMapBox,
           fill: {
             type: 'none'
           },
@@ -5172,10 +5212,7 @@ function App() {
         });
       } else {
         s3.addShape(pptx.ShapeType.rect, {
-          x: 7.95,
-          y: sMapY,
-          w: 4.73,
-          h: 2.0,
+          ...sMapBox,
           fill: slotFill,
           line: {
             color: 'CBD5E1',
@@ -5184,10 +5221,7 @@ function App() {
           }
         });
         s3.addText('[IMAGE SLOT]', {
-          x: 7.95,
-          y: sMapY,
-          w: 4.73,
-          h: 2.0,
+          ...sMapBox,
           fontSize: 7.5,
           color: '94A3A8',
           align: 'center',
@@ -5197,9 +5231,9 @@ function App() {
         });
       }
       s3.addText(mapCaption, {
-        x: 7.95,
-        y: sMapY + 2.02,
-        w: 4.73,
+        x: sMapX,
+        y: sMapY + sMapSize + 0.04,
+        w: sMapSize,
         h: 0.14,
         fontSize: 6.8,
         color: '64748B',
@@ -5211,9 +5245,9 @@ function App() {
         if (addrInfo.price) infoBits.push('공시지가 ' + Number(String(addrInfo.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR') + '원/㎡');
         if (addrInfo.stdr) infoBits.push('기준 ' + addrInfo.stdr);
         s3.addText('국토교통부 토지특성정보 · ' + infoBits.join(' · '), {
-          x: 7.95,
-          y: sMapY + 2.2,
-          w: 4.73,
+          x: sMapX,
+          y: sMapY + sMapSize + 0.24,
+          w: sMapSize,
           h: 0.2,
           fontSize: 6.4,
           color: C.slate400,
@@ -6142,128 +6176,8 @@ function App() {
         fontFace: F
       });
 
-      // ------------------------------------------------------------ 08 현장 및 문의
-      const s7 = pptx.addSlide({
-        masterName: 'SALE_MASTER'
-      });
-      addTitle(s7, (massingEnabled ? '07' : '06') + '  SITE & CONTACT', '현장 및 문의', '현장 사진과 도면은 요청 시 제공합니다. 실사 일정과 조건 협의는 아래 담당자에게 문의해 주십시오.');
-      const slots = [{
-        t: '현장 전경',
-        x: 0.65,
-        y: 2.05
-      }, {
-        t: '인접 도로',
-        x: 3.95,
-        y: 2.05
-      }, {
-        t: '배치도 · 조감도',
-        x: 0.65,
-        y: 4.35
-      }, {
-        t: '기준층 평면도',
-        x: 3.95,
-        y: 4.35
-      }];
-      slots.forEach(sl => {
-        s7.addShape(pptx.ShapeType.rect, {
-          x: sl.x,
-          y: sl.y,
-          w: 3.1,
-          h: 2.1,
-          fill: {
-            color: 'FBFCFB'
-          },
-          line: {
-            color: C.border,
-            pt: 0.75,
-            dashType: 'dash'
-          }
-        });
-        s7.addText(`[IMAGE SLOT]\n${sl.t}`, {
-          x: sl.x,
-          y: sl.y,
-          w: 3.1,
-          h: 2.1,
-          fontSize: 7.5,
-          color: '93A29A',
-          align: 'center',
-          valign: 'middle',
-          fontFace: F
-        });
-      });
-      s7.addShape(pptx.ShapeType.rect, {
-        x: 7.55,
-        y: 2.05,
-        w: 5.13,
-        h: 0.02,
-        fill: {
-          color: C.main
-        }
-      });
-      s7.addText('문의 및 자료 요청', {
-        x: 7.55,
-        y: 2.16,
-        w: 5.0,
-        h: 0.2,
-        fontSize: 7.5,
-        color: C.slate500,
-        fontFace: F
-      });
-      // 담당자 연락 블록 (연락처는 발송 전 입력)
-      s7.addTable([[lab('담당자'), cell('—')], [lab('연락처'), cell('—')], [lab('이메일'), cell('—')]], {
-        x: 7.55,
-        y: 2.42,
-        w: 5.13,
-        colW: [1.15, 3.98],
-        rowH: 0.34
-      });
-      s7.addText('FASTFIVE BUILDING SOLUTION · Value Consulting Group', {
-        x: 7.55,
-        y: 3.52,
-        w: 5.13,
-        h: 0.24,
-        fontSize: 7.4,
-        color: C.slate400,
-        fontFace: F
-      });
-      s7.addText('실사 자료 (NDA 후 열람)', {
-        x: 7.55,
-        y: 3.94,
-        w: 5.13,
-        h: 0.22,
-        fontSize: 7.6,
-        bold: true,
-        color: C.main,
-        fontFace: F
-      });
-      s7.addText('등기부등본 · 건축물대장 · 사용승인서 · 임대차계약서 · 설계도면', {
-        x: 7.55,
-        y: 4.17,
-        w: 5.13,
-        h: 0.3,
-        fontSize: 7.8,
-        color: C.slate500,
-        fontFace: F
-      });
-      s7.addShape(pptx.ShapeType.rect, {
-        x: 7.55,
-        y: 4.92,
-        w: 5.13,
-        h: 0.01,
-        fill: {
-          color: C.border
-        }
-      });
-      s7.addText('본 자료는 투자 판단의 근거로 작성된 것이 아니며, 기재된 수치는 검토 시점의 가정에 따른 추정치입니다. 건축 규모·사업비·임대수익은 인허가, 실시설계, 시장 상황에 따라 변동될 수 있습니다. 자료의 무단 복제 및 배포를 금합니다.', {
-        x: 7.55,
-        y: 5.04,
-        w: 5.13,
-        h: 0.95,
-        fontSize: 7,
-        color: C.slate400,
-        lineSpacingMultiple: 1.5,
-        fontFace: F
-      });
+      // (현장 및 문의 페이지는 제안서에서 제외)
+
       await pptx.writeFile({
         fileName: `${projectTitle}_매각자료_${isAsset ? '준공자산' : '개발사업'}_${altFull.code}.pptx`
       });
@@ -8487,9 +8401,9 @@ function App() {
   }, siteMapImg ? /*#__PURE__*/React.createElement("img", {
     src: siteMapImg,
     alt: "\uC704\uCE58\uB3C4",
-    className: "w-full aspect-video object-cover rounded-md border border-slate-200"
+    className: "w-full aspect-square object-contain bg-slate-50 rounded-md border border-slate-200"
   }) : /*#__PURE__*/React.createElement("div", {
-    className: "w-full aspect-video rounded-md border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center text-[10px] text-slate-400"
+    className: "w-full aspect-square rounded-md border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center text-[10px] text-slate-400"
   }, "\uC704\uCE58\uB3C4 \uC5C6\uC74C"), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-500 mt-1 text-center"
   }, "\uC704\uCE58\uB3C4"))), /*#__PURE__*/React.createElement("div", {
@@ -9081,7 +8995,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("img", {
     src: siteMapImg,
     alt: "\uC704\uCE58\uB3C4",
-    className: "h-12 w-20 object-cover rounded border border-slate-200"
+    className: "h-12 w-12 object-contain bg-slate-50 rounded border border-slate-200"
   }), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
       setSiteMapImg('');
