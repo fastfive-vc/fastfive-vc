@@ -322,7 +322,7 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 - Chrome headless(Playwright + `/usr/bin/google-chrome`) 목 테스트: `~/agent-state/work/test_leads_web.py` — **55/55 PASS, pageerror 0** (2026-12-24).
   GIS(`window.google.accounts.oauth2`)와 `googleapis.com` Drive API·userinfo 를 목 라우트로 대체하고, `web/` 를 로컬 http 로 서빙해 실행한다.
   검색·필터(㎡/평·층수·연도·주용도)·정렬·페이지네이션·구 자동 선택·상세·로그인·활동 3종 타임라인·제안서 피커/배지/필터·새 창 대시보드 자동 열기(pending→로그인)·새로고침 유지·index.html [드라이브] 모달 회귀를 확인.
-- 라이브 스모크(2026-12-24, Actions run 51538469256 success): `leads.html` 200, 요약 577,798건·25개 구, 강남구 24,521건 로드, 상세·검색, `index.html` 링크, pageerror 0.
+- 라이브 스모크(2026-12-25 00:10 KST 복구분, 커밋 219c49b, Actions run 51614612259 재실행 success — 첫 실행은 업로드 산출물을 못 찾아 실패해 재실행): `leads.html` 200, 요약 583,434건·25개 구·59.9MB, 강남구 24,521건 로드, 상세·검색, `index.html` 링크, pageerror 0. 라이브 `leads/index.json` totalCount=583,434 확인.
 - 실제 배포(GitHub Pages) 반영은 `main` 푸시 → Actions 성공 → 라이브 URL `leads.html`·`leads/index.json`·`leads/서울_강남구.json` 200 확인으로 검증한다.
 
 ### NOT TESTED
