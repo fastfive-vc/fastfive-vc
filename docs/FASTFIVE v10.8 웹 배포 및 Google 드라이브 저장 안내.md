@@ -94,12 +94,12 @@ npm test             # node tools/test-drive.mjs  → 드라이브 저장·불�
 
 1. **프로젝트 생성** — 새 프로젝트(예: `FASTFIVE 사업성검토 웹`)를 만들고 선택한다.
 2. **Google Drive API 사용 설정** — `API 및 서비스 → 라이브러리` 에서 `Google Drive API` 를 검색해 **사용 설정**한다.
-3. **OAuth 동의 화면 설정** — `API 및 서비스 → OAuth 동의 화면` →
+3. **OAuth 동의 화면 설정** — `API 및 서비스 → OAuth 동의 화면` (새 UI 에서는 왼쪽 **`Google 인증 플랫폼 → 브랜딩 / 대상`**) →
    - 사용자 유형: **내부(Internal)** — `fastfive.co.kr` Workspace 조직 안의 사용자만 로그인할 수 있다(외부 개인 계정 차단).
    - 앱 이름·지원 이메일 등 필수 항목 입력 후 저장.
-   - 데이터 액세스 범위(scopes)에 `https://www.googleapis.com/auth/drive` 를 추가한다(로드할 때 동의 화면에 표시).
-   - 게시 상태는 내부(Internal)이므로 Google 검증 절차 없이 조직 내 사용 가능하다.
-4. **OAuth 클라이언트 ID 생성** — `API 및 서비스 → 사용자 인증 정보 → 사용자 인증 정보 만들기 → OAuth 클라이언트 ID` →
+   - 데이터 액세스 범위(scopes)는 `데이터 액세스` 메뉴에서 `https://www.googleapis.com/auth/drive` 를 추가하면 되지만, 내부 사용자 유형에서는 **비워 둬도** 로그인 시 동의 창에 요청 범위가 그대로 표시된다.
+   - 게시 상태는 내부(Internal)이므로 Google 검증 절차 없이 조직 내 사용 가능하다. (`인증 센터` 에 "앱이 내부 사용자 유형으로 구성되어 있으므로 인증이 필요하지 않습니다" 로 표시된다.)
+4. **OAuth 클라이언트 ID 생성** — `API 및 서비스 → 사용자 인증 정보 → 사용자 인증 정보 만들기 → OAuth 클라이언트 ID` (새 UI: 왼쪽 **`Google 인증 플랫폼 → 클라이언트` → `클라이언트 만들기`**) →
    - 애플리케이션 유형: **웹 애플리케이션**
    - **승인된 자바스크립트 원본** 에 `https://fastfive-vc.github.io` 를 추가한다. (로컬 테스트도 하려면 `http://localhost:8080` 추가)
      - 원본은 스킴+호스트까지 적는다. 경로(`/fastfive-vc/`)는 넣지 않는다. `https://fastfive-vc.github.io` 하나면 그 호스트의 모든 경로를 허용한다.
