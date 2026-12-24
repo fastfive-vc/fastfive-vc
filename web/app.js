@@ -7767,7 +7767,7 @@ function App() {
     }
     // ID 토큰(JWT)에서 이메일을 꺼내고, 없으면 액세스 토큰으로 userinfo 를 조회해 확인한 뒤 회사 도메인(@fastfive.co.kr)인지 검사한다
     let email = FastFiveDrive.parseIdTokenEmail(resp.id_token || '');
-    if (!email) {
+    if (!email && typeof FastFiveDrive.fetchUserEmail === 'function') {
       email = await FastFiveDrive.fetchUserEmail(resp.access_token);
     }
     const check = FastFiveDrive.checkAccount(email);
