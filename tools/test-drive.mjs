@@ -36,6 +36,7 @@ function createMockDrive() {
   const calls = [];
   let seq = 0;
   let forceStatus = null;
+  let forceConflict = false;
 
   const nowIso = () => '2026-12-23T09:00:00.000Z';
   const addFolder = (name, parentId) => {
@@ -47,7 +48,7 @@ function createMockDrive() {
     const id = 'file-' + (++seq);
     files.set(id, {
       id, name, parents: [parentId], mimeType: 'application/json',
-      modifiedTime: modifiedTime || nowIso(), content
+      modifiedTime: modifiedTime || nowIso(), content, rev: 1
     });
     return id;
   };
@@ -125,18 +126,40 @@ function createMockDrive() {
       const id = 'file-' + (++seq);
       const file = {
         id, name: meta.name, parents: meta.parents || [ROOT_ID], mimeType: meta.mimeType || 'application/json',
-        modifiedTime: nowIso(), content: media
+        modifiedTime: nowIso(), content: media, rev: 1
       };
       files.set(id, file);
       return jsonRes(200, { id, name: file.name, parents: file.parents, modifiedTime: file.modifiedTime });
     }
 
-    // files.get?alt=media
+    // files.get?alt=media / 메타데이터(ETag 헤더 포함)
     if (u.hostname === 'www.googleapis.com' && u.pathname.startsWith('/drive/v3/files/') && method === 'GET') {
       const id = decodeURIComponent(u.pathname.slice('/drive/v3/files/'.length));
       const f = files.get(id);
       if (!f) return jsonRes(404, { error: { message: 'File not found: ' + id } });
-      if (params.alt === 'media') return new Response(f.content, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (params.alt === 'media') return new Response(f.content, { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"' + (f.rev || 1) + '"' } });
+      return new Response(JSON.stringify({
+        id: f.id, name: f.name, parents: f.parents, modifiedTime: f.modifiedTime,
+        version: String(f.rev || 1), size: String((f.content || '').length)
+      }), { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"' + (f.rev || 1) + '"' } });
+    }
+
+    // files.update — uploadType=media (PUT /upload/drive/v3/files/{id}) + If-Match 검사
+    if (u.hostname === 'www.googleapis.com' && u.pathname.startsWith('/upload/drive/v3/files/') && method === 'PUT') {
+      const id = decodeURIComponent(u.pathname.slice('/upload/drive/v3/files/'.length));
+      const f = files.get(id);
+      if (!f) return jsonRes(404, { error: { message: 'File not found: ' + id } });
+      if (forceConflict) {
+        forceConflict = false;
+        return jsonRes(412, { error: { message: 'Precondition Failed', code: 412 } });
+      }
+      const ifMatch = headers['If-Match'] || headers['if-match'] || '';
+      if (ifMatch && ifMatch !== '"' + (f.rev || 1) + '"') {
+        return jsonRes(412, { error: { message: 'Precondition Failed (etag mismatch)' } });
+      }
+      f.content = String(init.body || '');
+      f.rev = (f.rev || 1) + 1;
+      f.modifiedTime = nowIso();
       return jsonRes(200, { id: f.id, name: f.name, parents: f.parents, modifiedTime: f.modifiedTime });
     }
 
@@ -153,6 +176,7 @@ function createMockDrive() {
     folders, files, calls, addFolder, addFile, api,
     setNow: (d) => d,
     failNext: (status) => { forceStatus = status; },
+    conflictNext: () => { forceConflict = true; },
     resetCalls: () => { calls.length = 0; }
   };
 }
@@ -718,6 +742,128 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   check('listDistrictFolders 빈 루트 → folders [] count 0 totalFiles 0',
     emptyFolders.ok === true && emptyFolders.count === 0 && emptyFolders.folders.length === 0 && emptyFolders.totalFiles === 0,
     JSON.stringify(emptyFolders));
+}
+
+
+// ═══════════════════════════════════════════════════════════════
+// 8. 영업활동 — 공유드라이브 '영업활동/활동기록.json' 읽기·추가(동시 수정 재시도)
+// ═══════════════════════════════════════════════════════════════
+{
+  check('CFG 활동 폴더·파일 이름', drive.CFG.ACTIVITY_FOLDER_NAME === '영업활동' && drive.CFG.ACTIVITY_FILE_NAME === '활동기록.json', drive.CFG.ACTIVITY_FOLDER_NAME + '/' + drive.CFG.ACTIVITY_FILE_NAME);
+  const normArr = drive.normalizeActivitiesData([{ id: 'x' }]);
+  check('normalizeActivitiesData: 배열도 허용', normArr.version === 1 && normArr.activities.length === 1);
+  const normEmpty = drive.normalizeActivitiesData(null);
+  check('normalizeActivitiesData: 빈 값 → 빈 목록', normEmpty.activities.length === 0 && normEmpty.version === 1);
+  let normBad = null;
+  try { drive.normalizeActivitiesData({ version: 1 }); } catch (e) { normBad = e; }
+  check('normalizeActivitiesData: activities 배열 없으면 오류', !!normBad && /형식이 올바르지/.test(normBad.message || ''), normBad && normBad.message);
+
+  const mock = createMockDrive();
+  const nowAct = new Date('2026-12-24T05:00:00Z');
+  const makeApi = () => mock.api({ now: () => nowAct });
+
+  // 첫 조회 → '영업활동' 폴더와 '활동기록.json' 자동 생성
+  const r0 = await makeApi().readActivities();
+  const actFolder = Array.from(mock.folders.values()).filter((f) => f.name === '영업활동')[0];
+  check('readActivities 빈 상태 → 영업활동 폴더·활동기록.json 자동 생성', r0.ok === true && r0.count === 0 && !!r0.folderId && !!r0.fileId, JSON.stringify({ folderId: r0.folderId, fileId: r0.fileId }));
+  check('영업활동 폴더가 저장 루트 아래에 생성됨', !!actFolder && actFolder.parents[0] === ROOT_ID && r0.folderId === actFolder.id);
+  const initFile = mock.files.get(r0.fileId);
+  const initJson = JSON.parse(initFile.content);
+  check('활동기록.json 초기 내용 {version:1, updatedAt, activities:[]}', initJson.version === 1 && Array.isArray(initJson.activities) && initJson.activities.length === 0);
+
+  const filesAfterInit = mock.files.size;
+  const foldersAfterInit = mock.folders.size;
+  await makeApi().readActivities();
+  check('다시 읽어도 폴더·파일을 새로 만들지 않음', mock.files.size === filesAfterInit && mock.folders.size === foldersAfterInit, mock.files.size + '/' + mock.folders.size);
+
+  // 첫 활동(통화)
+  const rec1 = {
+    id: 'act_1', buildingKey: '1024113220', address: '서울특별시 강남구 역삼동 109-16번지',
+    buildingName: '테스트빌딩', district: '강남구', type: 'call', content: '임대 조건 통화',
+    date: '2026-12-24', userEmail: 'kim@fastfive.co.kr', userName: '김민지', createdAt: '2026-12-24T04:00:00.000Z'
+  };
+  mock.resetCalls();
+  const a1 = await makeApi().addActivity(rec1);
+  check('addActivity 첫 기록 → count 1 · attempts 1', a1.ok === true && a1.action === 'activity-add' && a1.count === 1 && a1.attempts === 1, JSON.stringify({ count: a1.count, attempts: a1.attempts }));
+  const putCall = mock.calls.filter((c) => c.method === 'PUT' && c.path.indexOf('/upload/drive/v3/files/') === 0).slice(-1)[0];
+  check('활동 저장 PUT: uploadType=media · supportsAllDrives=true · If-Match ETag',
+    !!putCall && putCall.params.uploadType === 'media' && putCall.params.supportsAllDrives === 'true' && /^".+"$/.test(String(putCall.headers['If-Match'] || '')) && /^Bearer /.test(String(putCall.headers.Authorization || '')),
+    putCall ? JSON.stringify({ uploadType: putCall.params.uploadType, supports: putCall.params.supportsAllDrives, ifMatch: putCall.headers['If-Match'] }) : 'no PUT call');
+  const saved1 = JSON.parse(mock.files.get(r0.fileId).content);
+  check('활동기록.json에 첫 레코드 저장', saved1.activities.length === 1 && saved1.activities[0].id === 'act_1' && saved1.activities[0].type === 'call' && saved1.activities[0].content === '임대 조건 통화' && saved1.version === 1 && !!saved1.updatedAt);
+
+  // 두 번째 활동(제안서 — 연결 파일 포함)
+  const rec2 = {
+    id: 'act_2', buildingKey: '1024113220', address: '서울특별시 강남구 역삼동 109-16번지',
+    buildingName: '테스트빌딩', district: '강남구', type: 'proposal', content: '제안서 발송',
+    date: '2026-12-22', userEmail: 'kim@fastfive.co.kr', userName: '김민지', createdAt: '2026-12-24T04:30:00.000Z',
+    proposalFile: { fileId: 'file-999', fileName: '서울시_강남구_역삼동_109-16_261224_v1.json', district: '강남구', addressLabel: '서울시 강남구 역삼동 109-16' }
+  };
+  const a2 = await makeApi().addActivity(rec2);
+  const saved2 = JSON.parse(mock.files.get(r0.fileId).content);
+  check('두 번째 기록(제안서) 추가 → count 2 · 기존 기록 유지 · proposalFile 보존',
+    a2.count === 2 && saved2.activities.length === 2 && saved2.activities[0].id === 'act_1' &&
+    saved2.activities[1].proposalFile && saved2.activities[1].proposalFile.fileId === 'file-999' &&
+    saved2.activities[1].proposalFile.fileName === rec2.proposalFile.fileName);
+
+  // 같은 id 다시 추가 → 중복 없음
+  const a3 = await makeApi().addActivity(rec1);
+  const saved3 = JSON.parse(mock.files.get(r0.fileId).content);
+  check('같은 id 재추가 → 중복 추가 없음(count 2 유지)', a3.count === 2 && saved3.activities.filter((a) => a.id === 'act_1').length === 1, String(a3.count));
+
+  // readActivities
+  const r1 = await makeApi().readActivities();
+  check('readActivities → 2건 반환', r1.ok === true && r1.count === 2 && r1.data.activities.length === 2 && r1.fileId === r0.fileId);
+
+  // id·createdAt 자동 생성
+  const a4 = await makeApi().addActivity({ buildingKey: '999', type: 'note', content: '메모만', date: '2026-12-24', userEmail: 'lee@fastfive.co.kr' });
+  check('id·createdAt 없으면 자동 생성', !!a4.record.id && /^act_/.test(a4.record.id) && !!a4.record.createdAt && a4.record.createdAt.indexOf('2026-12-24') === 0, JSON.stringify({ id: a4.record.id, createdAt: a4.record.createdAt }));
+
+  // 동시 수정(412 CONFLICT) → 최신 내용 다시 읽어 재시도
+  mock.conflictNext();
+  const a5 = await makeApi().addActivity({ id: 'act_conflict', buildingKey: '777', type: 'meeting', content: '충돌 후 저장', date: '2026-12-23' });
+  const saved5 = JSON.parse(mock.files.get(r0.fileId).content);
+  check('412 CONFLICT → 최신 내용 다시 읽어 재시도 성공(attempts 2)', a5.ok === true && a5.attempts === 2 && a5.count === 4, JSON.stringify({ attempts: a5.attempts, count: a5.count }));
+  check('충돌 재시도 후에도 기존 기록 모두 유지',
+    saved5.activities.length === 4 && ['act_1', 'act_2', 'act_conflict'].every((id) => saved5.activities.some((a) => a.id === id)));
+
+  // 깨진 JSON → 덮어쓰지 않고 오류
+  mock.files.get(r0.fileId).content = '{broken json';
+  let eBad = null;
+  try { await makeApi().readActivities(); } catch (e) { eBad = e; }
+  check('활동기록.json 깨진 JSON → 형식 오류 안내', !!eBad && /형식이 올바르지/.test(eBad.message || ''), eBad && eBad.message);
+  let eBadAdd = null;
+  try { await makeApi().addActivity({ buildingKey: '1', type: 'note', content: 'x', date: '2026-12-24' }); } catch (e) { eBadAdd = e; }
+  check('깨진 파일에는 덮어쓰지 않고 오류', !!eBadAdd && /형식이 올바르지/.test(eBadAdd.message || '') && mock.files.get(r0.fileId).content === '{broken json');
+
+  // 401 → AUTH_EXPIRED
+  mock.files.get(r0.fileId).content = JSON.stringify({ version: 1, updatedAt: '', activities: [] });
+  mock.failNext(401);
+  let e401 = null;
+  try { await makeApi().readActivities(); } catch (e) { e401 = e; }
+  check('readActivities 401 → AUTH_EXPIRED', !!e401 && e401.code === 'AUTH_EXPIRED');
+
+  // 잘못된 입력
+  let eKey = null;
+  try { await makeApi().addActivity({ type: 'note', content: 'x', date: '2026-12-24' }); } catch (e) { eKey = e; }
+  check('addActivity buildingKey 없음 → 오류', !!eKey && /buildingKey/.test(eKey.message || ''), eKey && eKey.message);
+  let eObj = null;
+  try { await makeApi().addActivity(null); } catch (e) { eObj = e; }
+  check('addActivity null → 오류', !!eObj);
+
+  // 기존 파일 재사용 (영업활동/활동기록.json 이 이미 있을 때)
+  const mock2 = createMockDrive();
+  const actFolder2 = mock2.addFolder('영업활동', ROOT_ID);
+  mock2.addFile(actFolder2, '활동기록.json', JSON.stringify({
+    version: 1, updatedAt: '2026-12-23T00:00:00.000Z',
+    activities: [{ id: 'old_1', buildingKey: '1', type: 'note', content: '기존', date: '2026-12-23' }]
+  }));
+  const rOld = await mock2.api().readActivities();
+  check('기존 영업활동/활동기록.json 재사용(폴더·파일 추가 생성 없음)',
+    rOld.count === 1 && rOld.data.activities[0].id === 'old_1' && mock2.folders.size === 1 && mock2.files.size === 1,
+    JSON.stringify({ folders: mock2.folders.size, files: mock2.files.size, count: rOld.count }));
+  const aOld = await mock2.api().addActivity({ id: 'new_1', buildingKey: '1', type: 'call', content: '추가', date: '2026-12-24' });
+  check('기존 파일에 이어서 기록 추가', aOld.count === 2 && JSON.parse(mock2.files.get(rOld.fileId).content).activities.length === 2);
 }
 
 console.log('\nchecks=' + total + ' fails=' + failed);

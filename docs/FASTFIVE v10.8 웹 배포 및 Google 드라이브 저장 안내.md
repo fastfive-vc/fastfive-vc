@@ -32,13 +32,20 @@
 │  ├─ data.json                  기본값 (Data 저장 JSON 과 같은 스키마)
 │  ├─ img/logo-default.png       표지 로고
 │  ├─ img/logo-white.png         PPT 흰색 로고
+│  ├─ leads.html                 건축물대장 물건찾기 페이지 (검색·필터·활동·제안서, 지도는 placeholder)
+│  ├─ leads.js / leads-core.js / leads-map.js   물건찾기 로직·공용 순수 함수·지도 교체 지점
+│  ├─ leads/index.json           구별 데이터 요약 (구·건수·용량·주요도)
+│  ├─ leads/서울_<구>.json        서울 25개 구 건축물대장 표제부 (압축 행, 구별 1.8~2.8MB)
 │  └─ .nojekyll                  GitHub Pages Jekyll 처리 생략
 ├─ .github/workflows/pages.yml   GitHub Pages 자동 배포 (web/ 를 아티팩트로 업로드)
 ├─ apps-script/                  (참고용, 더 이상 사이트에서 쓰지 않음) 예전 Apps Script Code.gs — 규칙 원본으로만 보관
 ├─ tools/build-app.mjs           src/app.jsx → app.js 빌드 스크립트
-├─ tools/test-drive.mjs          drive.js 로직 Node 목/스텁 테스트 (저장·불러오기·목록·버전·도메인 검사)
-├─ package.json                  build / test 스크립트, devDependencies (@babel/core, @babel/preset-react)
-└─ docs/                         이 문서
+├─ tools/fetch-bldrgst.mjs       서울 건축물대장 표제부 수집 (구별 JSON + index.json) — 상세 docs/FASTFIVE 건축물대장 물건찾기 안내.md
+├─ tools/data/seoul-bjdong.json  서울 법정동 코드 표 (25개 구·467개 동)
+├─ tools/test-drive.mjs          drive.js 로직 Node 목/스텁 테스트 (저장·불러오기·목록·버전·도메인 검사·활동기록)
+├─ tools/test-leads.mjs          leads-core·수집 스크립트 Node 테스트
+├─ package.json                  build / test / fetch:leads 스크립트, devDependencies (@babel/core, @babel/preset-react)
+└─ docs/                         이 문서 + FASTFIVE 건축물대장 물건찾기 안내.md
 ```
 
 ### 원본과 달라진 점 (요약)
@@ -49,6 +56,7 @@
 | 기본값 | 코드에 하드코딩 | `data.json` 에서 부팅 시 fetch (같은 스키마 = `Data 저장` JSON) |
 | 로고 | 인라인 base64 2개(180KB) | `img/*.png` 파일로 분리, 부팅 시 fetch→data URI |
 | 드라이브 저장 | 없음 | 헤더 **[드라이브]** → 회사 계정 Google 로그인 → Drive API 로 구 폴더에 날짜·버전 파일 저장/불러오기 + **저장된 프로젝트 목록에서 클릭해 바로 열기** |
+| 건축물대장 물건찾기 | 없음 | 헤더 **[건축물대장 검색]** → `leads.html` (서울 표제부 검색·필터·활동기록·제안서 연결, 지도 자리 placeholder). 활동기록은 공유드라이브 `영업활동/활동기록.json` 에 저장, `index.html?driveFile=…` 로 제안서 자동 열기 — 상세 `docs/FASTFIVE 건축물대장 물건찾기 안내.md` |
 | 아이콘 | lucide UMD 키 불일치로 아이콘이 렌더되지 않던 문제 | `Icon` 컴포넌트에서 PascalCase 변환 조회를 추가해 복구 |
 | 저장 JSON | 기본 로고(data URI ≈111KB)가 `coverLogoSrc`로 매번 포함 | 기본 로고는 제외(사용자가 바꾼 로고만 포함) → 11KB |
 

@@ -1705,6 +1705,29 @@ function App() {
   const [driveOpenId, setDriveOpenId] = useState(null);
   const driveTokenClientRef = useRef(null);
   const drivePendingRef = useRef(null);
+  // ?driveFile=<fileId>&district=<구>&fileName=<파일명> — 건축물대장 물건찾기(leads.html)의 [제안서 열기]로 들어올 때
+  const readDriveFileParam = () => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fileId = (params.get('driveFile') || '').trim();
+      if (!fileId) return null;
+      return {
+        fileId: fileId,
+        district: (params.get('district') || '').trim(),
+        fileName: (params.get('fileName') || '').trim()
+      };
+    } catch (e) {
+      return null;
+    }
+  };
+  const clearDriveFileParams = () => {
+    try {
+      const u = new URL(window.location.href);
+      ['driveFile', 'district', 'fileName'].forEach(k => u.searchParams.delete(k));
+      const qs = u.searchParams.toString();
+      window.history.replaceState(null, '', u.pathname + (qs ? '?' + qs : '') + (u.hash || ''));
+    } catch (e) {}
+  };
   const [addrQuery, setAddrQuery] = useState('');
   const [addrResults, setAddrResults] = useState([]);
   const [addrLoading, setAddrLoading] = useState(false);
@@ -7917,6 +7940,66 @@ function App() {
       setDriveOpenId(null);
     }
   };
+  // ?driveFile=... 으로 지정된 제안서 JSON 을 드라이브에서 읽어 대시보드에 바로 연다
+  const runDriveOpenFile = async (req, auth) => {
+    const check = FastFiveDrive.checkAccount(auth && auth.email);
+    if (!check.ok) {
+      clearDriveAuth();
+      setDriveMsg({
+        type: 'error',
+        text: check.message
+      });
+      return;
+    }
+    if (!req || !req.fileId) return;
+    setDriveBusy('open');
+    setDriveOpenId(req.fileId);
+    setDriveMsg({
+      type: 'info',
+      text: '제안서 파일을 드라이브에서 여는 중…' + (req.fileName ? ' (' + req.fileName + ')' : '')
+    });
+    try {
+      const api = FastFiveDrive.createApi({
+        accessToken: auth.accessToken
+      });
+      const json = await api.loadSavedProject({
+        fileId: req.fileId,
+        fileName: req.fileName,
+        district: req.district
+      });
+      if (!json || !json.exists || !json.data || typeof json.data !== 'object') {
+        throw new Error(json && json.message || '드라이브에 저장된 제안서 JSON이 없습니다.');
+      }
+      applyLoadedData(json.data);
+      clearDriveFileParams();
+      const label = [json.district || req.district, json.fileName || req.fileName].filter(Boolean).join(' / ');
+      setDriveMsg({
+        type: 'ok',
+        text: '제안서를 불러와 대시보드에 열었습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (' + json.version + ')' : '')
+      });
+      setShowDriveModal(false);
+    } catch (err) {
+      if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) {
+        clearDriveAuth();
+        drivePendingRef.current = {
+          type: 'driveFile',
+          req: req
+        };
+        setDriveMsg({
+          type: 'info',
+          text: '로그인이 만료되었습니다. [Google 로그인]을 누르면 이 제안서를 이어서 엽니다.'
+        });
+      } else {
+        setDriveMsg({
+          type: 'error',
+          text: '제안서를 열지 못했습니다: ' + driveErrorText(err)
+        });
+      }
+    } finally {
+      setDriveBusy(null);
+      setDriveOpenId(null);
+    }
+  };
   const handleDriveTokenResponse = async resp => {
     setDriveLoggingIn(false);
     if (!resp || resp.error || !resp.access_token) {
@@ -7967,12 +8050,12 @@ function App() {
     setDriveAuth(auth);
     const pending = drivePendingRef.current;
     drivePendingRef.current = null;
-    if (pending === 'load') runDriveLoad(auth);else if (pending === 'save') runDriveSave(auth);else if (pending === 'list') runDriveList(auth);else if (pending && pending.type === 'open') runDriveOpen(pending.item, auth);else if (pending && pending.type === 'folder') runDriveFolderOpen(pending.folder, auth);else setDriveMsg({
+    if (pending === 'load') runDriveLoad(auth);else if (pending === 'save') runDriveSave(auth);else if (pending === 'list') runDriveList(auth);else if (pending && pending.type === 'open') runDriveOpen(pending.item, auth);else if (pending && pending.type === 'folder') runDriveFolderOpen(pending.folder, auth);else if (pending && pending.type === 'driveFile') runDriveOpenFile(pending.req, auth);else setDriveMsg({
       type: 'ok',
       text: email + ' 계정으로 로그인했습니다.'
     });
   };
-  const requestDriveLogin = action => {
+  const requestDriveLogin = (action, keepPending) => {
     const clientId = (driveCfg.clientId || '').trim();
     if (!clientId) {
       setDriveMsg({
@@ -7989,7 +8072,8 @@ function App() {
       });
       return;
     }
-    drivePendingRef.current = action || null;
+    // ?driveFile= 로 들어와 로그인만 기다리는 중이면(keepPending) 그 요청을 지우지 않는다
+    if (!keepPending) drivePendingRef.current = action || null;
     setDriveLoggingIn(true);
     setDriveMsg({
       type: 'info',
@@ -8024,10 +8108,13 @@ function App() {
       });
     }
   };
-  const handleDriveLogin = () => requestDriveLogin(null);
+  const handleDriveLogin = () => {
+    const pending = drivePendingRef.current;
+    requestDriveLogin(null, !!(pending && pending.type === 'driveFile'));
+  };
   const ensureDriveAuth = async action => {
     const runAction = async auth => {
-      if (action === 'load') await runDriveLoad(auth);else if (action === 'save') await runDriveSave(auth);else if (action === 'list') await runDriveList(auth);else if (action && action.type === 'open') await runDriveOpen(action.item, auth);else if (action && action.type === 'folder') await runDriveFolderOpen(action.folder, auth);
+      if (action === 'load') await runDriveLoad(auth);else if (action === 'save') await runDriveSave(auth);else if (action === 'list') await runDriveList(auth);else if (action && action.type === 'open') await runDriveOpen(action.item, auth);else if (action && action.type === 'folder') await runDriveFolderOpen(action.folder, auth);else if (action && action.type === 'driveFile') await runDriveOpenFile(action.req, auth);
     };
     if (driveAuth) {
       const check = FastFiveDrive.checkAccount(driveAuth.email);
@@ -8096,6 +8183,35 @@ function App() {
       text: '로그아웃했습니다. 다음 저장·불러오기 때 회사 계정으로 다시 로그인합니다.'
     });
   };
+  const closeDriveModal = () => {
+    // URL 로 들어온 제안서 열기 대기를 사용자가 닫으면 대기도 버리고 주소의 파라미터를 정리한다
+    if (drivePendingRef.current && drivePendingRef.current.type === 'driveFile') {
+      drivePendingRef.current = null;
+      clearDriveFileParams();
+    }
+    setShowDriveModal(false);
+  };
+  // 건축물대장 물건찾기에서 [제안서 열기]로 들어오면(index.html?driveFile=...) 로그인 상태면 바로, 아니면 로그인 안내 후 이어서 연다
+  useEffect(() => {
+    const req = readDriveFileParam();
+    if (!req) return;
+    setShowDriveModal(true);
+    const auth = driveAuth;
+    const usable = !!(auth && auth.accessToken && FastFiveDrive && FastFiveDrive.checkAccount(auth.email).ok && (!auth.expiresAt || auth.expiresAt > Date.now()));
+    if (usable) {
+      runDriveOpenFile(req, auth);
+    } else {
+      if (auth) clearDriveAuth();
+      drivePendingRef.current = {
+        type: 'driveFile',
+        req: req
+      };
+      setDriveMsg({
+        type: 'info',
+        text: '제안서를 열려면 회사 Google 계정(@fastfive.co.kr)으로 로그인해 주세요. 로그인하면 이 제안서를 바로 이어서 엽니다.'
+      });
+    }
+  }, []);
 
   // 저장된 프로젝트 한 줄(구 배지 · 주소 · 파일명 · 날짜 · 버전) — 폴더 안 목록과 검색 결과에 함께 쓴다
   const driveFileRow = (item, idx, keyPrefix) => {
@@ -8189,7 +8305,14 @@ function App() {
       display: 'none'
     },
     onChange: handleImportJSON
-  }), /*#__PURE__*/React.createElement("button", {
+  }), /*#__PURE__*/React.createElement("a", {
+    href: "leads.html",
+    className: "px-3.5 py-2 bg-fastfive-bg text-fastfive-main text-xs font-bold rounded-lg hover:bg-fastfive-light/20 flex items-center gap-1.5",
+    "data-testid": "leads-link"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "search",
+    size: 14
+  }), " \uAC74\uCD95\uBB3C\uB300\uC7A5 \uAC80\uC0C9"), /*#__PURE__*/React.createElement("button", {
     onClick: () => fileInputRef.current.click(),
     className: "px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement(Icon, {
@@ -8440,7 +8563,7 @@ function App() {
     className: "text-[10px] text-slate-400 mt-2 leading-relaxed"
   }, "\uC81C\uC548\uC11C \xB7 \uB9E4\uAC01\uC790\uB8CC \uC785\uC9C0 \uC7A5\uD45C\uC5D0 \uAC19\uC740 \uAC12\uC73C\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4", addrInfo ? ' · VWorld 조회값' : ''))), showDriveModal && /*#__PURE__*/React.createElement("div", {
     className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
-    onClick: () => setShowDriveModal(false)
+    onClick: closeDriveModal
   }, /*#__PURE__*/React.createElement("div", {
     className: "bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-auto",
     onClick: e => e.stopPropagation(),
@@ -8454,7 +8577,7 @@ function App() {
   }, "\uD68C\uC0AC \uACC4\uC815(fastfive.co.kr)\uC73C\uB85C Google \uB85C\uADF8\uC778\uC744 \uD558\uACE0, \uD68C\uC0AC \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC758 \uAD6C(\uC790\uCE58\uAD6C) \uD3F4\uB354\uC5D0 \uB0A0\uC9DC\xB7\uBC84\uC804\uBCC4 JSON \uD30C\uC77C\uB85C \uC9C1\uC811 \uC800\uC7A5\uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     "data-testid": "drive-close",
-    onClick: () => setShowDriveModal(false),
+    onClick: closeDriveModal,
     className: "text-slate-400 hover:text-slate-700 shrink-0"
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "x",

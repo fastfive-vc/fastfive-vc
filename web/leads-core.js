@@ -1,0 +1,430 @@
+/* FASTFIVE 건축물대장 물건찾기 — 공용 로직 (브라우저/Node 둘 다 사용)
+ *
+ * 브라우저: <script src="leads-core.js"></script> → window.FastFiveLeads
+ * Node 테스트: const core = require('./web/leads-core.js')
+ *
+ * · 구별 데이터 파일(web/leads/서울_<구>.json)의 압축 행을 풀어 검색·필터·정렬한다.
+ * · 활동(통화·미팅·제안서·메모) 요약과 대시보드 열기 URL 조립, 날짜·평 환산 같은 순수 계산만 둔다.
+ */
+(function (root, factory) {
+  if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+  else root.FastFiveLeads = factory();
+})(typeof window !== 'undefined' ? window : globalThis, function () {
+  'use strict';
+
+  const COLUMNS = [
+    'key', 'name', 'road', 'jibun', 'dong', 'bldDong', 'use',
+    'totArea', 'platArea', 'archArea', 'floorsAbove', 'floorsBelow',
+    'approved', 'height', 'households'
+  ];
+
+  // 기존 사업성검토 대시보드(calc.js)와 같은 환산: 평 = ㎡ × 0.3025
+  const SQM_TO_PYUNG = 0.3025;
+  const PYUNG_TO_SQM = 1 / SQM_TO_PYUNG;
+
+  const ACTIVITY_TYPES = [
+    { key: 'call', label: '통화' },
+    { key: 'meeting', label: '미팅' },
+    { key: 'proposal', label: '제안서' },
+    { key: 'note', label: '메모' }
+  ];
+  const ACTIVITY_TYPE_KEYS = ACTIVITY_TYPES.map((t) => t.key);
+
+  const SORT_OPTIONS = [
+    { key: 'areaDesc', label: '연면적 큰 순' },
+    { key: 'areaAsc', label: '연면적 작은 순' },
+    { key: 'floorsDesc', label: '지상층 높은 순' },
+    { key: 'approvedDesc', label: '사용승인 최신 순' },
+    { key: 'approvedAsc', label: '사용승인 오래된 순' },
+    { key: 'address', label: '주소 가나다순' },
+    { key: 'name', label: '건물명 가나다순' }
+  ];
+
+  const toStr = (v) => (v === undefined || v === null ? '' : String(v));
+  const toNum = (v) => {
+    const n = Number(v);
+    return isFinite(n) ? n : 0;
+  };
+
+  const sqmToPyung = (sqm) => toNum(sqm) * SQM_TO_PYUNG;
+  const pyungToSqm = (py) => toNum(py) * PYUNG_TO_SQM;
+  const round = (v, digits) => {
+    const p = Math.pow(10, digits === undefined ? 1 : digits);
+    return Math.round(toNum(v) * p) / p;
+  };
+  const formatNumber = (v, digits) => {
+    const d = digits === undefined ? 1 : digits;
+    const n = round(v, d);
+    const fixed = n.toFixed(d);
+    const parts = fixed.split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return d > 0 ? parts.join('.') : parts[0];
+  };
+  const formatSqm = (v) => formatNumber(v, 1) + '㎡';
+  const formatPyung = (v) => formatNumber(sqmToPyung(v), 1) + '평';
+
+  // 압축 행 → 건물 객체. meta = { district, dongs:[법정동명], purposes:[주용도명] }
+  const decodeRow = (row, meta) => {
+    const m = meta || {};
+    const district = toStr(m.district);
+    const dongs = Array.isArray(m.dongs) ? m.dongs : [];
+    const purposes = Array.isArray(m.purposes) ? m.purposes : [];
+    const dong = typeof row[4] === 'number'
+      ? (row[4] > 0 ? toStr(dongs[row[4] - 1]) : '')
+      : toStr(row[4]);
+    const use = typeof row[6] === 'number'
+      ? (row[6] > 0 ? toStr(purposes[row[6] - 1]) : '')
+      : toStr(row[6]);
+    // 주소 복원: 저장 파일은 '서울특별시 <구> ' 와 ' (<동>)' / '번지' 를 뗀 형태다
+    // (도로명이 '서울숲길' 처럼 '서울'로 시작해도 전체 주소가 아니다 — '서울특별시 ' 등으로 시작할 때만 전체 주소로 본다)
+    const isFullSeoulAddr = (v) => /^서울(특별시|시)?\s/.test(v);
+    let road = toStr(row[2]);
+    if (road && !isFullSeoulAddr(road)) {
+      road = '서울특별시 ' + [district, road].filter(Boolean).join(' ') + (dong ? ' (' + dong + ')' : '');
+    }
+    let jibun = toStr(row[3]);
+    if (jibun && !isFullSeoulAddr(jibun)) {
+      // 저장 파일의 지번은 '서울특별시 <구> ' 만 뗀 형태다(법정동은 안에 그대로 있다)
+      const suffix = jibun.slice(-2) === '번지' ? jibun : jibun + '번지';
+      jibun = '서울특별시 ' + [district, suffix].filter(Boolean).join(' ');
+    }
+    const b = {
+      key: toStr(row[0]),
+      name: toStr(row[1]),
+      road: road,
+      jibun: jibun,
+      dong: dong,
+      bldDong: toStr(row[5]),
+      use: use,
+      totArea: toNum(row[7]),
+      platArea: toNum(row[8]),
+      archArea: toNum(row[9]),
+      floorsAbove: toNum(row[10]),
+      floorsBelow: toNum(row[11]),
+      approved: toStr(row[12]),
+      height: toNum(row[13]),
+      households: toNum(row[14]),
+      district: district
+    };
+    b.address = b.road || b.jibun;
+    b.searchText = [
+      b.name, b.road, b.jibun, b.dong, b.bldDong, b.use, b.district, b.key,
+      b.approved, b.approved ? b.approved.slice(0, 4) : ''
+    ].join(' ').toLowerCase();
+    return b;
+  };
+
+  // 구별 데이터 파일 JSON → { district, items:[건물], purposes, dongs, count }
+  const parseDistrictFile = (json) => {
+    const meta = {
+      district: toStr(json && json.district),
+      dongs: Array.isArray(json && json.dongs) ? json.dongs : [],
+      purposes: Array.isArray(json && json.purposes) ? json.purposes : []
+    };
+    const rows = Array.isArray(json && json.items) ? json.items : [];
+    const items = [];
+    for (let i = 0; i < rows.length; i++) {
+      const b = decodeRow(rows[i], meta);
+      if (b.key || b.name || b.address) items.push(b);
+    }
+    return { district: meta.district, items: items, purposes: meta.purposes, dongs: meta.dongs, count: items.length };
+  };
+
+  const queryTokens = (query) => toStr(query).toLowerCase().replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+
+  // 검색어(공백 낱말 AND) + 필터 → 같은 배열에서 걸러낸 새 배열
+  // filters: { query, purpose, areaMin, areaMax, landMin, landMax, floorsMin, floorsMax, yearMin, yearMax,
+  //            proposalOnly, activityOnly, activitiesByKey (Map) }
+  const filterBuildings = (list, filters) => {
+    const f = filters || {};
+    const tokens = queryTokens(f.query);
+    const purpose = toStr(f.purpose);
+    const areaMin = toNum(f.areaMin) > 0 ? toNum(f.areaMin) : 0;
+    const areaMax = toNum(f.areaMax) > 0 ? toNum(f.areaMax) : 0;
+    const landMin = toNum(f.landMin) > 0 ? toNum(f.landMin) : 0;
+    const landMax = toNum(f.landMax) > 0 ? toNum(f.landMax) : 0;
+    const floorsMin = toNum(f.floorsMin) > 0 ? toNum(f.floorsMin) : 0;
+    const floorsMax = toNum(f.floorsMax) > 0 ? toNum(f.floorsMax) : 0;
+    const yearMin = toNum(f.yearMin) > 0 ? toNum(f.yearMin) : 0;
+    const yearMax = toNum(f.yearMax) > 0 ? toNum(f.yearMax) : 0;
+    const proposalOnly = !!f.proposalOnly;
+    const activityOnly = !!f.activityOnly;
+    const actMap = f.activitiesByKey || null;
+    const out = [];
+    const src = Array.isArray(list) ? list : [];
+    for (let i = 0; i < src.length; i++) {
+      const b = src[i];
+      if (!b) continue;
+      if (tokens.length > 0) {
+        const hay = b.searchText !== undefined ? b.searchText : buildSearchText(b);
+        let miss = false;
+        for (let t = 0; t < tokens.length; t++) {
+          if (hay.indexOf(tokens[t]) < 0) { miss = true; break; }
+        }
+        if (miss) continue;
+      }
+      if (purpose && b.use !== purpose) continue;
+      if (areaMin && b.totArea < areaMin) continue;
+      if (areaMax && b.totArea > areaMax) continue;
+      if (landMin && b.platArea < landMin) continue;
+      if (landMax && b.platArea > landMax) continue;
+      if (floorsMin && b.floorsAbove < floorsMin) continue;
+      if (floorsMax && b.floorsAbove > floorsMax) continue;
+      if (yearMin || yearMax) {
+        const yr = b.approved ? parseInt(b.approved.slice(0, 4), 10) : 0;
+        if (!yr) continue;
+        if (yearMin && yr < yearMin) continue;
+        if (yearMax && yr > yearMax) continue;
+      }
+      if (proposalOnly || activityOnly) {
+        const act = actMap && b.key ? actMap.get(b.key) : null;
+        if (proposalOnly && !(act && act.proposalCount > 0)) continue;
+        if (activityOnly && !(act && act.count > 0)) continue;
+      }
+      out.push(b);
+    }
+    return out;
+  };
+
+  const buildSearchText = (b) => [
+    b.name, b.road, b.jibun, b.dong, b.bldDong, b.use, b.district, b.key,
+    b.approved, b.approved ? b.approved.slice(0, 4) : ''
+  ].join(' ').toLowerCase();
+
+  const cmpKo = (a, b) => String(a || '').localeCompare(String(b || ''), 'ko', { numeric: true });
+
+  const sortBuildings = (list, sortKey) => {
+    const arr = (Array.isArray(list) ? list : []).slice();
+    const key = sortKey || 'areaDesc';
+    const byAreaDesc = (a, b) => (b.totArea - a.totArea) || cmpKo(a.name, b.name) || cmpKo(a.key, b.key);
+    if (key === 'areaAsc') return arr.sort((a, b) => (a.totArea - b.totArea) || cmpKo(a.name, b.name));
+    if (key === 'floorsDesc') return arr.sort((a, b) => (b.floorsAbove - a.floorsAbove) || byAreaDesc(a, b));
+    if (key === 'approvedDesc') return arr.sort((a, b) => {
+      const da = a.approved || '', db = b.approved || '';
+      if (!da && !db) return byAreaDesc(a, b);
+      if (!da) return 1;
+      if (!db) return -1;
+      return (da < db ? 1 : da > db ? -1 : 0) || byAreaDesc(a, b);
+    });
+    if (key === 'approvedAsc') return arr.sort((a, b) => {
+      const da = a.approved || '', db = b.approved || '';
+      if (!da && !db) return byAreaDesc(a, b);
+      if (!da) return 1;
+      if (!db) return -1;
+      return (da < db ? -1 : da > db ? 1 : 0) || byAreaDesc(a, b);
+    });
+    if (key === 'address') return arr.sort((a, b) => cmpKo(a.address, b.address) || byAreaDesc(a, b));
+    if (key === 'name') return arr.sort((a, b) => {
+      if (!a.name && !b.name) return byAreaDesc(a, b);
+      if (!a.name) return 1;
+      if (!b.name) return -1;
+      return cmpKo(a.name, b.name) || byAreaDesc(a, b);
+    });
+    return arr.sort(byAreaDesc);
+  };
+
+  const paginate = (list, page, pageSize) => {
+    const size = Math.max(1, toNum(pageSize) || 50);
+    const total = Array.isArray(list) ? list.length : 0;
+    const pages = Math.max(1, Math.ceil(total / size));
+    const p = Math.min(Math.max(1, toNum(page) || 1), pages);
+    const start = (p - 1) * size;
+    return { items: (list || []).slice(start, start + size), page: p, pages: pages, total: total, pageSize: size };
+  };
+
+  // ── 활동 요약 ──────────────────────────────────────────────────
+  const isProposalActivity = (a) => !!a && (a.type === 'proposal' || !!a.proposalFile);
+
+  const activitySort = (a, b) => {
+    const da = toStr(a && a.date), db = toStr(b && b.date);
+    if (da !== db) return da < db ? 1 : -1;
+    const ca = toStr(a && a.createdAt), cb = toStr(b && b.createdAt);
+    if (ca !== cb) return ca < cb ? 1 : -1;
+    return 0;
+  };
+
+  // activities 배열 → Map(buildingKey → { count, proposalCount, lastDate, latestProposal, items })
+  const summarizeActivities = (activities) => {
+    const byKey = new Map();
+    const list = Array.isArray(activities) ? activities : [];
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!a || !a.buildingKey) continue;
+      let cur = byKey.get(a.buildingKey);
+      if (!cur) {
+        cur = { buildingKey: a.buildingKey, count: 0, proposalCount: 0, lastDate: '', latestProposal: null, items: [] };
+        byKey.set(a.buildingKey, cur);
+      }
+      cur.count++;
+      cur.items.push(a);
+      if (isProposalActivity(a)) {
+        cur.proposalCount++;
+        if (!cur.latestProposal || activitySort(a, cur.latestProposal) < 0) cur.latestProposal = a;
+      }
+      if (toStr(a.date) > cur.lastDate) cur.lastDate = toStr(a.date);
+    }
+    byKey.forEach((cur) => cur.items.sort(activitySort));
+    return byKey;
+  };
+
+  const activitiesForBuilding = (activities, buildingKey) => {
+    const list = Array.isArray(activities) ? activities : [];
+    return list.filter((a) => a && a.buildingKey === buildingKey).sort(activitySort);
+  };
+
+  const activityTypeLabel = (type) => {
+    const hit = ACTIVITY_TYPES.filter((t) => t.key === type)[0];
+    return hit ? hit.label : toStr(type);
+  };
+
+  const todayString = (date) => {
+    const d = date instanceof Date ? date : new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  };
+
+  const isValidDateString = (s) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(toStr(s))) return false;
+    const d = new Date(s + 'T00:00:00');
+    if (isNaN(d.getTime())) return false;
+    return todayString(d) === s;
+  };
+
+  const validateActivityInput = (input) => {
+    const i = input || {};
+    if (ACTIVITY_TYPE_KEYS.indexOf(i.type) < 0) return { ok: false, message: '활동 종류를 선택해 주세요.' };
+    if (!toStr(i.date) || !isValidDateString(i.date)) return { ok: false, message: '날짜를 YYYY-MM-DD 형식으로 입력해 주세요.' };
+    const hasProposalFile = !!(i.proposalFile && i.proposalFile.fileId);
+    if (i.type === 'proposal' && !hasProposalFile) {
+      return { ok: false, message: '제안서는 구글 드라이브에 저장된 제안서 JSON을 골라 연결해 주세요.' };
+    }
+    if (!hasProposalFile && !toStr(i.content).trim()) {
+      return { ok: false, message: '내용을 입력해 주세요.' };
+    }
+    return { ok: true, message: '' };
+  };
+
+  const makeActivityId = (now) => {
+    const t = (now instanceof Date ? now.getTime() : Date.now()).toString(36);
+    const rnd = Math.random().toString(36).slice(2, 8);
+    return 'act_' + t + '_' + rnd;
+  };
+
+  // 활동 레코드 생성 — 저장 전 형식 검증은 validateActivityInput 사용
+  const buildActivityRecord = (input, opts) => {
+    const i = input || {};
+    const o = opts || {};
+    const now = o.now instanceof Date ? o.now : (o.now ? new Date(o.now) : new Date());
+    const rec = {
+      id: o.id || makeActivityId(now),
+      buildingKey: toStr(i.buildingKey),
+      address: toStr(i.address),
+      buildingName: toStr(i.buildingName),
+      district: toStr(i.district),
+      type: toStr(i.type),
+      content: toStr(i.content).trim(),
+      date: toStr(i.date) || todayString(now),
+      userEmail: toStr(i.userEmail),
+      userName: toStr(i.userName),
+      createdAt: toStr(i.createdAt) || now.toISOString()
+    };
+    if (i.proposalFile && i.proposalFile.fileId) {
+      rec.proposalFile = {
+        fileId: toStr(i.proposalFile.fileId),
+        fileName: toStr(i.proposalFile.fileName),
+        district: toStr(i.proposalFile.district),
+        addressLabel: toStr(i.proposalFile.addressLabel)
+      };
+    }
+    return rec;
+  };
+
+  // 제안서 열기 → 기존 사업성검토 대시보드(index.html) 로 넘기는 URL
+  const buildDashboardUrl = (proposalFile, fileName) => {
+    const p = proposalFile || {};
+    const p2 = new URLSearchParams();
+    if (p.fileId) p2.set('driveFile', toStr(p.fileId));
+    if (p.district) p2.set('district', toStr(p.district));
+    const name = toStr(p.fileName || fileName);
+    if (name) p2.set('fileName', name);
+    const q = p2.toString();
+    return 'index.html' + (q ? '?' + q : '');
+  };
+
+  // 검색어에서 구를 추정한다 — '강남구' 같은 구 이름 우선, 없으면 유일한 법정동 이름('역삼동')
+  const detectDistrictFromQuery = (query, indexDistricts) => {
+    const q = toStr(query).replace(/\s+/g, '');
+    if (!q) return '';
+    const list = Array.isArray(indexDistricts) ? indexDistricts : [];
+    for (let i = 0; i < list.length; i++) {
+      const name = toStr(list[i] && list[i].name);
+      if (name && q.indexOf(name.replace(/\s+/g, '')) >= 0) return name;
+    }
+    const dongToDistrict = new Map();
+    const dup = new Set();
+    list.forEach((d) => {
+      const dn = toStr(d && d.name);
+      (Array.isArray(d && d.dongs) ? d.dongs : []).forEach((dong) => {
+        const name = toStr(dong);
+        if (!name) return;
+        if (districtDongHas(dongToDistrict, name)) {
+          const prev = dongToDistrict.get(name);
+          if (prev !== dn) dup.add(name);
+        } else {
+          dongToDistrict.set(name, dn);
+        }
+      });
+    });
+    let best = '';
+    let bestLen = 0;
+    const allDongs = Array.from(dongToDistrict.keys());
+    for (let i = 0; i < allDongs.length; i++) {
+      const name = allDongs[i];
+      const short = name.length > 2 ? name.slice(0, -1) : ''; // '동' 제외한 부분도 허용 ('역삼동' → '역삼')
+      const matched = q.indexOf(name) >= 0 ? name : (short.length >= 2 && q.indexOf(short) >= 0 ? short : '');
+      if (!matched) continue;
+      if (dup.has(name)) continue; // 여러 구에 있는 동 이름은 구를 추정하지 않는다
+      if (matched.length > bestLen) { best = dongToDistrict.get(name); bestLen = matched.length; }
+    }
+    return best;
+  };
+  const districtDongHas = (map, name) => map.has(name);
+
+  // 데이터 파일 URL (index.json 기준)
+  const districtFileUrl = (basePath, file) => toStr(basePath).replace(/\/+$/, '') + '/' + encodeURIComponent(toStr(file));
+
+  return {
+    COLUMNS: COLUMNS,
+    SQM_TO_PYUNG: SQM_TO_PYUNG,
+    PYUNG_TO_SQM: PYUNG_TO_SQM,
+    ACTIVITY_TYPES: ACTIVITY_TYPES,
+    ACTIVITY_TYPE_KEYS: ACTIVITY_TYPE_KEYS,
+    SORT_OPTIONS: SORT_OPTIONS,
+    sqmToPyung: sqmToPyung,
+    pyungToSqm: pyungToSqm,
+    round: round,
+    formatNumber: formatNumber,
+    formatSqm: formatSqm,
+    formatPyung: formatPyung,
+    decodeRow: decodeRow,
+    parseDistrictFile: parseDistrictFile,
+    buildSearchText: buildSearchText,
+    queryTokens: queryTokens,
+    filterBuildings: filterBuildings,
+    sortBuildings: sortBuildings,
+    paginate: paginate,
+    isProposalActivity: isProposalActivity,
+    summarizeActivities: summarizeActivities,
+    activitiesForBuilding: activitiesForBuilding,
+    activityTypeLabel: activityTypeLabel,
+    todayString: todayString,
+    isValidDateString: isValidDateString,
+    validateActivityInput: validateActivityInput,
+    buildActivityRecord: buildActivityRecord,
+    buildDashboardUrl: buildDashboardUrl,
+    detectDistrictFromQuery: detectDistrictFromQuery,
+    districtFileUrl: districtFileUrl
+  };
+});

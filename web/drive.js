@@ -18,6 +18,12 @@
  *              폴더 하나의 저장 파일 목록(listFolderProjects) → 항목을 골라 읽기 (loadSavedProject)
  *   · 검색: 전체 구 폴더의 저장 파일을 파일명·주소·구 이름으로 거르기
  *              (filterSavedProjects / searchSavedProjects)
+ *   · 영업활동(통화·미팅·제안서·메모): 공유드라이브 루트의 '영업활동' 폴더 안 '활동기록.json' 한 파일에
+ *              { version, updatedAt, activities: [ { id, buildingKey, address, buildingName, district,
+ *                type:'call'|'meeting'|'proposal'|'note', content, date:'YYYY-MM-DD', userEmail, userName,
+ *                createdAt, proposalFile?: { fileId, fileName, district, addressLabel } } ] }
+ *              로 모아 저장한다(readActivities / addActivity). 쓰기 전 ETag(If-Match)를 붙이고
+ *              다른 사람이 먼저 저장해 412 가 오면 최신 내용을 다시 읽어 내 기록만 덧붙여 재시도한다.
  *   · Drive API 호출은 모두 supportsAllDrives=true, 목록은 includeItemsFromAllDrives=true &
  *     corpora=drive & driveId=<공유드라이브> 로 공유드라이브를 지원한다.
  */
@@ -40,7 +46,10 @@
     UPLOAD_BASE: 'https://www.googleapis.com/upload/drive/v3',
     USERINFO_URL: 'https://www.googleapis.com/oauth2/v3/userinfo',
     FOLDER_MIME: 'application/vnd.google-apps.folder',
-    LIST_FIELDS: 'id,name,parents,modifiedTime'
+    LIST_FIELDS: 'id,name,parents,modifiedTime',
+    ACTIVITY_FOLDER_NAME: '영업활동',
+    ACTIVITY_FILE_NAME: '활동기록.json',
+    ACTIVITY_MAX_ATTEMPTS: 4
   };
 
   // 서울특별시 25개 자치구 (주소 문자열에서 우선 탐색)
@@ -735,17 +744,186 @@
       };
     };
 
+    // ── 영업활동(활동기록.json) ─────────────────────────────────────
+    // 파일 메타데이터(+ETag) — If-Match 로 동시 수정 충돌을 감지한다.
+    const getFileMeta = async (fileId) => {
+      const res = await request(apiUrl(CFG.API_BASE, '/files/' + encodeURIComponent(fileId), {
+        fields: 'id,name,parents,modifiedTime,version,size',
+        supportsAllDrives: 'true'
+      }), { method: 'GET' });
+      const etag = (res.headers && typeof res.headers.get === 'function')
+        ? (res.headers.get('ETag') || res.headers.get('etag') || '') : '';
+      const meta = await res.json();
+      return {
+        id: meta.id || fileId, name: meta.name || '', parents: meta.parents || [],
+        modifiedTime: meta.modifiedTime || null, version: meta.version || null, etag: etag
+      };
+    };
+
+    // JSON 파일 새로 만들기 — multipart 업로드(메타데이터 + 본문)
+    const createJsonFile = async (folderId, fileName, text, description) => {
+      const boundary = 'fastfive_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      const metadata = {
+        name: fileName, mimeType: 'application/json', parents: [folderId],
+        description: description || ('FASTFIVE 영업활동 기록 (' + fileName + ')')
+      };
+      const body = '--' + boundary + '\r\n' +
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+        JSON.stringify(metadata) + '\r\n' +
+        '--' + boundary + '\r\n' +
+        'Content-Type: application/json\r\n\r\n' +
+        text + '\r\n' +
+        '--' + boundary + '--';
+      const res = await request(apiUrl(CFG.UPLOAD_BASE, '/files', {
+        uploadType: 'multipart',
+        supportsAllDrives: 'true',
+        fields: CFG.LIST_FIELDS
+      }), {
+        method: 'POST',
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+        body: body
+      });
+      const json = await res.json();
+      return { id: json.id, name: json.name || fileName, parents: json.parents || [folderId], modifiedTime: json.modifiedTime || null };
+    };
+
+    const findActivityFile = async (folderId) => {
+      const files = await listFiles("'" + escapeQueryValue(folderId) + "' in parents and name contains '" +
+        escapeQueryValue(CFG.ACTIVITY_FILE_NAME) + "' and trashed = false");
+      const exact = (files || []).filter((f) => f && f.name === CFG.ACTIVITY_FILE_NAME);
+      return exact.length ? exact[0] : null;
+    };
+
+    // '영업활동' 폴더와 '활동기록.json' 을 준비한다(없으면 만든다). 폴더·파일 ID 를 돌려준다.
+    const ensureActivityFile = async () => {
+      const folder = await ensureDistrictFolder(CFG.ACTIVITY_FOLDER_NAME, true);
+      let file = await findActivityFile(folder.id);
+      let created = false;
+      if (!file) {
+        const initial = { version: 1, updatedAt: now().toISOString(), activities: [] };
+        file = await createJsonFile(folder.id, CFG.ACTIVITY_FILE_NAME, JSON.stringify(initial, null, 2));
+        created = true;
+      }
+      return { folderId: folder.id, folderUrl: driveFolderUrl(folder.id), fileId: file.id, fileName: file.name || CFG.ACTIVITY_FILE_NAME, created: created };
+    };
+
+    // 본문 읽기 + 메타(ETag) — { folderId, fileId, etag, modifiedTime, data }
+    const readActivityRaw = async () => {
+      const ens = await ensureActivityFile();
+      const meta = await getFileMeta(ens.fileId);
+      const text = await readFileText(ens.fileId);
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (err) {
+        throw new Error('활동기록.json 형식이 올바르지 않습니다: ' + err);
+      }
+      return {
+        folderId: ens.folderId, fileId: ens.fileId, fileName: ens.fileName,
+        etag: meta.etag || '', modifiedTime: meta.modifiedTime || null,
+        data: normalizeActivitiesData(parsed)
+      };
+    };
+
+    // 파일 본문 덮어쓰기(uploadType=media). opts.etag 가 있으면 If-Match 로 선행 수정을 막는다.
+    const updateFileText = async (fileId, text, opts) => {
+      const o = opts || {};
+      const headers = { 'Content-Type': 'application/json' };
+      if (o.etag) headers['If-Match'] = o.etag;
+      let res;
+      try {
+        res = await request(apiUrl(CFG.UPLOAD_BASE, '/files/' + encodeURIComponent(fileId), {
+          uploadType: 'media',
+          supportsAllDrives: 'true',
+          fields: CFG.LIST_FIELDS
+        }), { method: 'PUT', headers: headers, body: text });
+      } catch (err) {
+        if (err && (err.status === 412 || err.status === 409)) {
+          const e = new Error('활동기록이 다른 사람에 의해 먼저 수정되었습니다.');
+          e.status = err.status;
+          e.code = 'CONFLICT';
+          throw e;
+        }
+        throw err;
+      }
+      const json = await res.json();
+      return { id: json.id || fileId, name: json.name || '', modifiedTime: json.modifiedTime || null };
+    };
+
+    // 활동기록 전체 읽기 — { ok, fileId, folderId, modifiedTime, count, data:{version,updatedAt,activities} }
+    const readActivities = async () => {
+      const cur = await readActivityRaw();
+      return {
+        ok: true, action: 'activities',
+        folderId: cur.folderId, fileId: cur.fileId, fileName: cur.fileName,
+        modifiedTime: cur.modifiedTime, count: cur.data.activities.length,
+        data: cur.data
+      };
+    };
+
+    // 활동 하나 추가 — 최신 내용을 읽어 id 중복을 확인하고 덧붙인 뒤 저장.
+    // 다른 사람이 먼저 저장해 412(CONFLICT)가 나면 다시 읽어 내 기록만 다시 덧붙인다(최대 ACTIVITY_MAX_ATTEMPTS 회).
+    const addActivity = async (record) => {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new Error('활동 기록이 올바르지 않습니다.');
+      }
+      const rec = Object.assign({}, record);
+      if (!rec.id) rec.id = 'act_' + now().getTime().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      if (!rec.createdAt) rec.createdAt = now().toISOString();
+      if (!rec.buildingKey) throw new Error('활동 기록에는 건물 관리번호(buildingKey)가 필요합니다.');
+      let lastErr = null;
+      for (let attempt = 1; attempt <= CFG.ACTIVITY_MAX_ATTEMPTS; attempt++) {
+        const cur = await readActivityRaw();
+        const activities = cur.data.activities.slice();
+        if (!activities.some((a) => a && a.id === rec.id)) activities.push(rec);
+        const nextData = { version: 1, updatedAt: now().toISOString(), activities: activities };
+        try {
+          const saved = await updateFileText(cur.fileId, JSON.stringify(nextData, null, 2), { etag: cur.etag });
+          return {
+            ok: true, action: 'activity-add',
+            record: rec,
+            folderId: cur.folderId, fileId: cur.fileId,
+            modifiedTime: saved.modifiedTime || null,
+            count: activities.length,
+            attempts: attempt,
+            data: nextData
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'CONFLICT') continue;
+          throw err;
+        }
+      }
+      throw lastErr || new Error('활동 기록을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    };
+
     return {
       accessToken, rootFolderId, sharedDriveId, now,
       listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles, mapLimit,
       resolveInFolder, resolveAcrossDistricts, listSavedProjects, readFileText,
       listDistrictFolders, listFolderProjects, searchSavedProjects,
-      loadSavedProject, load, save
+      loadSavedProject, load, save,
+      ensureActivityFile, readActivities, addActivity
+    };
+  };
+
+  // 활동기록.json 내용 정리 — { version, updatedAt, activities: [] } 형태로 맞춘다(형식이 어긋나면 오류)
+  const normalizeActivitiesData = (raw) => {
+    if (raw === undefined || raw === null || raw === '') return { version: 1, updatedAt: '', activities: [] };
+    if (Array.isArray(raw)) return { version: 1, updatedAt: '', activities: raw.slice() };
+    if (typeof raw !== 'object') throw new Error('활동기록.json 형식이 올바르지 않습니다.');
+    const activities = Array.isArray(raw.activities) ? raw.activities.slice() : null;
+    if (!activities) throw new Error('활동기록.json 형식이 올바르지 않습니다. (activities 배열이 없습니다)');
+    return {
+      version: Number(raw.version) || 1,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      activities: activities
     };
   };
 
   const api = {
     CFG, SEOUL_GU,
+    normalizeActivitiesData: normalizeActivitiesData,
     districtOf, cleanDistrictParam, isDistrictFolderName, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, sortSavedItemsByName, nextVersion,
     slugToAddressLabel, versionDateLabel, filterSavedProjects,
