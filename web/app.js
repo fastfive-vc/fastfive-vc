@@ -1674,12 +1674,11 @@ function App() {
   const [driveFolderItems, setDriveFolderItems] = useState([]);
   const [driveFolderLoaded, setDriveFolderLoaded] = useState(false);
   const [driveSearch, setDriveSearch] = useState('');
-  // 검색용 전체 저장 파일 목록(처음 검색할 때 한 번 불러와 재사용). null = 아직 없음
+  // 검색용 전체 저장 파일 목록([목록불러오기] 때 한 번 불러와 재사용). null = 아직 없음
   const [driveAllItems, setDriveAllItems] = useState(null);
   const [driveOpenId, setDriveOpenId] = useState(null);
   const driveTokenClientRef = useRef(null);
   const drivePendingRef = useRef(null);
-  const driveSearchLoadingRef = useRef(false);
   const [addrQuery, setAddrQuery] = useState('');
   const [addrResults, setAddrResults] = useState([]);
   const [addrLoading, setAddrLoading] = useState(false);
@@ -7762,56 +7761,32 @@ function App() {
         type: 'ok',
         text: 'Google 드라이브에 저장했습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (새 버전 ' + json.version + ')' : '') + (json.updatedAt ? ' · ' + driveTimeLabel(json.updatedAt) : '')
       });
-      // 저장 직후 폴더 목록·열어 둔 폴더의 파일 목록·검색 캐시를 다시 조회해 새 항목이 맨 위에 오게 한다
-      setDriveAllItems(null);
-      try {
-        const folderJson = await api.listDistrictFolders();
-        const folders = folderJson && Array.isArray(folderJson.folders) ? folderJson.folders : [];
-        setDriveFolders(folders);
-        setDriveFoldersLoaded(true);
-        setDriveFoldersTotalFiles(folderJson && Number(folderJson.totalFiles) || 0);
-        if (driveFolder) {
-          const openFolderId = driveFolder.folderId || driveFolder.id;
-          const refreshed = folders.filter(f => (f.folderId || f.id) === openFolderId)[0] || driveFolder;
-          setDriveFolder(refreshed);
-          if (!String(driveSearch || '').trim()) {
-            const fj = await api.listFolderProjects({
-              folderId: openFolderId,
-              district: refreshed.district || refreshed.name
-            });
-            setDriveFolderItems(fj && Array.isArray(fj.items) ? fj.items : []);
-            setDriveFolderLoaded(true);
-          }
-        }
-        if (folderJson && Array.isArray(folderJson.items)) {
-          // 폴더 목록 응답에 전체 저장 파일 목록이 함께 와서 검색은 이 캐시로 바로 거른다
-          setDriveAllItems(folderJson.items);
-        } else if (String(driveSearch || '').trim()) {
-          const all = await api.listSavedProjects();
-          setDriveAllItems(all && Array.isArray(all.items) ? all.items : []);
-        }
-      } catch (listErr) {
-        // 목록 조회가 실패하면 방금 저장한 항목만이라도 현재 화면(폴더/검색)에 반영한다
-        const slugLabel = FastFiveDrive.slugToAddressLabel ? FastFiveDrive.slugToAddressLabel(json.slug) : String(json.slug || '').replace(/_+/g, ' ').trim();
-        const dateLabel = FastFiveDrive.versionDateLabel ? FastFiveDrive.versionDateLabel(json.date) : json.date || '';
-        const savedItem = {
-          id: json.fileId,
-          fileId: json.fileId,
-          name: json.fileName,
-          fileName: json.fileName,
-          district: json.district,
-          folderName: json.district,
-          folderId: json.folderId || null,
-          slug: json.slug,
-          addressLabel: slugLabel,
-          date: json.date,
-          dateLabel: dateLabel,
-          version: json.version,
-          updatedAt: json.updatedAt || null,
-          modifiedTime: json.updatedAt || null,
-          fileUrl: json.fileUrl || null,
-          source: 'version'
-        };
+      // 목록 조회는 [목록불러오기]를 눌렀을 때만 한다. 이미 불러온 목록이 있으면 방금 저장한 파일만 로컬로 반영한다
+      const slugLabel = FastFiveDrive.slugToAddressLabel ? FastFiveDrive.slugToAddressLabel(json.slug) : String(json.slug || '').replace(/_+/g, ' ').trim();
+      const dateLabel = FastFiveDrive.versionDateLabel ? FastFiveDrive.versionDateLabel(json.date) : json.date || '';
+      const vm = /^v(\d+)(?:\.(\d+))?$/.exec(String(json.version || ''));
+      const savedItem = {
+        id: json.fileId,
+        fileId: json.fileId,
+        name: json.fileName,
+        fileName: json.fileName,
+        district: json.district,
+        folderName: json.district,
+        folderId: json.folderId || null,
+        slug: json.slug,
+        addressLabel: slugLabel,
+        date: json.date,
+        dateLabel: dateLabel,
+        major: vm ? parseInt(vm[1], 10) : 0,
+        minor: vm && vm[2] ? parseInt(vm[2], 10) : 0,
+        version: json.version,
+        updatedAt: json.updatedAt || null,
+        modifiedTime: json.updatedAt || null,
+        fileUrl: json.fileUrl || null,
+        source: 'version'
+      };
+      setDriveAllItems(prev => Array.isArray(prev) ? FastFiveDrive.sortSavedItemsByName(prev.filter(it => it && (it.fileId || it.id) !== json.fileId).concat([savedItem])) : prev);
+      if (driveFoldersLoaded) {
         setDriveFolders(prev => {
           const list = Array.isArray(prev) ? prev.slice() : [];
           const idx = list.findIndex(f => f && (f.folderId || f.id) === json.folderId);
@@ -7839,14 +7814,14 @@ function App() {
               latestVersion: json.version,
               latestAddressLabel: slugLabel
             });
+            list.sort((a, b) => String(a && a.name || '').localeCompare(String(b && b.name || ''), 'ko'));
           }
           return list;
         });
-        setDriveAllItems(prev => Array.isArray(prev) ? [savedItem].concat(prev.filter(it => it && (it.fileId || it.id) !== json.fileId)) : prev);
-        if (driveFolder && (driveFolder.district || driveFolder.name || driveFolder.folderName) === json.district) {
-          setDriveFolderItems(prev => [savedItem].concat((prev || []).filter(it => it && (it.fileId || it.id) !== json.fileId)));
-          setDriveFolderLoaded(true);
-        }
+        setDriveFoldersTotalFiles(n => (Number(n) || 0) + 1);
+      }
+      if (driveFolder && driveFolderLoaded && (driveFolder.district || driveFolder.name || driveFolder.folderName) === json.district) {
+        setDriveFolderItems(prev => FastFiveDrive.sortSavedItemsByName((Array.isArray(prev) ? prev.filter(it => it && (it.fileId || it.id) !== json.fileId) : []).concat([savedItem])));
       }
     } catch (err) {
       if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
@@ -7966,47 +7941,6 @@ function App() {
       setDriveBusy(null);
     }
   };
-  const runDriveSearchLoad = async auth => {
-    const check = FastFiveDrive.checkAccount(auth && auth.email);
-    if (!check.ok) {
-      clearDriveAuth();
-      setDriveAllItems(null);
-      setDriveMsg({
-        type: 'error',
-        text: check.message
-      });
-      return;
-    }
-    if (driveSearchLoadingRef.current) return;
-    driveSearchLoadingRef.current = true;
-    setDriveBusy('search');
-    setDriveMsg({
-      type: 'info',
-      text: '전체 구 폴더의 저장 파일을 불러와 검색하는 중…'
-    });
-    try {
-      const api = FastFiveDrive.createApi({
-        accessToken: auth.accessToken
-      });
-      const json = await api.listSavedProjects();
-      const items = json && Array.isArray(json.items) ? json.items : [];
-      setDriveAllItems(items);
-      setDriveMsg({
-        type: 'ok',
-        text: '저장된 프로젝트 ' + items.length + '개를 불러왔습니다. 검색어로 파일명·주소·구 이름을 걸러 보세요.'
-      });
-    } catch (err) {
-      if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) clearDriveAuth();
-      setDriveAllItems(null);
-      setDriveMsg({
-        type: 'error',
-        text: '검색할 저장된 프로젝트 목록을 불러오지 못했습니다: ' + driveErrorText(err)
-      });
-    } finally {
-      driveSearchLoadingRef.current = false;
-      setDriveBusy(null);
-    }
-  };
   const handleDriveSearchChange = value => {
     const next = String(value || '');
     setDriveSearch(next);
@@ -8014,31 +7948,11 @@ function App() {
     if (!q) return;
     closeDriveFolder();
     if (driveAllItems !== null) return;
-    if (!driveAuth) {
-      setDriveMsg({
-        type: 'info',
-        text: '검색하려면 Google 로그인 후 [목록 새로고침]을 눌러 저장된 프로젝트를 불러와 주세요.'
-      });
-      return;
-    }
-    const check = FastFiveDrive.checkAccount(driveAuth.email);
-    if (!check.ok) {
-      clearDriveAuth();
-      setDriveMsg({
-        type: 'error',
-        text: check.message
-      });
-      return;
-    }
-    if (driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
-      runDriveSearchLoad(driveAuth);
-    } else {
-      clearDriveAuth();
-      setDriveMsg({
-        type: 'error',
-        text: '로그인이 만료되었습니다. [목록 새로고침] 또는 Google 로그인을 눌러 다시 로그인해 주세요.'
-      });
-    }
+    // 목록을 한 번도 불러오지 않았으면 검색을 위해 자동으로 조회하지 않고 [목록불러오기]를 눌러 달라고 안내한다
+    setDriveMsg({
+      type: 'info',
+      text: '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.'
+    });
   };
   const runDriveOpen = async (item, auth) => {
     const check = FastFiveDrive.checkAccount(auth && auth.email);
@@ -8263,7 +8177,6 @@ function App() {
     setDriveAllItems(null);
     setDriveSearch('');
     setDriveOpenId(null);
-    driveSearchLoadingRef.current = false;
     setDriveMsg({
       type: 'info',
       text: '로그아웃했습니다. 다음 저장·불러오기 때 회사 계정으로 다시 로그인합니다.'
@@ -8378,10 +8291,7 @@ function App() {
     onClick: () => {
       setDriveMsg(null);
       setShowDriveModal(true);
-      // 로그인 상태(토큰 유효)면 모달을 열 때 저장된 프로젝트 목록을 바로 불러온다
-      if (driveAuth && driveAuth.accessToken && (!driveAuth.expiresAt || driveAuth.expiresAt > Date.now())) {
-        runDriveList(driveAuth);
-      }
+      // 목록은 모달을 열 때 자동으로 불러오지 않고 [목록불러오기]를 눌렀을 때만 불러온다
     },
     className: "px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement(Icon, {
@@ -8726,7 +8636,7 @@ function App() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: "refresh-cw",
     size: 13
-  }), " ", driveBusy === 'list' ? '목록 불러오는 중…' : '목록 새로고침')), /*#__PURE__*/React.createElement("div", {
+  }), " ", driveBusy === 'list' ? '목록 불러오는 중…' : '목록불러오기')), /*#__PURE__*/React.createElement("div", {
     className: "px-3 py-2 border-b border-slate-100 bg-white"
   }, /*#__PURE__*/React.createElement("div", {
     className: "relative"
@@ -8756,7 +8666,7 @@ function App() {
   }))), driveSearchActive && /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-search-summary",
     className: "text-[10.5px] text-slate-500 mt-1.5"
-  }, driveBusy === 'search' && !Array.isArray(driveAllItems) ? '전체 구 폴더의 저장 파일을 불러와 검색하는 중…' : Array.isArray(driveAllItems) ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개" : '검색할 저장 파일 목록을 불러오지 못했습니다.')), !driveSearchActive && driveFolder && /*#__PURE__*/React.createElement("div", {
+  }, Array.isArray(driveAllItems) ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개" : '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 주세요.')), !driveSearchActive && driveFolder && /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-folder-bar",
     className: "flex items-center justify-between gap-2 px-3 py-2 bg-fastfive-bg/60 border-b border-slate-100"
   }, /*#__PURE__*/React.createElement("div", {
@@ -8800,7 +8710,7 @@ function App() {
   }, driveSearchActive ? driveSearchItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-list-empty",
     className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, driveBusy === 'search' && !Array.isArray(driveAllItems) ? '전체 구 폴더의 저장 파일을 불러와 검색하는 중…' : !Array.isArray(driveAllItems) ? '검색하려면 Google 로그인 후 [목록 새로고침]을 눌러 저장된 프로젝트를 불러와 주세요.' : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다.") : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search')) : driveFolder ? !driveFolderLoaded ? /*#__PURE__*/React.createElement("div", {
+  }, !Array.isArray(driveAllItems) ? '검색할 목록이 없습니다. Google 로그인 후 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.' : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다.") : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search')) : driveFolder ? !driveFolderLoaded ? /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-list-empty",
     className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
   }, driveBusy === 'folder' ? "'" + (driveFolder.name || driveFolder.district || '') + "' 폴더의 저장 파일을 불러오는 중…" : '폴더를 눌러 저장 파일을 불러옵니다.') : driveFolderItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
@@ -8809,7 +8719,7 @@ function App() {
   }, "\uC774 \uD3F4\uB354\uC5D0 \uC800\uC7A5\uB41C \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 [\uB4DC\uB77C\uC774\uBE0C\uC5D0 \uC800\uC7A5]\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694.") : driveFolderItems.map((item, idx) => driveFileRow(item, idx, 'folder')) : driveFolders.length === 0 ? /*#__PURE__*/React.createElement("div", {
     "data-testid": "drive-list-empty",
     className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, driveBusy === 'list' ? '저장된 구 폴더 목록을 불러오는 중…' : driveFoldersLoaded ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.' : driveAuth ? '[목록 새로고침]을 누르면 드라이브의 구 폴더 목록을 불러옵니다.' : 'Google 로그인 후 [목록 새로고침]을 누르면 저장된 구 폴더를 불러옵니다.') : driveFolders.map((folder, idx) => {
+  }, driveBusy === 'list' ? '저장된 구 폴더 목록을 불러오는 중…' : driveFoldersLoaded ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.' : driveAuth ? '[목록불러오기]를 누르면 드라이브의 구 폴더 목록을 불러옵니다.' : 'Google 로그인 후 [목록불러오기]를 누르면 저장된 구 폴더를 불러옵니다.') : driveFolders.map((folder, idx) => {
     const folderId = folder.folderId || folder.id;
     const folderName = folder.name || folder.district || folder.folderName || '';
     return /*#__PURE__*/React.createElement("button", {
