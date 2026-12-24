@@ -4039,7 +4039,10 @@
                 setDriveFolderLoaded(true);
               }
             }
-            if (String(driveSearch || '').trim()) {
+            if (folderJson && Array.isArray(folderJson.items)) {
+              // 폴더 목록 응답에 전체 저장 파일 목록이 함께 와서 검색은 이 캐시로 바로 거른다
+              setDriveAllItems(folderJson.items);
+            } else if (String(driveSearch || '').trim()) {
               const all = await api.listSavedProjects();
               setDriveAllItems((all && Array.isArray(all.items)) ? all.items : []);
             }
@@ -4113,8 +4116,10 @@
           setDriveFolders(folders);
           setDriveFoldersLoaded(true);
           setDriveFoldersTotalFiles(totalFiles);
-          if (String(driveSearch || '').trim()) {
-            // 검색어가 남아 있으면 전체 저장 파일을 다시 불러 검색 결과를 갱신한다
+          if (json && Array.isArray(json.items)) {
+            // 폴더 목록 응답에 전체 저장 파일 목록이 함께 와서 검색은 이 캐시로 바로 거른다
+            setDriveAllItems(json.items);
+          } else if (String(driveSearch || '').trim()) {
             const all = await api.listSavedProjects();
             setDriveAllItems((all && Array.isArray(all.items)) ? all.items : []);
           }

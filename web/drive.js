@@ -464,22 +464,35 @@
       return candidates[0];
     };
 
+    // 동시 요청 수를 제한해 배열을 병렬 처리한다(결과 순서는 입력과 같다)
+    const mapLimit = async (arr, limit, fn) => {
+      const out = new Array(arr.length);
+      let next = 0;
+      const n = Math.max(1, Math.min(Number(limit) || 1, arr.length || 1));
+      const workers = [];
+      for (let w = 0; w < n; w++) {
+        workers.push((async () => {
+          while (next < arr.length) {
+            const idx = next++;
+            out[idx] = await fn(arr[idx], idx);
+          }
+        })());
+      }
+      await Promise.all(workers);
+      return out;
+    };
+
     // 루트 아래 구 폴더(…구 / 구미지정)를 찾아 각 폴더의 버전 파일 목록까지 모은다.
     // _백업 등 구 폴더가 아닌 폴더와 루트의 파일은 제외한다.
+    // 폴더별 files.list 는 순차 호출하면 25번 왕복이 쌓여 느리므로 제한된 병렬(6개 동시)로 조회한다.
     const listDistrictFolderRecords = async () => {
       const q = "'" + escapeQueryValue(rootFolderId) + "' in parents and mimeType = '" +
         CFG.FOLDER_MIME + "' and trashed = false";
       const rawFolders = await listFiles(q);
-      const records = [];
-      for (let i = 0; i < rawFolders.length; i++) {
-        const folder = rawFolders[i];
-        if (!folder || !folder.id) continue;
-        const name = folder.name || '';
-        if (!isDistrictFolderName(name)) continue;
-        const list = await listVersionFiles(folder.id);
-        records.push({ folder: folder, name: name, list: list });
-      }
-      return records;
+      const targets = (rawFolders || []).filter((f) => f && f.id && isDistrictFolderName(f.name || ''));
+      return mapLimit(targets, 6, async (folder) => ({
+        folder: folder, name: folder.name || '', list: await listVersionFiles(folder.id)
+      }));
     };
 
     const savedItemFrom = (e, folder, district) => ({
@@ -526,7 +539,15 @@
       });
       folders.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ko'));
       const totalFiles = folders.reduce((n, f) => n + f.count, 0);
-      return { ok: true, action: 'folders', folders: folders, count: folders.length, totalFiles: totalFiles };
+      // 검색을 바로 하도록 전체 저장 파일 목록(가나다순)을 함께 돌려준다 — 목록을 다시 조회하지 않게 한다
+      const items = [];
+      records.forEach((rec) => {
+        rec.list.forEach((e) => items.push(savedItemFrom(e, rec.folder, rec.name)));
+      });
+      return {
+        ok: true, action: 'folders', folders: folders, count: folders.length, totalFiles: totalFiles,
+        items: sortSavedItemsByName(items)
+      };
     };
 
     // 폴더 하나의 저장 파일 목록 — 주소 가나다순(같은 주소는 날짜·버전 오름차순).
@@ -715,7 +736,7 @@
 
     return {
       accessToken, rootFolderId, sharedDriveId, now,
-      listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles,
+      listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles, mapLimit,
       resolveInFolder, resolveAcrossDistricts, listSavedProjects, readFileText,
       listDistrictFolders, listFolderProjects, searchSavedProjects,
       loadSavedProject, load, save

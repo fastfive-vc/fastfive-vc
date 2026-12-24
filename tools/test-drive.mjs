@@ -612,6 +612,28 @@ check('filterSavedProjects 여러 낱말 모두 일치',
     /mimeType = 'application\/vnd\.google-apps\.folder'/.test(folderListCalls[0].params.q || ''),
     folderListCalls[0].params.q);
 
+  // 검색 캐시용 전체 파일 목록이 폴더 목록 응답에 함께 온다(가나다순 · listSavedProjects 와 동일)
+  const listedForSearch = await api.listSavedProjects();
+  check('listDistrictFolders: 검색용 전체 파일 items 동반(가나다순 · listSavedProjects 와 동일)',
+    Array.isArray(folderRes.items) && folderRes.items.length === 4 &&
+    folderRes.items.map((e) => e.fileId).join(',') === listedForSearch.items.map((e) => e.fileId).join(','),
+    JSON.stringify((folderRes.items || []).map((e) => e.fileName)));
+  check('listDistrictFolders: items 에 _백업·루트 파일 제외',
+    folderRes.items.every((e) => e.district !== '_백업' && e.district !== '임시폴더' && ['강남구', '송파구', '중구'].indexOf(e.district) >= 0),
+    JSON.stringify(Array.from(new Set(folderRes.items.map((e) => e.district)))));
+
+  // mapLimit — 입력 순서 보존 + 동시 실행 수 제한
+  {
+    let active = 0, peak = 0;
+    const out = await api.mapLimit([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+      active++; if (active > peak) peak = active;
+      await new Promise((r) => setTimeout(r, 5));
+      active--;
+      return n * 10;
+    });
+    check('mapLimit: 순서 보존·동시 3개 제한', out.join(',') === '10,20,30,40,50,60,70' && peak <= 3 && peak >= 2, out.join(',') + ' peak=' + peak);
+  }
+
   // 폴더 하나의 파일 목록
   mock.resetCalls();
   const songpaRes = await api.listFolderProjects({ folderId: songpa, district: '송파구' });
