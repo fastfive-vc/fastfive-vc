@@ -320,8 +320,10 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 - 단위 테스트(목/스텁, 실제 Google/실제 Drive/실제 배포 사이트 미호출):
   - `test-drive.mjs`: 기존 저장·불러오기·목록·검색·정렬(137 checks) + **활동기록(영업활동/활동기록.json)** 생성·읽기·추가·proposalFile 보존·중복 id 방지·412 충돌 재시도·깨진 JSON 보호·401·기존 파일 재사용 (24 checks 추가 → **161 checks**)
   - `test-leads.mjs`: 압축 행 복원·주소 조합(서울숲길 포함), 평 환산·숫자·날짜, 검색(낱말 AND)·주용도·연면적(㎡/평)·대지면적·층수·연도·제안서/활동 필터, 정렬, 페이지네이션, 활동 요약·검증·레코드, 대시보드 URL, 구 자동 추정, 수집 스크립트(compactRow·dedupe·응답 파싱·22자리 관리번호 보존·05 재시도·페이지네이션·축약 인코딩·index 생성), 실데이터 표본 (**101 checks**)
-- Chrome headless(Playwright + `/usr/bin/google-chrome`) 목 테스트: `work/test_leads_web.py` (별도 작업 폴더) — 결과는 노트 참고.
+- Chrome headless(Playwright + `/usr/bin/google-chrome`) 목 테스트: `~/agent-state/work/test_leads_web.py` — **55/55 PASS, pageerror 0** (2026-12-24).
   GIS(`window.google.accounts.oauth2`)와 `googleapis.com` Drive API·userinfo 를 목 라우트로 대체하고, `web/` 를 로컬 http 로 서빙해 실행한다.
+  검색·필터(㎡/평·층수·연도·주용도)·정렬·페이지네이션·구 자동 선택·상세·로그인·활동 3종 타임라인·제안서 피커/배지/필터·새 창 대시보드 자동 열기(pending→로그인)·새로고침 유지·index.html [드라이브] 모달 회귀를 확인.
+- 라이브 스모크(2026-12-24, Actions run 51538469256 success): `leads.html` 200, 요약 577,798건·25개 구, 강남구 24,521건 로드, 상세·검색, `index.html` 링크, pageerror 0.
 - 실제 배포(GitHub Pages) 반영은 `main` 푸시 → Actions 성공 → 라이브 URL `leads.html`·`leads/index.json`·`leads/서울_강남구.json` 200 확인으로 검증한다.
 
 ### NOT TESTED
