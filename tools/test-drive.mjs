@@ -236,6 +236,26 @@ check('checkAccount sub.fastfive.co.kr 차단', drive.checkAccount('kim@sub.fast
 check('checkAccount @fastfive.co.kr.evil.com 차단', drive.checkAccount('kim@fastfive.co.kr.evil.com').ok === false);
 check('checkAccount 빈 이메일 차단', drive.checkAccount('').ok === false && drive.checkAccount('fastfive.co.kr').ok === false);
 
+// fetchUserEmail — GIS 토큰 응답에 id_token 이 없을 때 액세스 토큰으로 userinfo 조회
+{
+  const calls = [];
+  const mk = (status, body) => async (url, init) => {
+    calls.push({ url: String(url), auth: (init && init.headers && init.headers.Authorization) || '' });
+    return new Response(body === null ? '' : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  };
+  const e1 = await drive.fetchUserEmail('tok-1', mk(200, { email: 'Kim.Minji@FastFive.co.kr', hd: 'fastfive.co.kr' }));
+  check('fetchUserEmail userinfo 이메일 소문자 정규화', e1 === 'kim.minji@fastfive.co.kr', e1);
+  check('fetchUserEmail userinfo 요청 URL·Bearer 토큰', calls[0] && calls[0].url === drive.CFG.USERINFO_URL && calls[0].auth === 'Bearer tok-1', JSON.stringify(calls[0]));
+  const e2 = await drive.fetchUserEmail('tok-2', mk(401, { error: 'invalid_token' }));
+  check('fetchUserEmail 401 → 빈 문자열', e2 === '', e2);
+  const e3 = await drive.fetchUserEmail('tok-3', async () => { throw new Error('network'); });
+  check('fetchUserEmail 네트워크 오류 → 빈 문자열', e3 === '', e3);
+  const e4 = await drive.fetchUserEmail('', mk(200, { email: 'a@fastfive.co.kr' }));
+  check('fetchUserEmail 토큰 없음 → 빈 문자열', e4 === '', e4);
+  const e5 = await drive.fetchUserEmail('tok-5', mk(200, { sub: 'x' }));
+  check('fetchUserEmail email 없음 → 빈 문자열', e5 === '', e5);
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 3. Drive API 스텁 — 저장 흐름
 // ═══════════════════════════════════════════════════════════════

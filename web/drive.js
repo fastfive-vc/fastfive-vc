@@ -32,6 +32,7 @@
     OAUTH_SCOPES: 'https://www.googleapis.com/auth/drive openid email',
     API_BASE: 'https://www.googleapis.com/drive/v3',
     UPLOAD_BASE: 'https://www.googleapis.com/upload/drive/v3',
+    USERINFO_URL: 'https://www.googleapis.com/oauth2/v3/userinfo',
     FOLDER_MIME: 'application/vnd.google-apps.folder',
     LIST_FIELDS: 'id,name,parents,modifiedTime'
   };
@@ -168,6 +169,21 @@
   const parseIdTokenEmail = (jwt) => {
     const payload = decodeJwtPayload(jwt);
     return (payload && typeof payload.email === 'string') ? payload.email.trim().toLowerCase() : '';
+  };
+
+  // GIS 토큰 응답에는 id_token 이 없는 경우가 있어(토큰 모델), 액세스 토큰으로 userinfo 를 불러 이메일을 확인한다.
+  const fetchUserEmail = async (accessToken, fetchImpl) => {
+    const f = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(root) : null);
+    const token = String(accessToken || '');
+    if (!f || !token) return '';
+    try {
+      const res = await f(CFG.USERINFO_URL, { headers: { Authorization: 'Bearer ' + token } });
+      if (!res || !res.ok) return '';
+      const json = await res.json();
+      return (json && typeof json.email === 'string') ? json.email.trim().toLowerCase() : '';
+    } catch (e) {
+      return '';
+    }
   };
 
   const checkAccount = (email) => {
@@ -530,7 +546,7 @@
     CFG, SEOUL_GU,
     districtOf, cleanDistrictParam, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
-    decodeJwtPayload, parseIdTokenEmail, checkAccount,
+    decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, checkAccount,
     escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
