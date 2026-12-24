@@ -528,5 +528,160 @@ check('versionDateLabel 형식 외 값은 그대로', drive.versionDateLabel('')
   check('listSavedProjects 빈 루트 → items [] count 0', emptyList.ok === true && Array.isArray(emptyList.items) && emptyList.items.length === 0 && emptyList.count === 0, JSON.stringify(emptyList));
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 7. 폴더 탐색(구 폴더 목록·폴더별 파일 목록) · 검색
+// ═══════════════════════════════════════════════════════════════
+check('isDistrictFolderName 구 폴더/구미지정만 허용',
+  drive.isDistrictFolderName('강남구') === true && drive.isDistrictFolderName('송파구') === true &&
+  drive.isDistrictFolderName('구미지정') === true && drive.isDistrictFolderName('분당구') === true &&
+  drive.isDistrictFolderName('_백업') === false && drive.isDistrictFolderName('임시폴더') === false &&
+  drive.isDistrictFolderName('문서') === false && drive.isDistrictFolderName('') === false);
+check('filterSavedProjects 빈 검색어 → []',
+  Array.isArray(drive.filterSavedProjects([{ fileName: 'A_261223_v1.json', district: '송파구' }], '   ')) &&
+  drive.filterSavedProjects([{ fileName: 'A_261223_v1.json', district: '송파구' }], '   ').length === 0);
+check('filterSavedProjects 여러 낱말 모두 일치',
+  drive.filterSavedProjects([
+    { fileName: '서울시_송파구_석촌동_286-1_261223_v1.json', addressLabel: '서울시 송파구 석촌동 286-1', slug: '서울시_송파구_석촌동_286-1', district: '송파구', folderName: '송파구' },
+    { fileName: '서울시_강남구_역삼동_831-36_261226_v2.json', addressLabel: '서울시 강남구 역삼동 831-36', slug: '서울시_강남구_역삼동_831-36', district: '강남구', folderName: '강남구' }
+  ], '송파 286-1').length === 1);
+
+{
+  const mock = createMockDrive();
+  const songpa = mock.addFolder('송파구', ROOT_ID);
+  const gangnam = mock.addFolder('강남구', ROOT_ID);
+  const junggu = mock.addFolder('중구', ROOT_ID);
+  const backup = mock.addFolder('_백업', ROOT_ID);
+  const temp = mock.addFolder('임시폴더', ROOT_ID);
+  mock.addFile(ROOT_ID, '루트파일_261223_v1.json', JSON.stringify({ tag: 'root' }), '2026-12-23T00:00:00Z');
+
+  const s1 = mock.addFile(songpa, '서울시_송파구_석촌동_286-1_261223_v1.json', JSON.stringify({ address: '서울시 송파구 석촌동 286-1', tag: 'seokchon-v1' }), '2026-12-23T01:00:00Z');
+  const s11 = mock.addFile(songpa, '서울시_송파구_석촌동_286-1_261223_v1.1.json', JSON.stringify({ address: '서울시 송파구 석촌동 286-1', tag: 'seokchon-v1.1' }), '2026-12-23T02:00:00Z');
+  const g1 = mock.addFile(songpa, '서울시_송파구_가락동_100_261224_v1.json', JSON.stringify({ address: '서울시 송파구 가락동 100', tag: 'garak-v1' }), '2026-12-24T01:00:00Z');
+  mock.addFile(songpa, 'fastfive_project.json', JSON.stringify({ tag: 'legacy' }), '2026-12-01T00:00:00Z');
+  const n2 = mock.addFile(gangnam, '서울시_강남구_역삼동_831-36_261226_v2.json', JSON.stringify({ address: '서울시 강남구 역삼동 831-36', tag: 'yeoksam-v2' }), '2026-12-26T01:00:00Z');
+  mock.addFile(backup, '서울시_송파구_석촌동_999_261231_v1.json', JSON.stringify({ tag: 'backup' }), '2026-12-31T00:00:00Z');
+  mock.addFile(temp, '서울시_송파구_임시_1_261225_v1.json', JSON.stringify({ tag: 'temp' }), '2026-12-25T00:00:00Z');
+
+  const api = mock.api();
+  mock.resetCalls();
+
+  // 구 폴더 목록
+  const folderRes = await api.listDistrictFolders();
+  const folderNames = folderRes.folders.map((f) => f.name);
+  check('listDistrictFolders: 구 폴더만·구 폴더 아닌 항목/_백업 제외',
+    folderRes.ok === true && folderRes.action === 'folders' && folderRes.count === 3 &&
+    folderNames.join(',') === '강남구,송파구,중구', folderNames.join(','));
+  const fSongpa = folderRes.folders.find((f) => f.name === '송파구');
+  const fGangnam = folderRes.folders.find((f) => f.name === '강남구');
+  const fJunggu = folderRes.folders.find((f) => f.name === '중구');
+  check('listDistrictFolders: 폴더명 가나다순 정렬', folderNames.join(',') === ['강남구', '송파구', '중구'].join(','), folderNames.join(','));
+  check('listDistrictFolders: 폴더별 파일 개수·전체 파일 수',
+    fSongpa && fSongpa.count === 3 && fGangnam && fGangnam.count === 1 &&
+    fJunggu && fJunggu.count === 0 && folderRes.totalFiles === 4,
+    JSON.stringify(folderRes.folders.map((f) => [f.name, f.count])));
+  check('listDistrictFolders: 폴더 행 필드(폴더 ID·최근 저장 날짜·버전·주소)',
+    fSongpa.folderId === songpa && fSongpa.district === '송파구' &&
+    fSongpa.latestDate === '261224' && fSongpa.latestDateLabel === '2026-12-24' &&
+    fSongpa.latestVersion === 'v1' && fSongpa.latestAddressLabel === '서울시 송파구 가락동 100' &&
+    /folders\//.test(fSongpa.folderUrl || ''),
+    JSON.stringify({ folderId: fSongpa.folderId, latestDate: fSongpa.latestDate, latestVersion: fSongpa.latestVersion }));
+
+  const folderListCalls = mock.calls.filter((c) => c.method === 'GET' && c.path === '/drive/v3/files');
+  check('listDistrictFolders: 모든 files.list 공유드라이브 파라미터·Bearer 토큰',
+    folderListCalls.length > 0 &&
+    folderListCalls.every((c) => c.params.supportsAllDrives === 'true' && c.params.includeItemsFromAllDrives === 'true' &&
+      c.params.corpora === 'drive' && c.params.driveId === '0AE74UKX7RvtVUk9PVA' &&
+      c.headers.Authorization === 'Bearer test-access-token'),
+    folderListCalls.length + ' calls');
+  check('listDistrictFolders: 루트 폴더의 구 폴더 조회 q',
+    /^'1vhIitLiBKfFpWCoMYOZKYbR4Zgwhrbsg' in parents/.test(folderListCalls[0].params.q || '') &&
+    /mimeType = 'application\/vnd\.google-apps\.folder'/.test(folderListCalls[0].params.q || ''),
+    folderListCalls[0].params.q);
+
+  // 폴더 하나의 파일 목록
+  mock.resetCalls();
+  const songpaRes = await api.listFolderProjects({ folderId: songpa, district: '송파구' });
+  const songpaNames = songpaRes.items.map((e) => e.fileName);
+  check('listFolderProjects: 그 폴더의 버전 파일만·최신 날짜·버전 순',
+    songpaRes.ok === true && songpaRes.action === 'folder' && songpaRes.count === 3 &&
+    songpaRes.folder.id === songpa && songpaRes.folder.name === '송파구' && songpaRes.folder.count === 3 &&
+    songpaNames.join(',') === [
+      '서울시_송파구_가락동_100_261224_v1.json',
+      '서울시_송파구_석촌동_286-1_261223_v1.1.json',
+      '서울시_송파구_석촌동_286-1_261223_v1.json'
+    ].join(','), songpaNames.join(','));
+  check('listFolderProjects: 파일 행 필드(구·폴더 ID·주소라벨·날짜·버전·URL)',
+    songpaRes.items[0].district === '송파구' && songpaRes.items[0].folderName === '송파구' &&
+    songpaRes.items[0].folderId === songpa && songpaRes.items[0].fileId === g1 &&
+    songpaRes.items[0].addressLabel === '서울시 송파구 가락동 100' &&
+    songpaRes.items[0].dateLabel === '2026-12-24' && songpaRes.items[0].version === 'v1' &&
+    /^https:\/\/drive\.google\.com\/file\/d\/.+\/view$/.test(songpaRes.items[0].fileUrl || ''),
+    JSON.stringify(songpaRes.items[0]));
+  check('listFolderProjects: 구 이름이 없으면 루트 폴더 목록에서 찾는다',
+    (await api.listFolderProjects(gangnam)).items[0].district === '강남구');
+  const jungguRes = await api.listFolderProjects({ folderId: junggu, district: '중구' });
+  check('listFolderProjects: 빈 구 폴더 → items [] count 0',
+    jungguRes.ok === true && jungguRes.count === 0 && jungguRes.items.length === 0, JSON.stringify(jungguRes));
+  let errNoFolder = null;
+  try { await api.listFolderProjects({}); } catch (e) { errNoFolder = e; }
+  check('listFolderProjects: 폴더 정보 없으면 거부', !!errNoFolder && /구 폴더 정보가 없습니다/.test(errNoFolder.message || ''), errNoFolder && errNoFolder.message);
+  const folderFileCalls = mock.calls.filter((c) => c.method === 'GET' && c.path === '/drive/v3/files');
+  check('listFolderProjects: files.list 공유드라이브 파라미터·Bearer 유지',
+    folderFileCalls.length > 0 &&
+    folderFileCalls.every((c) => c.params.supportsAllDrives === 'true' && c.params.includeItemsFromAllDrives === 'true' &&
+      c.params.corpora === 'drive' && c.params.driveId === '0AE74UKX7RvtVUk9PVA' &&
+      c.headers.Authorization === 'Bearer test-access-token'));
+
+  // 검색
+  const bySeokchon = await api.searchSavedProjects('석촌');
+  check('searchSavedProjects: 주소(석촌) 일치 파일만·구 폴더명 포함',
+    bySeokchon.ok === true && bySeokchon.action === 'search' && bySeokchon.query === '석촌' &&
+    bySeokchon.count === 2 &&
+    bySeokchon.items.every((e) => e.district === '송파구' && e.folderName === '송파구') &&
+    bySeokchon.items.map((e) => e.fileId).sort().join(',') === [s1, s11].sort().join(','),
+    JSON.stringify(bySeokchon.items.map((e) => e.district + '/' + e.fileName)));
+  const byGangnam = await api.searchSavedProjects('강남');
+  check('searchSavedProjects: 구 이름(강남) 일치', byGangnam.count === 1 && byGangnam.items[0].fileId === n2 && byGangnam.items[0].district === '강남구', JSON.stringify(byGangnam.items.map((e) => e.fileName)));
+  const byGarak = await api.searchSavedProjects('가락동');
+  check('searchSavedProjects: 주소(가락동) 일치', byGarak.count === 1 && byGarak.items[0].fileId === g1);
+  const bySeoul = await api.searchSavedProjects('서울시');
+  check('searchSavedProjects: 전체 구 폴더 합쳐 검색(서울시 → 4개)', bySeoul.count === 4, String(bySeoul.count));
+  const byTokens = await api.searchSavedProjects('송파 286-1');
+  check('searchSavedProjects: 여러 낱말(송파 286-1 → 2개)', byTokens.count === 2, String(byTokens.count));
+  const byDate = await api.searchSavedProjects('261226');
+  check('searchSavedProjects: 파일명의 날짜(261226 → 강남 1개)', byDate.count === 1 && byDate.items[0].fileId === n2);
+  const byBackup = await api.searchSavedProjects('999');
+  check('searchSavedProjects: _백업 폴더 파일은 검색 대상 제외', byBackup.count === 0, String(byBackup.count));
+  const byTemp = await api.searchSavedProjects('임시');
+  check('searchSavedProjects: 구 폴더 아닌 폴더는 검색 대상 제외', byTemp.count === 0, String(byTemp.count));
+  const byNone = await api.searchSavedProjects('없는검색어');
+  check('searchSavedProjects: 일치 없음 → items [] count 0', byNone.ok === true && byNone.count === 0 && byNone.items.length === 0);
+  mock.resetCalls();
+  const byEmpty = await api.searchSavedProjects('   ');
+  check('searchSavedProjects: 빈 검색어 → 결과 없음·API 호출 없음', byEmpty.count === 0 && byEmpty.items.length === 0 && mock.calls.length === 0, mock.calls.length + ' calls');
+  check('searchSavedProjects: 검색 결과의 파일을 loadSavedProject 로 열 수 있다',
+    (await api.loadSavedProject(byGangnam.items[0])).data.tag === 'yeoksam-v2');
+
+  // 오류 처리
+  let errFolder401 = null;
+  mock.failNext(401);
+  try { await api.listDistrictFolders(); } catch (e) { errFolder401 = e; }
+  check('listDistrictFolders 401 → AUTH_EXPIRED', !!errFolder401 && errFolder401.code === 'AUTH_EXPIRED' && /로그인이 만료/.test(errFolder401.message || ''), errFolder401 && errFolder401.message);
+  let errFolder403 = null;
+  mock.failNext(403);
+  try { await api.listFolderProjects({ folderId: songpa, district: '송파구' }); } catch (e) { errFolder403 = e; }
+  check('listFolderProjects 403 → Drive 권한·공유드라이브 안내', !!errFolder403 && errFolder403.status === 403 && /권한/.test(errFolder403.message || '') && /공유드라이브/.test(errFolder403.message || ''), errFolder403 && errFolder403.message);
+  let errSearch401 = null;
+  mock.failNext(401);
+  try { await api.searchSavedProjects('석촌'); } catch (e) { errSearch401 = e; }
+  check('searchSavedProjects 401 → AUTH_EXPIRED', !!errSearch401 && errSearch401.code === 'AUTH_EXPIRED');
+
+  // 빈 루트
+  const emptyFolders = await createMockDrive().api().listDistrictFolders();
+  check('listDistrictFolders 빈 루트 → folders [] count 0 totalFiles 0',
+    emptyFolders.ok === true && emptyFolders.count === 0 && emptyFolders.folders.length === 0 && emptyFolders.totalFiles === 0,
+    JSON.stringify(emptyFolders));
+}
+
 console.log('\nchecks=' + total + ' fails=' + failed);
 if (failed > 0) process.exit(1);

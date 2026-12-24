@@ -14,6 +14,10 @@
  *              없으면 그 구 폴더의 가장 최근 파일 → address 없으면 전체 구 폴더에서 가장 최근 파일
  *   · 저장된 프로젝트 목록: 루트 아래 모든 구 폴더(_백업 제외)의 버전 파일을 최신 날짜·버전 순으로 조회
  *              (listSavedProjects) → 항목 하나를 골라 읽기 (loadSavedProject)
+ *   · 폴더 탐색: 루트 아래 구 폴더 목록과 폴더별 파일 개수(listDistrictFolders) →
+ *              폴더 하나의 저장 파일 목록(listFolderProjects) → 항목을 골라 읽기 (loadSavedProject)
+ *   · 검색: 전체 구 폴더의 저장 파일을 파일명·주소·구 이름으로 거르기
+ *              (filterSavedProjects / searchSavedProjects)
  *   · Drive API 호출은 모두 supportsAllDrives=true, 목록은 includeItemsFromAllDrives=true &
  *     corpora=drive & driveId=<공유드라이브> 로 공유드라이브를 지원한다.
  */
@@ -69,6 +73,10 @@
     if (/^[가-힣]{1,6}구$/.test(d)) return d;
     return '';
   };
+
+  // 구 폴더인지: 서울 자치구 등 '…구' 폴더와 구미지정 폴더만 폴더 목록에 보여 준다.
+  // _백업·_임시·기타 이름의 폴더와 파일은 제외한다.
+  const isDistrictFolderName = (name) => cleanDistrictParam(name) !== '';
 
   const sanitizeSlug = (s) => {
     let out = String(s || '').trim();
@@ -131,6 +139,21 @@
     const s = String(date || '');
     if (!/^\d{6}$/.test(s)) return s;
     return '20' + s.slice(0, 2) + '-' + s.slice(2, 4) + '-' + s.slice(4, 6);
+  };
+
+  // 저장된 파일 검색: 검색어를 공백으로 나눈 모든 낱말이 파일명·주소·구 폴더명에 들어 있으면 맞는다.
+  // (파일명에 날짜·버전이 들어 있어 날짜·버전 검색도 함께 동작한다)
+  const filterSavedProjects = (items, query) => {
+    const tokens = String(query || '').toLowerCase().replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+    if (!tokens.length) return [];
+    return (Array.isArray(items) ? items : []).filter((item) => {
+      if (!item) return false;
+      const hay = [
+        item.fileName, item.name, item.slug, item.addressLabel,
+        item.district, item.folderName, item.version, item.dateLabel
+      ].filter(Boolean).join(' ').toLowerCase();
+      return tokens.every((t) => hay.indexOf(t) >= 0);
+    });
   };
 
   // 같은 슬러그·같은 날짜의 다음 버전 (첫 저장 v1, 다음 v1.1 → v1.2 → …)
@@ -425,31 +448,44 @@
       return candidates[0];
     };
 
-    // 루트 아래 모든 구 폴더(_백업 제외)의 저장 JSON 파일 목록 — 최신 날짜·가장 높은 버전 우선
-    const listSavedProjects = async () => {
+    // 루트 아래 구 폴더(…구 / 구미지정)를 찾아 각 폴더의 버전 파일 목록까지 모은다.
+    // _백업 등 구 폴더가 아닌 폴더와 루트의 파일은 제외한다.
+    const listDistrictFolderRecords = async () => {
       const q = "'" + escapeQueryValue(rootFolderId) + "' in parents and mimeType = '" +
         CFG.FOLDER_MIME + "' and trashed = false";
-      const folders = await listFiles(q);
-      const items = [];
-      for (let i = 0; i < folders.length; i++) {
-        const folder = folders[i];
+      const rawFolders = await listFiles(q);
+      const records = [];
+      for (let i = 0; i < rawFolders.length; i++) {
+        const folder = rawFolders[i];
         if (!folder || !folder.id) continue;
-        const district = folder.name || '';
-        if (district === '_백업') continue;
+        const name = folder.name || '';
+        if (!isDistrictFolderName(name)) continue;
         const list = await listVersionFiles(folder.id);
-        list.forEach((e) => {
-          items.push({
-            id: e.id, fileId: e.id, name: e.name, fileName: e.name,
-            district: district, folderName: district, folderId: folder.id,
-            slug: e.slug, addressLabel: slugToAddressLabel(e.slug),
-            date: e.date, dateLabel: versionDateLabel(e.date),
-            major: e.major, minor: e.minor, version: e.version,
-            updated: e.updated, updatedAt: e.modifiedTime || null,
-            modifiedTime: e.modifiedTime || null,
-            fileUrl: driveFileUrl(e.id), source: 'version'
-          });
-        });
+        records.push({ folder: folder, name: name, list: list });
       }
+      return records;
+    };
+
+    const savedItemFrom = (e, folder, district) => ({
+      id: e.id, fileId: e.id, name: e.name, fileName: e.name,
+      district: district, folderName: district, folderId: folder.id,
+      slug: e.slug, addressLabel: slugToAddressLabel(e.slug),
+      date: e.date, dateLabel: versionDateLabel(e.date),
+      major: e.major, minor: e.minor, version: e.version,
+      updated: e.updated, updatedAt: e.modifiedTime || null,
+      modifiedTime: e.modifiedTime || null,
+      fileUrl: driveFileUrl(e.id), source: 'version'
+    });
+
+    // 루트 아래 모든 구 폴더(_백업 제외)의 저장 JSON 파일 목록 — 최신 날짜·가장 높은 버전 우선
+    const listSavedProjects = async () => {
+      const records = await listDistrictFolderRecords();
+      const items = [];
+      records.forEach((rec) => {
+        rec.list.forEach((e) => {
+          items.push(savedItemFrom(e, rec.folder, rec.name));
+        });
+      });
       items.sort((a, b) => {
         if (a.date !== b.date) return a.date < b.date ? 1 : -1;
         if (a.major !== b.major) return b.major - a.major;
@@ -457,6 +493,65 @@
         return (Number(b.updated) || 0) - (Number(a.updated) || 0);
       });
       return { ok: true, action: 'list', items: items, count: items.length };
+    };
+
+    // 루트 아래 구 폴더 목록 — 폴더명 가나다순, 폴더별 저장 파일 개수·최근 저장 정보 포함
+    const listDistrictFolders = async () => {
+      const records = await listDistrictFolderRecords();
+      const folders = records.map((rec) => {
+        const top = rec.list.length ? rec.list[0] : null;
+        return {
+          id: rec.folder.id, folderId: rec.folder.id,
+          name: rec.name, district: rec.name, folderName: rec.name,
+          count: rec.list.length, fileCount: rec.list.length,
+          latestDate: top ? top.date : null,
+          latestDateLabel: top ? versionDateLabel(top.date) : null,
+          latestVersion: top ? top.version : null,
+          latestAddressLabel: top ? slugToAddressLabel(top.slug) : null,
+          latestUpdated: top ? top.updated : 0,
+          updatedAt: rec.folder.modifiedTime || null,
+          folderUrl: driveFolderUrl(rec.folder.id)
+        };
+      });
+      folders.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ko'));
+      const totalFiles = folders.reduce((n, f) => n + f.count, 0);
+      return { ok: true, action: 'folders', folders: folders, count: folders.length, totalFiles: totalFiles };
+    };
+
+    // 폴더 하나의 저장 파일 목록 — 최신 날짜·가장 높은 버전 우선.
+    // ref: 폴더 ID 문자열 또는 { folderId, district } (구 이름이 없으면 루트 폴더 목록에서 이름을 찾는다)
+    const listFolderProjects = async (ref) => {
+      const r = (typeof ref === 'string') ? { folderId: ref } : (ref || {});
+      const folderId = String(r.folderId || r.id || '').trim();
+      if (!folderId) throw new Error('불러올 구 폴더 정보가 없습니다.');
+      let district = String(r.district || r.folderName || r.name || '').trim();
+      let folderMeta = { id: folderId, name: district };
+      if (!district) {
+        const q = "'" + escapeQueryValue(rootFolderId) + "' in parents and mimeType = '" +
+          CFG.FOLDER_MIME + "' and trashed = false";
+        const folders = await listFiles(q);
+        const hit = folders.filter((f) => f && f.id === folderId)[0];
+        if (hit) {
+          district = hit.name || '';
+          folderMeta = hit;
+        }
+      }
+      const list = await listVersionFiles(folderId);
+      const items = list.map((e) => savedItemFrom(e, folderMeta, district));
+      return {
+        ok: true, action: 'folder',
+        folder: { id: folderId, folderId: folderId, name: district, district: district, count: items.length },
+        items: items, count: items.length
+      };
+    };
+
+    // 전체 구 폴더의 저장 파일에서 검색어로 거르기 (파일명·주소·구 폴더명)
+    const searchSavedProjects = async (query) => {
+      const q = String(query || '').trim();
+      if (!q) return { ok: true, action: 'search', query: '', items: [], count: 0 };
+      const listed = await listSavedProjects();
+      const items = filterSavedProjects(listed.items, q);
+      return { ok: true, action: 'search', query: q, items: items, count: items.length };
     };
 
     const readFileText = async (fileId) => {
@@ -611,15 +706,16 @@
       accessToken, rootFolderId, sharedDriveId, now,
       listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles,
       resolveInFolder, resolveAcrossDistricts, listSavedProjects, readFileText,
+      listDistrictFolders, listFolderProjects, searchSavedProjects,
       loadSavedProject, load, save
     };
   };
 
   const api = {
     CFG, SEOUL_GU,
-    districtOf, cleanDistrictParam, sanitizeSlug, slugOfData, slugOfAddress,
+    districtOf, cleanDistrictParam, isDistrictFolderName, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
-    slugToAddressLabel, versionDateLabel,
+    slugToAddressLabel, versionDateLabel, filterSavedProjects,
     decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, hasDriveScope, checkAccount,
     escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi
   };
