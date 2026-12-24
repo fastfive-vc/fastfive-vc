@@ -12,7 +12,7 @@
  *   · 파일명: <주소슬러그>_<YYMMDD>_v<버전>.json (Asia/Seoul 날짜, 덮어쓰지 않고 새 버전 파일)
  *   · 불러오기: 현재 address 의 구 폴더에서 같은 슬러그의 가장 최근 날짜·가장 높은 버전 →
  *              없으면 그 구 폴더의 가장 최근 파일 → address 없으면 전체 구 폴더에서 가장 최근 파일
- *   · 저장된 프로젝트 목록: 루트 아래 모든 구 폴더(_백업 제외)의 버전 파일을 최신 날짜·버전 순으로 조회
+ *   · 저장된 프로젝트 목록: 루트 아래 모든 구 폴더(_백업 제외)의 버전 파일을 주소 가나다순으로 조회
  *              (listSavedProjects) → 항목 하나를 골라 읽기 (loadSavedProject)
  *   · 폴더 탐색: 루트 아래 구 폴더 목록과 폴더별 파일 개수(listDistrictFolders) →
  *              폴더 하나의 저장 파일 목록(listFolderProjects) → 항목을 골라 읽기 (loadSavedProject)
@@ -131,6 +131,22 @@
     if (a.major !== b.major) return b.major - a.major;
     if (a.minor !== b.minor) return b.minor - a.minor;
     return (Number(b.updated) || 0) - (Number(a.updated) || 0);
+  });
+
+  // 저장 파일 목록 정렬: 주소 라벨 가나다순 → 구 폴더명 → 저장 날짜 오름차순 → 버전 오름차순(v1 → v1.1)
+  const sortSavedItemsByName = (items) => (Array.isArray(items) ? items.slice() : []).sort((a, b) => {
+    const ka = String((a && (a.addressLabel || a.slug || a.fileName || a.name)) || '');
+    const kb = String((b && (b.addressLabel || b.slug || b.fileName || b.name)) || '');
+    const c = ka.localeCompare(kb, 'ko', { numeric: true });
+    if (c !== 0) return c;
+    const da = String((a && a.district) || ''), db = String((b && b.district) || '');
+    if (da !== db) return da.localeCompare(db, 'ko');
+    const ta = String((a && a.date) || ''), tb = String((b && b.date) || '');
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    if ((Number(a && a.major) || 0) !== (Number(b && b.major) || 0)) return (Number(a && a.major) || 0) - (Number(b && b.major) || 0);
+    if ((Number(a && a.minor) || 0) !== (Number(b && b.minor) || 0)) return (Number(a && a.minor) || 0) - (Number(b && b.minor) || 0);
+    const fa = String((a && a.fileName) || ''), fb = String((b && b.fileName) || '');
+    return fa < fb ? -1 : (fa > fb ? 1 : 0);
   });
 
   // 목록에 보여 줄 주소 라벨(슬러그의 _ → 공백) · 저장 날짜 라벨(YYMMDD → YYYY-MM-DD)
@@ -477,7 +493,7 @@
       fileUrl: driveFileUrl(e.id), source: 'version'
     });
 
-    // 루트 아래 모든 구 폴더(_백업 제외)의 저장 JSON 파일 목록 — 최신 날짜·가장 높은 버전 우선
+    // 루트 아래 모든 구 폴더(_백업 제외)의 저장 JSON 파일 목록 — 주소 가나다순(같은 주소는 날짜·버전 오름차순)
     const listSavedProjects = async () => {
       const records = await listDistrictFolderRecords();
       const items = [];
@@ -486,13 +502,8 @@
           items.push(savedItemFrom(e, rec.folder, rec.name));
         });
       });
-      items.sort((a, b) => {
-        if (a.date !== b.date) return a.date < b.date ? 1 : -1;
-        if (a.major !== b.major) return b.major - a.major;
-        if (a.minor !== b.minor) return b.minor - a.minor;
-        return (Number(b.updated) || 0) - (Number(a.updated) || 0);
-      });
-      return { ok: true, action: 'list', items: items, count: items.length };
+      const sorted = sortSavedItemsByName(items);
+      return { ok: true, action: 'list', items: sorted, count: sorted.length };
     };
 
     // 루트 아래 구 폴더 목록 — 폴더명 가나다순, 폴더별 저장 파일 개수·최근 저장 정보 포함
@@ -518,7 +529,7 @@
       return { ok: true, action: 'folders', folders: folders, count: folders.length, totalFiles: totalFiles };
     };
 
-    // 폴더 하나의 저장 파일 목록 — 최신 날짜·가장 높은 버전 우선.
+    // 폴더 하나의 저장 파일 목록 — 주소 가나다순(같은 주소는 날짜·버전 오름차순).
     // ref: 폴더 ID 문자열 또는 { folderId, district } (구 이름이 없으면 루트 폴더 목록에서 이름을 찾는다)
     const listFolderProjects = async (ref) => {
       const r = (typeof ref === 'string') ? { folderId: ref } : (ref || {});
@@ -537,7 +548,7 @@
         }
       }
       const list = await listVersionFiles(folderId);
-      const items = list.map((e) => savedItemFrom(e, folderMeta, district));
+      const items = sortSavedItemsByName(list.map((e) => savedItemFrom(e, folderMeta, district)));
       return {
         ok: true, action: 'folder',
         folder: { id: folderId, folderId: folderId, name: district, district: district, count: items.length },
@@ -714,7 +725,7 @@
   const api = {
     CFG, SEOUL_GU,
     districtOf, cleanDistrictParam, isDistrictFolderName, sanitizeSlug, slugOfData, slugOfAddress,
-    dateStamp, versionFileName, parseVersionFile, sortVersionFiles, nextVersion,
+    dateStamp, versionFileName, parseVersionFile, sortVersionFiles, sortSavedItemsByName, nextVersion,
     slugToAddressLabel, versionDateLabel, filterSavedProjects,
     decodeJwtPayload, parseIdTokenEmail, fetchUserEmail, hasDriveScope, checkAccount,
     escapeQueryValue, apiUrl, driveFileUrl, driveFolderUrl, createApi

@@ -236,6 +236,20 @@ check('checkAccount sub.fastfive.co.kr 차단', drive.checkAccount('kim@sub.fast
 check('checkAccount @fastfive.co.kr.evil.com 차단', drive.checkAccount('kim@fastfive.co.kr.evil.com').ok === false);
 check('checkAccount 빈 이메일 차단', drive.checkAccount('').ok === false && drive.checkAccount('fastfive.co.kr').ok === false);
 
+// sortSavedItemsByName — 주소 가나다순 → 날짜·버전 오름차순
+{
+  const arr = [
+    { addressLabel: '서울시 송파구 석촌동 286-1', district: '송파구', date: '261223', major: 1, minor: 1, fileName: 'b_v1.1.json' },
+    { addressLabel: '서울시 강남구 역삼동 1', district: '강남구', date: '261226', major: 2, minor: 0, fileName: 'a.json' },
+    { addressLabel: '서울시 송파구 가락동 100', district: '송파구', date: '261224', major: 1, minor: 0, fileName: 'g.json' },
+    { addressLabel: '서울시 송파구 석촌동 286-1', district: '송파구', date: '261223', major: 1, minor: 0, fileName: 'c.json' }
+  ];
+  const sorted = drive.sortSavedItemsByName(arr);
+  check('sortSavedItemsByName 주소 가나다 → 같은 주소는 날짜·버전 오름차순',
+    sorted.map((x) => x.fileName).join(',') === 'a.json,g.json,c.json,b_v1.1.json',
+    sorted.map((x) => x.fileName).join(','));
+}
+
 // hasDriveScope — 부여된 스코프에 Drive 범위가 있는지
 check('hasDriveScope drive 포함 → true', drive.hasDriveScope('https://www.googleapis.com/auth/drive openid email') === true);
 check('hasDriveScope drive.file 만 있음 → false', drive.hasDriveScope('https://www.googleapis.com/auth/drive.file openid email') === false, drive.hasDriveScope('https://www.googleapis.com/auth/drive.file openid email'));
@@ -454,12 +468,12 @@ check('versionDateLabel 형식 외 값은 그대로', drive.versionDateLabel('')
   const listed = await api.listSavedProjects();
   const names = listed.items.map((e) => e.district + '/' + e.fileName);
   check('listSavedProjects: 버전 파일만·_백업 제외', listed.ok === true && listed.action === 'list' && listed.count === 4 && listed.items.length === 4, names.join(', '));
-  check('listSavedProjects: 최신 날짜·버전 순 정렬',
+  check('listSavedProjects: 주소 가나다순 정렬(같은 주소는 v1 → v1.1)',
     names.join(',') === [
       '강남구/서울시_강남구_역삼동_831-36_261226_v2.json',
       '송파구/서울시_송파구_가락동_100_261224_v1.json',
-      '송파구/서울시_송파구_석촌동_286-1_261223_v1.1.json',
-      '송파구/서울시_송파구_석촌동_286-1_261223_v1.json'
+      '송파구/서울시_송파구_석촌동_286-1_261223_v1.json',
+      '송파구/서울시_송파구_석촌동_286-1_261223_v1.1.json'
     ].join(','), names.join(','));
   const top = listed.items[0];
   check('listSavedProjects 행 필드: 구·주소라벨·날짜·버전·파일명·파일ID·URL',
@@ -602,13 +616,13 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   mock.resetCalls();
   const songpaRes = await api.listFolderProjects({ folderId: songpa, district: '송파구' });
   const songpaNames = songpaRes.items.map((e) => e.fileName);
-  check('listFolderProjects: 그 폴더의 버전 파일만·최신 날짜·버전 순',
+  check('listFolderProjects: 그 폴더의 버전 파일만·주소 가나다순 정렬(같은 주소는 v1 → v1.1)',
     songpaRes.ok === true && songpaRes.action === 'folder' && songpaRes.count === 3 &&
     songpaRes.folder.id === songpa && songpaRes.folder.name === '송파구' && songpaRes.folder.count === 3 &&
     songpaNames.join(',') === [
       '서울시_송파구_가락동_100_261224_v1.json',
-      '서울시_송파구_석촌동_286-1_261223_v1.1.json',
-      '서울시_송파구_석촌동_286-1_261223_v1.json'
+      '서울시_송파구_석촌동_286-1_261223_v1.json',
+      '서울시_송파구_석촌동_286-1_261223_v1.1.json'
     ].join(','), songpaNames.join(','));
   check('listFolderProjects: 파일 행 필드(구·폴더 ID·주소라벨·날짜·버전·URL)',
     songpaRes.items[0].district === '송파구' && songpaRes.items[0].folderName === '송파구' &&
