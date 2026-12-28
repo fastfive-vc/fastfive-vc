@@ -1340,6 +1340,19 @@
         selectDashPart(DASH_PARTS[i].key);
       };
       const dashPartLabel = dashPart === 'all' ? '전체' : (dashPartIdx >= 0 ? `${dashPartIdx + 1} / ${DASH_PARTS.length}` : '');
+      // 상단 헤더 높이를 재서 '파트별 입력' 고정 바가 헤더에 가리지 않게 top 을 맞춘다(좁은 화면에서 헤더가 두 줄로 늘어남)
+      const headerBarRef = useRef(null);
+      const [headerBarH, setHeaderBarH] = useState(71);
+      useEffect(() => {
+        const el = headerBarRef.current;
+        if (!el) return undefined;
+        const measure = () => { const h = el.getBoundingClientRect().height; if (h > 0) setHeaderBarH(Math.round(h)); };
+        measure();
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(measure); ro.observe(el); }
+        window.addEventListener('resize', measure);
+        return () => { window.removeEventListener('resize', measure); if (ro) ro.disconnect(); };
+      }, [viewMode]);
 
       const [coverLogoSrc, setCoverLogoSrc] = useState(() => {
         try { return localStorage.getItem('fastfive_cover_logo_cmyk_gr') || DEFAULT_LOGO_PATH; } 
@@ -4612,7 +4625,7 @@
         <div className="min-h-screen font-sans">
           <input type="file" accept="image/*" ref={logoInputRef} style={{ display: 'none' }} onChange={handleLogoUpload} />
           
-          <div className="bg-white border-b border-slate-200 sticky top-0 z-50 print:hidden shadow-sm">
+          <div ref={headerBarRef} className="bg-white border-b border-slate-200 sticky top-0 z-50 print:hidden shadow-sm">
             <div className="max-w-7xl mx-auto px-6 py-3.5 flex flex-col xl:flex-row justify-between items-center gap-4">
               <div className="flex items-center gap-4">
                 <div className="flex items-center gap-2">
@@ -4687,8 +4700,8 @@
           {viewMode === 'dashboard' && (
             <div className="p-4 md:p-8 max-w-7xl mx-auto space-y-6">
 
-              {/* 파트별 입력 내비게이션 — 스크롤해도 상단 고정 */}
-              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sticky top-[71px] z-40">
+              {/* 파트별 입력 내비게이션 — 스크롤해도 상단 고정(헤더 실제 높이만큼 아래에 붙는다) */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sticky z-40" style={{ top: headerBarH }}>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-extrabold text-slate-900 mr-1">파트별 입력</span>
                   {DASH_PARTS.map((p) => (
