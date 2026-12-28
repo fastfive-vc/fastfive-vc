@@ -1154,6 +1154,7 @@
   const normalizeManagedProperty = (p) => {
     if (!p || typeof p !== 'object' || Array.isArray(p)) return p;
     const copy = Object.assign({}, p);
+    if (copy.workMode === '작업중') copy.workMode = '상담중'; // 작업모드 이름 변경 전 데이터 보정
     const cats = normalizeImageCategories(p.imageCategories, p.images);
     copy.imageCategories = cats;
     copy.images = normalizeManagedImages(p.images, cats);

@@ -31,8 +31,9 @@
   const ACTIVITY_TYPE_KEYS = ACTIVITY_TYPES.map((t) => t.key);
 
   // 우리가 관리하는 물건의 작업모드 — 진행 단계
+  // key·표시 이름: '작업중' → '상담중' 으로 변경. 예전에 저장된 '작업중' 값은 normalizeWorkMode 로 보정한다.
   const WORK_MODES = [
-    { key: '작업중', short: '작업', color: '#2563EB', badge: 'bg-blue-50 text-blue-700 border-blue-200' },
+    { key: '상담중', short: '상담', color: '#2563EB', badge: 'bg-blue-50 text-blue-700 border-blue-200' },
     { key: '설계중', short: '설계', color: '#7C3AED', badge: 'bg-violet-50 text-violet-700 border-violet-200' },
     { key: '건축중', short: '건축', color: '#D97706', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
     { key: '보류', short: '보류', color: '#64748B', badge: 'bg-slate-100 text-slate-600 border-slate-200' },
@@ -40,7 +41,13 @@
     { key: '입점완료', short: '입점', color: '#10543D', badge: 'bg-fastfive-main text-white border-fastfive-main' }
   ];
   const WORK_MODE_KEYS = WORK_MODES.map((m) => m.key);
-  const workModeMeta = (mode) => WORK_MODES.find((m) => m.key === mode) || WORK_MODES[0];
+  // 이름 변경 전에 저장된 물건 보정: '작업중' → '상담중'
+  const normalizeWorkMode = (mode) => {
+    const v = toStr(mode).trim();
+    if (v === '작업중') return '상담중';
+    return v;
+  };
+  const workModeMeta = (mode) => WORK_MODES.find((m) => m.key === normalizeWorkMode(mode)) || WORK_MODES[0];
 
   // 등급 (PBF Admin 과 같은 구분: A·B·C·N·FF·D, 미지정 허용)
   const GRADES = ['A', 'B', 'C', 'N', 'FF', 'D'];
@@ -55,7 +62,7 @@
   const validateManagedInput = (input) => {
     const name = toStr(input && input.name).trim();
     if (!name) return { ok: false, message: '물건명을 입력해 주세요.' };
-    const mode = toStr(input && input.workMode).trim();
+    const mode = normalizeWorkMode(input && input.workMode);
     if (mode && WORK_MODE_KEYS.indexOf(mode) < 0) return { ok: false, message: '작업모드가 올바르지 않습니다.' };
     const grade = toStr(input && input.grade).trim();
     if (grade && GRADES.indexOf(grade) < 0) return { ok: false, message: '등급이 올바르지 않습니다.' };
@@ -544,6 +551,7 @@
     WORK_MODES: WORK_MODES,
     WORK_MODE_KEYS: WORK_MODE_KEYS,
     workModeMeta: workModeMeta,
+    normalizeWorkMode: normalizeWorkMode,
     GRADES: GRADES,
     GRADE_COLORS: GRADE_COLORS,
     GRADE_BADGES: GRADE_BADGES,

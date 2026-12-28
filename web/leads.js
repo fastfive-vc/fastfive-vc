@@ -1046,6 +1046,14 @@
     return (act && detailProposalFile(act)) ? act.proposalFile : null;
   };
 
+  // 제안서가 나간 물건 — 연결된 제안서 파일이 있거나 활동에 제안서 기록(발송)이 있으면 true
+  const managedProposalSent = (m) => {
+    if (!m) return false;
+    if (m.proposalFile && m.proposalFile.fileId) return true;
+    const sum = m.buildingKey ? state.activitiesByKey.get(m.buildingKey) : null;
+    return !!(sum && sum.proposalCount > 0);
+  };
+
   const managedMapItem = (m) => {
     if (!m) return null;
     const b = managedToBuilding(m);
@@ -1053,7 +1061,7 @@
     return {
       key: b.key, name: m.name || b.name || '', address: b.address || '',
       road: b.road, jibun: b.jibun, district: b.district,
-      lat: m.lat, lng: m.lng, mapLabel: wm.short, mapColor: wm.color, _managedId: m.id || ''
+      lat: m.lat, lng: m.lng, mapLabel: wm.short, mapColor: wm.color, mapProposal: managedProposalSent(m), _managedId: m.id || ''
     };
   };
   const managedMapItems = (list) => {
@@ -1180,6 +1188,7 @@
       items.push({ key: w.key, label: w.key, color: w.color, active: !state.managed.ffOnly && state.managed.workMode === w.key, clickable: true });
     });
     items.push({ key: 'FF', label: 'FF지점', color: FF_BRANCH_COLOR, active: !!state.managed.ffOnly, clickable: true });
+    items.push({ key: 'PROPOSAL', label: '제안 배지 = 제안서 발송', color: '#10543D', clickable: false });
     return items;
   };
 
@@ -1216,6 +1225,9 @@
     const proposalBadge = pf
       ? '<span data-testid="managed-proposal-badge" class="px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[10px] font-extrabold">제안서</span>'
       : '';
+    const proposalSentBadge = (act && act.proposalCount > 0)
+      ? '<span data-testid="managed-proposal-sent" class="px-1.5 py-0.5 rounded bg-fastfive-main/10 text-fastfive-main border border-fastfive-main/30 text-[10px] font-extrabold">제안서 발송</span>'
+      : '';
     const actBadge = act && act.count ? '<span class="px-1.5 py-0.5 rounded bg-fastfive-bg text-fastfive-main text-[10px] font-extrabold">활동 ' + act.count + '</span>' : '';
     const proposalBtn = pf
       ? '<button type="button" data-action="open-managed-proposal" data-id="' + esc(m.id || '') + '" data-testid="managed-proposal-btn" class="px-2.5 py-1.5 bg-fastfive-main text-white text-[11px] font-bold rounded-lg hover:bg-fastfive-dark whitespace-nowrap">사업성검토</button>'
@@ -1226,7 +1238,7 @@
         '<div class="min-w-0 flex-1 space-y-1">' +
           '<div class="flex flex-wrap items-center gap-1.5">' +
             '<span class="text-[14px] font-extrabold text-slate-900 break-all" data-testid="managed-name">' + esc(m.name || '(물건명 없음)') + '</span>' +
-            gradeBadge + modeBadge + proposalBadge + actBadge +
+            gradeBadge + modeBadge + proposalBadge + proposalSentBadge + actBadge +
           '</div>' +
           '<div class="text-[11.5px] text-slate-600 break-words line-clamp-2">' + esc(b.name || '') + (b.name && b.address ? ' · ' : '') + esc(b.address || '') + '</div>' +
           '<div class="text-[10.5px] text-slate-400 flex flex-wrap gap-x-2">' +
@@ -1910,7 +1922,7 @@
       building: base,
       name: m ? (m.name || '') : '',
       grade: m ? (m.grade || '') : '',
-      workMode: m ? (m.workMode || '작업중') : '작업중',
+      workMode: m ? (Core.normalizeWorkMode(m.workMode) || '상담중') : '상담중',
       manager: m ? (m.manager || '') : '',
       note: m ? (m.note || '') : '',
       proposalFile: (m && m.proposalFile) ? Object.assign({}, m.proposalFile) : null,
@@ -2128,7 +2140,7 @@
         district: f.district || b.district || '',
         dong: f.dong || b.dong || '',
         grade: f.grade || '',
-        workMode: f.workMode || '작업중',
+        workMode: Core.normalizeWorkMode(f.workMode) || '상담중',
         manager: String(f.manager || '').trim(),
         note: String(f.note || '').trim(),
         snapshot: {

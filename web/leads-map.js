@@ -52,11 +52,17 @@
       const color = (b && b.mapColor) || COLORS.default;
       const w = Math.max(34, label.length * 12 + 18);
       const h = 24;
-      const html = '<div data-map-marker="1" data-marker-kind="managed" data-marker-label="' + esc(label) + '" ' +
-        'style="display:flex;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
+      // 제안서가 나간 물건(활동 제안서/연결 제안서)은 마커 위에 '제안' 배지를 붙여 추가로 표시한다
+      const propBadge = (b && b.mapProposal)
+        ? '<span data-marker-proposal="1" style="position:absolute;top:-10px;right:-10px;display:inline-block;background:' + COLORS.proposal +
+          ';color:#ffffff;font-size:8.5px;font-weight:800;line-height:1.35;padding:1px 4px;border-radius:9999px;border:1.5px solid #ffffff;' +
+          'box-shadow:0 1px 3px rgba(15,23,42,.35);white-space:nowrap">제안</span>'
+        : '';
+      const html = '<div data-map-marker="1" data-marker-kind="managed" data-marker-label="' + esc(label) + '" data-marker-proposal="' + ((b && b.mapProposal) ? '1' : '0') + '" ' +
+        'style="position:relative;display:flex;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
         'border-radius:9999px;background:' + esc(color) + ';color:#fff;font-size:10.5px;font-weight:800;letter-spacing:-0.02em;' +
         'border:' + (selected ? 3 : 2) + 'px solid ' + (selected ? COLORS.selected : '#ffffff') + ';' +
-        'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer">' + esc(label) + '</div>';
+        'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer">' + esc(label) + propBadge + '</div>';
       return { content: html, size: new maps.Size(w, h), anchor: new maps.Point(w / 2, h / 2) };
     }
     const size = selected ? 24 : 18;
@@ -140,7 +146,7 @@
       return state.badges[key] || null;
     };
 
-    const markerSig = (b, kind, selected) => kind + '|' + (selected ? '1' : '0') + '|' + String((b && b.mapLabel) || '') + '|' + String((b && b.mapColor) || '');
+    const markerSig = (b, kind, selected) => kind + '|' + (selected ? '1' : '0') + '|' + String((b && b.mapLabel) || '') + '|' + String((b && b.mapColor) || '') + '|' + ((b && b.mapProposal) ? '1' : '0');
 
     const syncMarkers = () => {
       if (!state.map) return;
@@ -180,7 +186,7 @@
             rec.sig = sig;
           }
         }
-        const z = selected ? 100 : (kind === 'proposal' ? 30 : (kind === 'branch' ? 22 : (b.mapLabel ? 25 : (kind === 'activity' ? 20 : 10))));
+        const z = selected ? 100 : (kind === 'proposal' ? 30 : (kind === 'branch' ? 22 : (b.mapLabel ? ((b && b.mapProposal) ? 28 : 25) : (kind === 'activity' ? 20 : 10))));
         if (typeof rec.marker.setZIndex === 'function') rec.marker.setZIndex(z);
       });
       state.markers.forEach((rec, key) => {

@@ -903,7 +903,7 @@ check('filterSavedProjects 여러 낱말 모두 일치',
     createdBy: 'kim@fastfive.co.kr', updatedBy: 'kim@fastfive.co.kr'
   };
   const s1 = await api.saveManagedProperty(rec);
-  check('물건 등록 저장', s1.count === 1 && !!s1.record.id && s1.data.properties[0].name === '강남4호점' && s1.data.properties[0].workMode === '작업중', JSON.stringify(s1.record).slice(0, 120));
+  check('물건 등록 저장(+구 이름 작업중→상담중 정규화)', s1.count === 1 && !!s1.record.id && s1.data.properties[0].name === '강남4호점' && s1.data.properties[0].workMode === '상담중', JSON.stringify(s1.record).slice(0, 120));
   const id1 = s1.record.id;
 
   const s2 = await api.saveManagedProperty({ buildingKey: '102413230', name: '강남4호점', grade: 'B', workMode: '입점완료', updatedBy: 'kim@fastfive.co.kr',

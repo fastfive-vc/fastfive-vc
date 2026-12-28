@@ -315,8 +315,9 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
 
 // ── 7. 우리 물건 관리(등급·작업모드·주소 지오코딩 검색어) ──
 {
-  check('작업모드 6종 순서', core.WORK_MODES.map((w) => w.key).join(',') === '작업중,설계중,건축중,보류,건축완료,입점완료', core.WORK_MODES.map((w) => w.key).join(','));
-  check('작업모드 short·color', core.workModeMeta('설계중').short === '설계' && core.workModeMeta('입점완료').short === '입점' && core.workModeMeta('없는모드').key === '작업중');
+  check('작업모드 6종 순서(상담중 포함)', core.WORK_MODES.map((w) => w.key).join(',') === '상담중,설계중,건축중,보류,건축완료,입점완료', core.WORK_MODES.map((w) => w.key).join(','));
+  check('작업모드 옛 이름 보정: 작업중→상담중', core.normalizeWorkMode('작업중') === '상담중' && core.workModeMeta('작업중').key === '상담중' && core.workModeMeta('작업중').short === '상담' && core.normalizeWorkMode('설계중') === '설계중');
+  check('작업모드 short·color', core.workModeMeta('설계중').short === '설계' && core.workModeMeta('입점완료').short === '입점' && core.workModeMeta('없는모드').key === '상담중');
   check('등급 목록 A·B·C·N·FF·D', core.GRADES.join(',') === 'A,B,C,N,FF,D');
   check('등급 색·배지', core.gradeColor('A') === '#EF4444' && core.gradeColor('FF') === '#2563EB' && core.GRADE_BADGES.FF.indexOf('blue') >= 0);
   check('물건 입력 검증: 물건명 필수', core.validateManagedInput({ name: '' }).ok === false && core.validateManagedInput({ name: '  ' }).message === '물건명을 입력해 주세요.');
