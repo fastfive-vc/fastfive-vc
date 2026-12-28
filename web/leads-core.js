@@ -622,6 +622,9 @@
 
   // 주소 지오코딩용 검색어 — 도로명주소가 있으면 도로명(road), 없으면 지번(parcel).
   // 끝의 ' (동)' 표기와 '번지' 접미사는 제거해 지오코더가 알아듣기 쉬운 형태로 만든다.
+  // 관리 물건은 도로명 칸(address)에 지번주소가 들어 있는 경우가 있어(예: '서울시 강남구 논현동 78-6')
+  // 주소 글자 모양으로 유형을 정한다 — '~로/길/대로 + 번호'가 없으면 지번(parcel).
+  const isRoadAddressText = (q) => /(?:로|길|대로)\s*\d/.test(toStr(q));
   const geocodeQueryFor = (building) => {
     const b = building || {};
     const useRoad = !!(b.road && toStr(b.road).trim());
@@ -629,7 +632,7 @@
     let query = clean(useRoad ? b.road : (b.jibun || b.address || ''));
     if (!query) query = clean(b.address || '');
     if (!query) return null;
-    return { query: query, type: useRoad ? 'road' : 'parcel' };
+    return { query: query, type: isRoadAddressText(query) ? 'road' : 'parcel' };
   };
 
   // FF지점 주소 정규화 — 괄호(층·빌딩명) 제거, '서울특별시특별시'·'서울특별시시'·'서울 구' 오타 보정,

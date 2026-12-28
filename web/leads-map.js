@@ -86,6 +86,7 @@
       countParts: null,
       badges: null,
       legend: [],
+      ffToggle: null,
       selected: null,
       geo: { kind: 'ok', text: '' },
       markers: new Map(),
@@ -132,6 +133,11 @@
     overlay = document.createElement('div');
     overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:10;';
     overlay.addEventListener('click', (ev) => {
+      const ffBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-ff-toggle]') : null;
+      if (ffBtn) {
+        if (typeof opts.onFfToggle === 'function') opts.onFfToggle();
+        return;
+      }
       const btn = ev.target && ev.target.closest ? ev.target.closest('[data-map-legend-chip]') : null;
       if (!btn) return;
       const key = btn.getAttribute('data-map-legend-chip');
@@ -217,21 +223,32 @@
 
       // 범례·카테고리 칩 (왼쪽 위) — clickable 이면 클릭해 필터
       const legend = Array.isArray(state.legend) ? state.legend : [];
-      if (legend.length) {
-        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' +
-          legend.map((it) => {
-            const active = !!it.active;
-            const clickable = !!it.clickable;
-            const cls = 'inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-bold shadow-sm ' +
-              (active ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white/95 text-slate-700 border-slate-200 hover:bg-slate-50');
-            const dot = '<span style="width:8px;height:8px;border-radius:9999px;background:' + esc(it.color || COLORS.default) + ';display:inline-block;border:1px solid ' + (active ? 'rgba(255,255,255,.8)' : 'transparent') + '"></span>';
-            const label = esc(it.label || it.key || '');
-            if (clickable) {
-              return '<button type="button" data-map-legend-chip="' + esc(it.key || '') + '" data-active="' + (active ? 'true' : 'false') + '" class="' + cls + '" style="pointer-events:auto;cursor:pointer">' + dot + label + '</button>';
-            }
-            return '<span class="' + cls + '">' + dot + label + '</span>';
-          }).join('') +
-          '</div>';
+      const ffToggle = state.ffToggle;
+      if (legend.length || ffToggle) {
+        const legendHtml = legend.map((it) => {
+          const active = !!it.active;
+          const clickable = !!it.clickable;
+          const cls = 'inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-bold shadow-sm ' +
+            (active ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white/95 text-slate-700 border-slate-200 hover:bg-slate-50');
+          const dot = '<span style="width:8px;height:8px;border-radius:9999px;background:' + esc(it.color || COLORS.default) + ';display:inline-block;border:1px solid ' + (active ? 'rgba(255,255,255,.8)' : 'transparent') + '"></span>';
+          const label = esc(it.label || it.key || '');
+          if (clickable) {
+            return '<button type="button" data-map-legend-chip="' + esc(it.key || '') + '" data-active="' + (active ? 'true' : 'false') + '" class="' + cls + '" style="pointer-events:auto;cursor:pointer">' + dot + label + '</button>';
+          }
+          return '<span class="' + cls + '">' + dot + label + '</span>';
+        }).join('');
+        // FF지점 지도 표시 on/off 스위치 (범례 오른쪽 끝) — FF지점 마커만 따로 켜고 끈다
+        const ffOn = !!(ffToggle && ffToggle.on);
+        const ffHtml = ffToggle
+          ? '<button type="button" data-map-ff-toggle="1" data-active="' + (ffOn ? 'true' : 'false') + '" title="FF지점 지도 표시 켜기/끄기" ' +
+            'class="inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-extrabold shadow-sm ' +
+            (ffOn ? 'bg-white text-rose-600 border-rose-300 hover:bg-rose-50' : 'bg-white/90 text-slate-400 border-slate-200 hover:bg-slate-50') + '" ' +
+            'style="pointer-events:auto;cursor:pointer">' +
+            '<span style="width:18px;height:10px;border-radius:9999px;background:' + (ffOn ? COLORS.branch : '#CBD5E1') + ';display:inline-flex;align-items:center;padding:1px;box-sizing:border-box">' +
+            '<span style="width:8px;height:8px;border-radius:9999px;background:#fff;display:inline-block;margin-left:' + (ffOn ? '8px' : '0') + '"></span></span>' +
+            'FF지점 ' + (ffOn ? 'ON' : 'OFF') + '</button>'
+          : '';
+        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' + legendHtml + ffHtml + '</div>';
       }
 
       // 하단: 선택 정보 + 변환 상태 + 건수
@@ -280,6 +297,10 @@
       },
       setLegend(items) {
         state.legend = Array.isArray(items) ? items : [];
+        renderOverlay();
+      },
+      setFfToggle(info) {
+        state.ffToggle = info ? { on: !!info.on } : null;
         renderOverlay();
       },
       setGeoStatus(info) {

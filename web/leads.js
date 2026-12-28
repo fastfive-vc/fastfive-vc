@@ -127,7 +127,9 @@
       query: '', district: 'ALL', grade: '', workMode: '', sort: 'updatedDesc',
       scope: 'mine', // 'mine' 내 물건 | 'all' 전체 (로그인 이메일 기준)
       imageUrls: {}, imagePending: {}, imageFailed: {}, lastKey: '',
-      selectedId: '', selectedBranchId: '', mapSig: '', ffOnly: false
+      selectedId: '', selectedBranchId: '', mapSig: '', ffOnly: false,
+      // FF지점 지도 표시 on/off (기본 표시) — 범례 옆 스위치로 켜고 끈다
+      ffHidden: (() => { try { return localStorage.getItem('fastfive_ff_hidden') === '1'; } catch (e) { return false; } })()
     },
     activityLog: { type: 'all' }, // 활동로그 탭의 유형 필터: all | call | meeting | proposal | note
     ff: {
@@ -209,27 +211,58 @@
     document.head.appendChild(script);
   });
 
-  const geocodeVworld = (input) => {
-    const type = input && input.type === 'parcel' ? 'parcel' : 'road';
+  // VWorld getcoord 주소 변형 — '서울시'/'서울'로 시작하거나 시·도 접두어가 없으면 '서울특별시' 형태도 시도한다.
+  const vworldAddressVariants = (query) => {
+    const q = String(query || '').trim();
+    if (!q) return [];
+    const out = [q];
+    let alt = '';
+    if (/^서울시\s/.test(q)) alt = q.replace(/^서울시\s/, '서울특별시 ');
+    else if (/^서울\s/.test(q)) alt = q.replace(/^서울\s/, '서울특별시 ');
+    else if (!/(특별시|광역시|도)\s/.test(q)) alt = '서울특별시 ' + q;
+    if (alt && out.indexOf(alt) < 0) out.push(alt);
+    return out;
+  };
+  const vworldGetCoord = (type, address) => {
     const url = 'https://api.vworld.kr/req/address?service=address&request=getcoord&version=2.0&crs=epsg:4326&type=' + type +
-      '&address=' + encodeURIComponent(input.query) + '&key=' + encodeURIComponent(VWORLD_KEY) + '&format=json';
+      '&address=' + encodeURIComponent(address) + '&key=' + encodeURIComponent(VWORLD_KEY) + '&format=json';
     return jsonpRequest(url, 8000).then((data) => {
       const resp = data && data.response;
       if (resp && (resp.status === 'OK' || resp.status === 'ok') && resp.result && resp.result.point) {
         const lat = Number(resp.result.point.y), lng = Number(resp.result.point.x);
-        if (isFinite(lat) && isFinite(lng)) return { lat: lat, lng: lng };
+        if (isFinite(lat) && isFinite(lng) && lat && lng) return { lat: lat, lng: lng };
       }
-      const code = (resp && resp.error && resp.error.code) ? String(resp.error.code) : '';
-      throw { code: code === 'NOT_FOUND' ? 'NO_RESULT' : 'GEO_ERROR' };
+      // 응답은 왔지만 못 찾음 — 주소/유형 문제이므로 다음 유형·변형을 시도한다 (네트워크 오류와 구분)
+      throw { code: 'NO_RESULT' };
     });
+  };
+  // 주소 유형(도로명/지번)을 바꿔가며, 필요하면 '서울특별시' 접두어 변형까지 시도한다.
+  // (관리 물건의 주소 칸에 지번주소가 들어 있으면 도로명 유형으로는 못 찾는다)
+  const geocodeVworld = async (input) => {
+    const query = String((input && input.query) || '').trim();
+    if (!query) throw { code: 'NO_RESULT' };
+    const primary = (input && input.type === 'parcel') ? 'parcel' : 'road';
+    const secondary = primary === 'road' ? 'parcel' : 'road';
+    const variants = vworldAddressVariants(query);
+    for (let vi = 0; vi < variants.length; vi += 1) {
+      const text = variants[vi];
+      const types = [primary, secondary];
+      for (let ti = 0; ti < types.length; ti += 1) {
+        try {
+          return await vworldGetCoord(types[ti], text);
+        } catch (e) {
+          if (!e || e.code !== 'NO_RESULT') throw { code: 'GEO_ERROR' }; // 네트워크/타임아웃 — 더 시도하지 않는다
+        }
+      }
+    }
+    throw { code: 'NO_RESULT' };
   };
 
   const geocodeOne = async (input) => {
     if (!input || !input.query) throw { code: 'NO_RESULT' };
-    let firstErr = null;
-    try { return await geocodeNaver(input.query); } catch (e) { firstErr = e || {}; }
+    try { return await geocodeNaver(input.query); } catch (e) { /* 네이버 지오코딩 실패·미지원 → VWorld 로 */ }
     try { return await geocodeVworld(input); } catch (e) {
-      if (firstErr && firstErr.code === 'NO_RESULT' && e && e.code === 'NO_RESULT') throw { code: 'NO_RESULT' };
+      if (e && e.code === 'NO_RESULT') throw { code: 'NO_RESULT' };
       throw { code: 'GEO_ERROR' };
     }
   };
@@ -321,20 +354,45 @@
     return !!mail && mail === e;
   };
 
+  // 지오코딩으로 찾은 좌표를 물건목록.json 에도 남긴다 — 다른 기기·브라우저에서도 지도에 바로 표시되게.
+  // 여러 건이 한꺼번에 풀리므로 잠시 모아 한 번에 저장한다(실패는 조용히 무시 — 다음에 다시 지오코딩).
+  let managedCoordSaveTimer = null;
+  const pendingCoordSaves = new Set();
+  const queueManagedCoordSave = (items) => {
+    if (!state.auth || !Array.isArray(items) || !items.length) return;
+    items.forEach((m) => { if (m) pendingCoordSaves.add(m.id || m.buildingKey); });
+    if (managedCoordSaveTimer) return;
+    managedCoordSaveTimer = setTimeout(() => {
+      managedCoordSaveTimer = null;
+      if (!state.auth) { pendingCoordSaves.clear(); return; }
+      const keys = Array.from(pendingCoordSaves); pendingCoordSaves.clear();
+      if (!keys.length) return;
+      const recs = state.managed.items.filter((m) => m && keys.indexOf(m.id || m.buildingKey) >= 0 && m.lat != null && m.lng != null);
+      if (!recs.length) return;
+      Promise.resolve().then(() => driveApi().saveManagedProperties(recs.map((m) => Object.assign({}, m)))).catch(() => {});
+    }, 1200);
+  };
+
   const applyResolvedCoords = (qkey, coords) => {
     let changed = false;
     const matches = (b) => { const inp = Core.geocodeQueryFor(b); return !!(inp && inp.query === qkey); };
     state.pageItems.forEach((b) => { if (matches(b)) { b.lat = coords.lat; b.lng = coords.lng; changed = true; } });
+    const newlyLocated = [];
     state.managed.items.forEach((m) => {
       const b = managedToBuilding(m);
-      if (matches(b)) { m.lat = coords.lat; m.lng = coords.lng; changed = true; }
+      if (matches(b)) {
+        if (m.lat == null || m.lng == null) newlyLocated.push(m);
+        m.lat = coords.lat; m.lng = coords.lng; changed = true;
+      }
     });
     if (state.detail.building && matches(state.detail.building)) { state.detail.building.lat = coords.lat; state.detail.building.lng = coords.lng; }
     if (changed && state.tab === 'search' && state.mapApi) {
       state.mapApi.setBuildings(state.pageItems, { totalMatched: state.lastResultTotal || state.pageItems.length });
     } else if (changed && state.tab !== 'search' && state.mapApi) {
-      state.mapApi.setBuildings(managedMapItems(state.managed.items), { totalMatched: state.managed.items.length, entityLabel: '물건' });
+      // 좌표가 풀린 물건·FF지점 표시·건수까지 지도 상태를 다시 맞춘다
+      syncManagedMap();
     }
+    if (newlyLocated.length) queueManagedCoordSave(newlyLocated);
   };
 
   const renderGeoStatus = () => {
@@ -951,6 +1009,7 @@
     if (state.mapApi && state.tab === 'search') {
       pageInfo.items.forEach((b) => applyCachedCoordsTo(b));
       state.mapApi.setLegend([{ label: '제안서 발송', color: '#10543D' }, { label: '활동 있음', color: '#2563EB' }, { label: '일반', color: '#1B8C66' }]);
+      if (typeof state.mapApi.setFfToggle === 'function') state.mapApi.setFfToggle(null); // 검색 탭에는 FF지점 스위치 없음
       state.mapApi.setBadges(state.activitiesByKey);
       state.mapApi.setBuildings(pageInfo.items, { totalMatched: pageInfo.total });
       const geoPageKey = [state.district, state.page, state.sort, pageInfo.total, pageInfo.items.length ? pageInfo.items[0].key : ''].join('|');
@@ -1107,11 +1166,13 @@
   };
   // 캐시된 좌표를 모든 등록 물건에 적용 (지도는 필터와 무관하게 등록 물건 전부를 표시)
   const applyCachedCoordsToManaged = () => {
+    const newlyLocated = [];
     state.managed.items.forEach((m) => {
       if (!m || (m.lat != null && m.lng != null)) return;
       const b = managedToBuilding(m);
-      if (applyCachedCoordsTo(b)) { m.lat = b.lat; m.lng = b.lng; }
+      if (applyCachedCoordsTo(b)) { m.lat = b.lat; m.lng = b.lng; newlyLocated.push(m); }
     });
+    if (newlyLocated.length) queueManagedCoordSave(newlyLocated);
   };
 
   // ── FF지점(패스트파이브 지점) 카테고리 ──────────────────────────
@@ -1361,26 +1422,32 @@
     const all = state.managed.items;
     applyCachedCoordsToManaged();
     const ffOnly = !!state.managed.ffOnly;
+    const ffShown = !state.managed.ffHidden; // FF지점 지도 표시 on/off 스위치
     const mode = state.managed.workMode || '';
     const branchList = filteredBranches();
     let items = [];
     let parts = [];
     if (ffOnly) {
       // 'FF지점' 카테고리: FF지점만 지도·목록에 표시
-      items = branchMapItems(branchList);
-      parts = [{ label: 'FF지점', count: branchList.length, unit: '곳' }];
+      const shown = ffShown ? branchList : [];
+      items = branchMapItems(shown);
+      parts = [{ label: 'FF지점', count: shown.length, unit: '곳' }];
     } else if (mode) {
       // 작업모드 칩: 그 작업모드로 등록된 VC매물만 지도·목록에 표시
       const modeList = all.filter((m) => m && m.workMode === mode);
       items = managedMapItems(modeList);
       parts = [{ label: 'VC매물', count: modeList.length, unit: '건' }];
     } else {
-      // 전체: 등록 VC매물(좌표 있는 것) 전부 + FF지점 전부
-      items = managedMapItems(all).concat(branchMapItems(state.ff.branches));
+      // 전체: 등록 VC매물(좌표 있는 것) 전부 + (FF지점 표시가 켜져 있으면) FF지점 전부
+      items = managedMapItems(all);
       parts = [{ label: 'VC매물', count: all.length, unit: '건' }];
-      if (state.ff.branches.length || state.ff.error) parts.push({ label: 'FF지점', count: state.ff.branches.length, unit: '곳' });
+      if (ffShown && (state.ff.branches.length || state.ff.error)) {
+        items = items.concat(branchMapItems(state.ff.branches));
+        parts.push({ label: 'FF지점', count: state.ff.branches.length, unit: '곳' });
+      }
     }
     state.mapApi.setLegend(managedLegend());
+    if (typeof state.mapApi.setFfToggle === 'function') state.mapApi.setFfToggle({ on: ffShown });
     state.mapApi.setBadges(state.activitiesByKey);
     state.mapApi.setBuildings(items, { totalMatched: items.length, entityLabel: 'VC매물', countParts: parts });
     const sig = items.map((i) => i.key + ':' + ((i.lat != null && i.lng != null) ? '1' : '0')).join(',');
@@ -2332,6 +2399,11 @@
       state.managed.ffOnly = false;
       state.managed.workMode = '';
     } else if (key === 'FF') {
+      // FF지점만 보기로 들어갈 때는 FF지점 지도 표시도 함께 켠다
+      if (!state.managed.ffOnly && state.managed.ffHidden) {
+        state.managed.ffHidden = false;
+        try { localStorage.setItem('fastfive_ff_hidden', '0'); } catch (e) {}
+      }
       state.managed.ffOnly = !state.managed.ffOnly;
       if (state.managed.ffOnly) state.managed.workMode = '';
     } else {
@@ -2341,6 +2413,17 @@
     }
     const msel = $('m-mode');
     if (msel) msel.value = state.managed.workMode || '';
+    if (fromActivity) renderAll(); else renderManaged();
+  };
+
+  // FF지점 지도 표시 on/off 스위치 — FF지점 마커만 따로 켜고 끈다 (설정은 localStorage 에 유지)
+  const onToggleFf = () => {
+    if (state.tab === 'search') return;
+    const fromActivity = state.tab === 'activity';
+    if (fromActivity) state.tab = 'managed';
+    state.managed.ffHidden = !state.managed.ffHidden;
+    if (state.managed.ffHidden) state.managed.ffOnly = false; // FF지점을 숨기면 FF전용 보기는 해제
+    try { localStorage.setItem('fastfive_ff_hidden', state.managed.ffHidden ? '1' : '0'); } catch (e) {}
     if (fromActivity) renderAll(); else renderManaged();
   };
 
@@ -3312,7 +3395,7 @@
     bindEvents();
     initAuth();
     if (MapMod && $('map-root')) {
-      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick }); } catch (e) { state.mapApi = null; }
+      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
     await Promise.all([loadIndex(), loadFfBranches()]);
