@@ -811,12 +811,16 @@ check('filterSavedProjects 여러 낱말 모두 일치',
     date: '2026-12-22', userEmail: 'kim@fastfive.co.kr', userName: '김민지', createdAt: '2026-12-24T04:30:00.000Z',
     proposalFile: { fileId: 'file-999', fileName: '서울시_강남구_역삼동_109-16_261224_v1.json', district: '강남구', addressLabel: '서울시 강남구 역삼동 109-16' }
   };
+  mock.resetCalls();
   const a2 = await makeApi().addActivity(rec2);
   const saved2 = JSON.parse(mock.files.get(r0.fileId).content);
   check('두 번째 기록(제안서) 추가 → count 2 · 기존 기록 유지 · proposalFile 보존',
     a2.count === 2 && saved2.activities.length === 2 && saved2.activities[0].id === 'act_1' &&
     saved2.activities[1].proposalFile && saved2.activities[1].proposalFile.fileId === 'file-999' &&
     saved2.activities[1].proposalFile.fileName === rec2.proposalFile.fileName);
+  const listCalls2 = mock.calls.filter((c) => c.method === 'GET' && c.path === '/files').length;
+  const allCalls2 = mock.calls.length;
+  check('두 번째 저장은 폴더·파일 재검색 없이(캐시) 읽기 1롤 + 저장 1롤만', listCalls2 === 0 && allCalls2 <= 3, JSON.stringify({ listCalls2, allCalls2, calls: mock.calls.map((c) => c.method + ' ' + c.path) }));
 
   // 같은 id 다시 추가 → 중복 없음
   const a3 = await makeApi().addActivity(rec1);

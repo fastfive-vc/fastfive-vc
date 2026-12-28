@@ -1228,7 +1228,97 @@
       });
     });
 
+    /* ---- 주소 → 좌표(VWorld) → 네이버 지도 타일 캡처 : 위치도 자동 생성 ---- */
+    const geocodeAddressVworld = async (rawAddress, key) => {
+      const raw = String(rawAddress || '').split(' / ')[0].trim();
+      if (!raw) throw new Error('주소가 비어 있습니다.');
+      if (!key) throw new Error('VWorld 인증키가 없습니다.');
+      const base = raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/번지\s*$/, '').trim();
+      const variants = [];
+      if (base) variants.push(base);
+      if (base && !/특별시|광역시|도\s/.test(base)) variants.push('서울특별시 ' + base);
+      const tryType = async (type, text) => {
+        const url = 'https://api.vworld.kr/req/address?service=address&request=getcoord&version=2.0&crs=epsg:4326&format=json&type=' + type +
+          '&address=' + encodeURIComponent(text) + '&key=' + encodeURIComponent(key);
+        const data = await jsonpRequest(url, 15000);
+        const r = data && data.response;
+        if (r && r.status === 'OK' && r.result && r.result.point) {
+          const lat = Number(r.result.point.y), lng = Number(r.result.point.x);
+          if (isFinite(lat) && isFinite(lng) && lat !== 0 && lng !== 0) return { lat: lat, lng: lng };
+        }
+        throw new Error((r && r.error && (r.error.text || r.error.message)) || '주소를 찾지 못했습니다.');
+      };
+      let lastErr = null;
+      for (let vi = 0; vi < variants.length; vi += 1) {
+        const text = variants[vi];
+        const order = /(로|길|대로)\s*\d/.test(text) ? ['ROAD', 'PARCEL'] : ['PARCEL', 'ROAD'];
+        for (let oi = 0; oi < order.length; oi += 1) {
+          try { return await tryType(order[oi], text); } catch (e) { lastErr = e; }
+        }
+      }
+      throw lastErr || new Error('주소를 좌표로 바꾸지 못했습니다.');
+    };
+
+    // 네이버 지도 타일(배경+라벨)을 캔버스에 이어 붙여 위치도 JPEG(dataURL) 로 만든다. (타일 CORS 허용 확인됨)
+    const captureNaverMap = async (centerLat, centerLng, zoom, W, H) => {
+      const styleRes = await fetch('https://nrbe.pstatic.net/styles/basic.json');
+      if (!styleRes.ok) throw new Error('네이버 지도 스타일을 불러오지 못했습니다.');
+      const style = await styleRes.json();
+      const tpl = (style && Array.isArray(style.tiles) && style.tiles[0]) || 'https://nrbe.pstatic.net/styles/basic/{z}/{x}/{y}.png';
+      const tileUrl = (z, x, y) => tpl.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y)) + '?mt=bg.ol.sw.ar.lko';
+      const TILE = 256;
+      const n = Math.pow(2, zoom);
+      const proj = (lat, lon) => {
+        const s = Math.sin(Math.max(-0.9999, Math.min(0.9999, lat * Math.PI / 180)));
+        return { x: (lon + 180) / 360 * n * TILE, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n * TILE };
+      };
+      const c = proj(centerLat, centerLng);
+      const left = c.x - W / 2;
+      const top = c.y - H / 2;
+      const x0 = Math.floor(left / TILE), x1 = Math.floor((left + W) / TILE);
+      const y0 = Math.floor(top / TILE), y1 = Math.floor((top + H) / TILE);
+      const canvas = document.createElement('canvas');
+      canvas.width = W; canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#eef1ee';
+      ctx.fillRect(0, 0, W, H);
+      const jobs = [];
+      let loaded = 0;
+      for (let tx = x0; tx <= x1; tx += 1) {
+        for (let ty = y0; ty <= y1; ty += 1) {
+          if (tx < 0 || ty < 0 || ty >= n) continue;
+          const px = tx * TILE - left;
+          const py = ty * TILE - top;
+          jobs.push(new Promise((res) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => { try { ctx.drawImage(img, px, py); loaded += 1; } catch (e) {} res(); };
+            img.onerror = () => res();
+            img.src = tileUrl(zoom, tx, ty);
+          }));
+        }
+      }
+      await Promise.all(jobs);
+      if (!loaded) throw new Error('네이버 지도를 받지 못했습니다.');
+      const mx = W / 2, my = H / 2;
+      ctx.beginPath();
+      ctx.arc(mx, my, 8, 0, Math.PI * 2);
+      ctx.fillStyle = '#e11d48';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      const credit = '© NAVER Corp.';
+      ctx.fillStyle = 'rgba(17,24,39,0.65)';
+      ctx.fillRect(W - 130, H - 20, 130, 20);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '11px sans-serif';
+      ctx.fillText(credit, W - 124, H - 6);
+      return canvas.toDataURL('image/jpeg', 0.85);
+    };
+
     function App() {
+
       const [viewMode, setViewMode] = useState('dashboard');
       const [dashPart, setDashPart] = useState(() => {
         try {
@@ -1447,7 +1537,7 @@
           setDistrictPlanNote(ds.join(', '));
         }
         const labels = list.map((p) => p.address).filter(Boolean);
-        if (labels.length) setAddress(labels.join(' / '));
+        if (labels.length) { setAddress(labels.join(' / ')); autoSiteMap(labels[0]); }
       };
 
       const setParcelArea = (pid, value) => {
@@ -1571,7 +1661,7 @@
         const pnu = pnuFromJuso(item);
         const label = item.roadAddrPart1 || item.roadAddr || item.jibunAddr || '';
         setAddrResults([]);
-        if (label) { setAddress(label); setAddrQuery(label); }
+        if (label) { setAddress(label); setAddrQuery(label); autoSiteMap(label); }
         if (!pnu) {
           setAddrMsg({ type: 'warn', text: '이 주소의 지번을 확인하지 못해 토지정보를 조회할 수 없습니다. 지번 주소로 다시 검색해 주세요.' });
           return;
@@ -1756,7 +1846,54 @@
       const [mapSource, setMapSource] = useState(() => {
         try { return localStorage.getItem('fastfive_map_source') || 'VWORLD'; } catch (e) { return 'VWORLD'; }
       });
-      const mapCaption = '위치도 · ' + (mapSource === 'OSM' ? 'OpenStreetMap' : 'VWorld');
+      // 자동 생성한 위치도의 기준 주소(같은 주소면 다시 만들지 않는다) / 직접 올린 위치도는 자동 생성으로 덮어쓰지 않는다
+      const siteMapAddrRef = useRef((() => { try { return localStorage.getItem('fastfive_sale_map_addr') || ''; } catch (e) { return ''; } })());
+      const siteMapManualRef = useRef((() => { try { return localStorage.getItem('fastfive_map_source') === 'UPLOAD'; } catch (e) { return false; } })());
+      const siteMapBusyRef = useRef(false);
+      const [siteMapMsg, setSiteMapMsg] = useState(null);
+      const mapCaption = '위치도 · ' + (mapSource === 'OSM' ? 'OpenStreetMap' : (mapSource === 'NAVER' ? '네이버' : (mapSource === 'UPLOAD' ? '직접 업로드' : 'VWorld')));
+      const siteMapAddrNorm = (v) => String(v === undefined || v === null ? '' : v).split(' / ')[0].trim()
+        .replace(/\s*\([^)]*\)\s*$/, '').replace(/번지\s*$/, '').trim();
+      const applySiteMap = (url, source, addr, manual) => {
+        setSiteMapImg(url || '');
+        setMapSource(source || 'VWORLD');
+        siteMapAddrRef.current = addr || '';
+        siteMapManualRef.current = !!manual;
+        try {
+          if (url) localStorage.setItem('fastfive_sale_map_img', url); else localStorage.removeItem('fastfive_sale_map_img');
+          localStorage.setItem('fastfive_map_source', source || 'VWORLD');
+          if (addr) localStorage.setItem('fastfive_sale_map_addr', addr); else localStorage.removeItem('fastfive_sale_map_addr');
+        } catch (err) {}
+      };
+      // 주소 → VWorld 좌표 → 네이버 지도 타일 캡처. force=false 면 직접 올린 이미지·같은 주소는 그대로 둔다.
+      const autoSiteMap = async (addrInput, force) => {
+        const raw = String(addrInput === undefined ? (address || '') : (addrInput || '')).split(' / ')[0].trim();
+        if (!raw) return '';
+        if (siteMapBusyRef.current) return '';
+        if (!force && siteMapManualRef.current) return '';
+        if (!/(특별시|광역시|구|동|로|길|번지)/.test(raw)) return '';
+        const norm = siteMapAddrNorm(raw);
+        if (!force && siteMapImg && siteMapAddrRef.current === norm) return siteMapImg;
+        siteMapBusyRef.current = true;
+        setSiteMapMsg({ type: 'info', text: '주소로 위치도(네이버 지도)를 만드는 중…' });
+        try {
+          const key = (apiKeys && apiKeys.vworld) || EMBEDDED_SITE_API_KEYS.vworld;
+          const pt = await geocodeAddressVworld(raw, key);
+          const url = await captureNaverMap(pt.lat, pt.lng, 16, 1200, 560);
+          applySiteMap(url, 'NAVER', norm, false);
+          setSiteMapMsg({ type: 'ok', text: '주소로 위치도를 자동 생성했습니다 (네이버 지도).' });
+          return url;
+        } catch (err) {
+          setSiteMapMsg({ type: 'warn', text: '위치도를 자동 생성하지 못했습니다: ' + ((err && err.message) || err) });
+          return '';
+        } finally {
+          siteMapBusyRef.current = false;
+        }
+      };
+      const clearSiteMap = () => {
+        applySiteMap('', 'VWORLD', '', false);
+        setSiteMapMsg(null);
+      };
       // 준공 자산 매각자료의 순운영수익(NOI) 계산에 쓰는 운영비율(연 임대수익 대비 %)
       const [opexRate, setOpexRate] = useState(() => {
         try {
@@ -1777,8 +1914,8 @@
         const reader = new FileReader();
         reader.onload = (ev) => {
           const dataUrl = ev.target.result;
-          setSiteMapImg(dataUrl);
-          try { localStorage.setItem('fastfive_sale_map_img', dataUrl); } catch (err) {}
+          applySiteMap(dataUrl, 'UPLOAD', '', true);
+          setSiteMapMsg({ type: 'ok', text: '위치도 이미지를 직접 올렸습니다 (주소 자동 생성으로 덮어쓰지 않음).' });
         };
         reader.readAsDataURL(file);
         e.target.value = null;
@@ -3916,11 +4053,13 @@
 
       const handlePrint = () => window.print();
 
-      const generateDataToSave = () => ({
+      const generateDataToSave = (extra) => Object.assign({
         projectTitle, address, zoning, legalBcr, legalFar, isDistrictPlan, districtPlanNote, landAreaSqm,
         // 기본 로고(DEFAULT_LOGO_DATA_URI)는 web/img 기본값이므로 JSON 에 싣지 않는다. 사용자가 바꾼 로고만 저장.
-        coverLogoSrc: (coverLogoSrc && coverLogoSrc.startsWith('data:') && coverLogoSrc !== DEFAULT_LOGO_DATA_URI) ? coverLogoSrc : undefined, alts
-      });
+        coverLogoSrc: (coverLogoSrc && coverLogoSrc.startsWith('data:') && coverLogoSrc !== DEFAULT_LOGO_DATA_URI) ? coverLogoSrc : undefined,
+        // 위치도(자동 생성 네이버 지도 캡처 또는 직접 올린 이미지)도 함께 저장해 다른 화면에서 열어도 제안서에 나오게 한다
+        siteMapImg: siteMapImg || undefined, siteMapSource: mapSource || undefined, alts
+      }, extra || {});
       const handleExportJSON = () => {
         const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(generateDataToSave(), null, 2));
         const downloadAnchor = document.createElement('a');
@@ -3931,6 +4070,13 @@
       const applyLoadedData = (data) => {
         if (data.projectTitle !== undefined) setProjectTitle(data.projectTitle);
         if (data.address !== undefined) setAddress(data.address);
+        if (data.siteMapImg !== undefined) {
+          if (data.siteMapImg) {
+            applySiteMap(data.siteMapImg, data.siteMapSource || 'NAVER', siteMapAddrNorm(data.address), data.siteMapSource === 'UPLOAD');
+          } else {
+            clearSiteMap();
+          }
+        }
         if (data.zoning !== undefined) setZoning(Array.isArray(data.zoning) ? data.zoning : [data.zoning]);
         if (data.legalBcr !== undefined) setLegalBcr(data.legalBcr);
         if (data.legalFar !== undefined) setLegalFar(data.legalFar);
@@ -4045,7 +4191,14 @@
         setDriveMsg({ type: 'info', text: '드라이브에 저장하는 중…' });
         try {
           const api = FastFiveDrive.createApi({ accessToken: auth.accessToken });
-          const json = await api.save(generateDataToSave());
+          let payload = generateDataToSave();
+          const addrFirst = siteMapAddrNorm(address);
+          if (addrFirst && !siteMapManualRef.current && (!siteMapImg || siteMapAddrRef.current !== addrFirst)) {
+            setDriveMsg({ type: 'info', text: '주소로 위치도를 만든 뒤 드라이브에 저장하는 중…' });
+            const url = await autoSiteMap(address, true);
+            if (url) payload = generateDataToSave({ siteMapImg: url, siteMapSource: 'NAVER' });
+          }
+          const json = await api.save(payload);
           const label = [json.district, json.fileName].filter(Boolean).join(' / ');
           setDriveMsg({ type: 'ok', text: 'Google 드라이브에 저장했습니다.' + (label ? ' · ' + label : '') + (json.version ? ' (새 버전 ' + json.version + ')' : '') + (json.updatedAt ? ' · ' + driveTimeLabel(json.updatedAt) : '') });
           // 목록 조회는 [목록불러오기]를 눌렀을 때만 한다. 이미 불러온 목록이 있으면 방금 저장한 파일만 로컬로 반영한다
@@ -5089,7 +5242,7 @@
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
                   <div className="lg:col-span-4">
                     <label className="block text-xs font-semibold text-slate-600 mb-1">대지 위치 (표지 및 제안서 반영)</label>
-                    <input type="text" value={address} onChange={(e) => setAddress(e.target.value)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-medium focus:ring-2 focus:ring-fastfive-light focus:outline-none" />
+                    <input type="text" value={address} onChange={(e) => setAddress(e.target.value)} onBlur={() => { autoSiteMap(address); }} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-medium focus:ring-2 focus:ring-fastfive-light focus:outline-none" />
                   </div>
                   <div className="lg:col-span-3">
                     <label className="block text-xs font-semibold text-slate-600 mb-1">대지면적 (㎡ / 약 {formatNum2(landAreaPyung)}평)</label>
@@ -5278,13 +5431,20 @@
                       <Icon name="image" size={14} /> 위치도 이미지 업로드 (캡처한 지도)
                       <input type="file" accept="image/*" className="hidden" onChange={handleSiteImage} />
                     </label>
+                    <button onClick={() => autoSiteMap(address, true)} disabled={!address}
+                      className="inline-flex items-center gap-1 px-3 py-2 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-50 disabled:opacity-40">
+                      <Icon name="map" size={14} /> 주소로 위치도 다시 만들기
+                    </button>
                     {siteMapImg && (
                       <span className="flex items-center gap-2">
                         <img src={siteMapImg} alt="위치도" className="h-12 w-12 object-contain bg-slate-50 rounded border border-slate-200" />
-                        <button onClick={() => { setSiteMapImg(''); try { localStorage.removeItem('fastfive_sale_map_img'); } catch (err) {} }} className="text-[11px] text-slate-400 hover:text-slate-600">지우기</button>
+                        <button onClick={clearSiteMap} className="text-[11px] text-slate-400 hover:text-slate-600">지우기</button>
                       </span>
                     )}
-                    <span className="text-[10.5px] text-slate-400">지도는 따로 불러오지 않습니다 — 캡처한 지도 이미지를 넣으면 제안서·매각자료 입지 장표의 위치도에 그대로 들어갑니다.</span>
+                    <span className="text-[10.5px] text-slate-400">주소를 입력하고 저장하면 네이버 지도로 위치도를 자동 생성해 저장합니다 — 제안서·매각자료 입지 장표의 위치도에 그대로 들어갑니다. 이미지를 직접 올리면 자동 생성으로 덮어쓰지 않습니다.</span>
+                    {siteMapMsg && (
+                      <span className={siteMapMsg.type === 'error' ? 'text-[10.5px] font-bold text-rose-600' : (siteMapMsg.type === 'ok' ? 'text-[10.5px] font-bold text-fastfive-main' : 'text-[10.5px] text-slate-500')}>{siteMapMsg.text}</span>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 mt-4 pt-4 border-t border-slate-100">

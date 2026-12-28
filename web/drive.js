@@ -286,6 +286,10 @@
   const driveFileUrl = (id) => 'https://drive.google.com/file/d/' + encodeURIComponent(String(id || '')) + '/view';
   const driveFolderUrl = (id) => 'https://drive.google.com/drive/folders/' + encodeURIComponent(String(id || ''));
 
+  // 폴더·파일 ID 캐시 — 저장할 때마다 같은 폴더/파일을 다시 검색하던 왕복을 줄인다.
+  // 키에 공유드라이브·루트를 넣어 다른 설정과 섞이지 않게 하고, 값은 조회 Promise(동시 요청도 한 번만 나간다).
+  const resolveCache = new Map();
+
   const createApi = (opts) => {
     const o = opts || {};
     const accessToken = o.accessToken || '';
@@ -294,6 +298,13 @@
     const sharedDriveId = o.sharedDriveId !== undefined ? o.sharedDriveId : CFG.SHARED_DRIVE_ID;
     const now = o.now || (() => new Date());
     if (!fetchImpl) throw new Error('fetch 를 사용할 수 없습니다.');
+    const cacheKey = (kind, a, b) => [kind, sharedDriveId || '', rootFolderId || '', a || '', b || ''].join('|');
+    const cachedResolve = async (key, loader) => {
+      if (resolveCache.has(key)) return await resolveCache.get(key);
+      const p = loader();
+      resolveCache.set(key, p);
+      try { return await p; } catch (err) { resolveCache.delete(key); throw err; }
+    };
 
     const request = async (url, init) => {
       const headers = Object.assign({ Authorization: 'Bearer ' + accessToken }, (init && init.headers) || {});
@@ -356,13 +367,13 @@
     };
 
     // 루트 아래 이름이 정확히 같은 폴더 (q 는 name contains 로 넓게 조회 후 정확 일치 필터)
-    const findChildFolder = async (parentId, name) => {
+    const findChildFolder = async (parentId, name) => cachedResolve(cacheKey('folder', parentId, name), async () => {
       const q = "'" + escapeQueryValue(parentId) + "' in parents and name contains '" +
         escapeQueryValue(name) + "' and mimeType = '" + CFG.FOLDER_MIME + "' and trashed = false";
       const files = await listFiles(q);
       const exact = files.filter((f) => f && f.name === name && (!f.parents || f.parents.indexOf(parentId) >= 0));
       return exact.length ? exact[0] : null;
-    };
+    });
 
     // 부모 폴더 아래 이름이 정확히 같은 폴더(없으면 create=true 일 때 folders.create)
     const ensureChildFolder = async (parentId, name, create) => {
@@ -377,10 +388,12 @@
         body: JSON.stringify({ name: name, mimeType: CFG.FOLDER_MIME, parents: [parentId] })
       });
       const json = await res.json();
-      return {
+      const created = {
         id: json.id, name: json.name || name,
         parents: json.parents || [parentId], modifiedTime: json.modifiedTime || null
       };
+      resolveCache.set(cacheKey('folder', parentId, name), Promise.resolve(created));
+      return created;
     };
 
     // 구 폴더 (없으면 create=true 일 때 folders.create = POST /files + mimeType folder)
@@ -794,12 +807,12 @@
       return { id: json.id, name: json.name || fileName, parents: json.parents || [folderId], modifiedTime: json.modifiedTime || null };
     };
 
-    const findActivityFile = async (folderId) => {
+    const findActivityFile = async (folderId) => cachedResolve(cacheKey('file', folderId, CFG.ACTIVITY_FILE_NAME), async () => {
       const files = await listFiles("'" + escapeQueryValue(folderId) + "' in parents and name contains '" +
         escapeQueryValue(CFG.ACTIVITY_FILE_NAME) + "' and trashed = false");
       const exact = (files || []).filter((f) => f && f.name === CFG.ACTIVITY_FILE_NAME);
       return exact.length ? exact[0] : null;
-    };
+    });
 
     // '영업활동' 폴더와 '활동기록.json' 을 준비한다(없으면 만든다). 폴더·파일 ID 를 돌려준다.
     const ensureActivityFile = async () => {
@@ -810,15 +823,25 @@
         const initial = { version: 1, updatedAt: now().toISOString(), activities: [] };
         file = await createJsonFile(folder.id, CFG.ACTIVITY_FILE_NAME, JSON.stringify(initial, null, 2));
         created = true;
+        resolveCache.set(cacheKey('file', folder.id, CFG.ACTIVITY_FILE_NAME), Promise.resolve(file));
       }
       return { folderId: folder.id, folderUrl: driveFolderUrl(folder.id), fileId: file.id, fileName: file.name || CFG.ACTIVITY_FILE_NAME, created: created };
     };
 
     // 본문 읽기 + 메타(ETag) — { folderId, fileId, etag, modifiedTime, data }
     const readActivityRaw = async () => {
-      const ens = await ensureActivityFile();
-      const meta = await getFileMeta(ens.fileId);
-      const text = await readFileText(ens.fileId);
+      const load = async () => {
+        const ens = await ensureActivityFile();
+        const [meta, text] = await Promise.all([getFileMeta(ens.fileId), readFileText(ens.fileId)]);
+        return { ens, meta, text };
+      };
+      let out;
+      try { out = await load(); }
+      catch (err) {
+        if (err && err.status === 404) { resolveCache.clear(); out = await load(); }
+        else throw err;
+      }
+      const ens = out.ens, meta = out.meta, text = out.text;
       let parsed;
       try {
         parsed = JSON.parse(text);
@@ -907,12 +930,12 @@
     };
 
     // ── 물건관리(물건목록.json + 이미지) ──────────────────────────
-    const findManagedFile = async (folderId) => {
+    const findManagedFile = async (folderId) => cachedResolve(cacheKey('file', folderId, CFG.MANAGED_FILE_NAME), async () => {
       const files = await listFiles("'" + escapeQueryValue(folderId) + "' in parents and name contains '" +
         escapeQueryValue(CFG.MANAGED_FILE_NAME) + "' and trashed = false");
       const exact = (files || []).filter((f) => f && f.name === CFG.MANAGED_FILE_NAME);
       return exact.length ? exact[0] : null;
-    };
+    });
 
     const ensureManagedFile = async () => {
       const folder = await ensureChildFolder(rootFolderId, CFG.MANAGED_FOLDER_NAME, true);
@@ -922,14 +945,24 @@
         const initial = { version: 1, updatedAt: now().toISOString(), properties: [] };
         file = await createJsonFile(folder.id, CFG.MANAGED_FILE_NAME, JSON.stringify(initial, null, 2), 'FASTFIVE 물건관리 목록');
         created = true;
+        resolveCache.set(cacheKey('file', folder.id, CFG.MANAGED_FILE_NAME), Promise.resolve(file));
       }
       return { folderId: folder.id, folderUrl: driveFolderUrl(folder.id), fileId: file.id, fileName: file.name || CFG.MANAGED_FILE_NAME, created: created };
     };
 
     const readManagedRaw = async () => {
-      const ens = await ensureManagedFile();
-      const meta = await getFileMeta(ens.fileId);
-      const text = await readFileText(ens.fileId);
+      const load = async () => {
+        const ens = await ensureManagedFile();
+        const [meta, text] = await Promise.all([getFileMeta(ens.fileId), readFileText(ens.fileId)]);
+        return { ens, meta, text };
+      };
+      let out;
+      try { out = await load(); }
+      catch (err) {
+        if (err && err.status === 404) { resolveCache.clear(); out = await load(); }
+        else throw err;
+      }
+      const ens = out.ens, meta = out.meta, text = out.text;
       let parsed;
       try { parsed = JSON.parse(text); } catch (err) { throw new Error('물건목록.json 형식이 올바르지 않습니다: ' + err); }
       return { folderId: ens.folderId, fileId: ens.fileId, fileName: ens.fileName, etag: meta.etag || '', modifiedTime: meta.modifiedTime || null, data: normalizeManagedData(parsed) };

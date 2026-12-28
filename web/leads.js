@@ -460,8 +460,7 @@
     state.auth = auth;
     state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     renderAll();
-    await loadActivities();
-    await loadManagedProperties();
+    await Promise.all([loadActivities(), loadManagedProperties()]);
   };
   const logout = () => {
     const auth = state.auth;
@@ -1807,9 +1806,7 @@
     renderManageForm();
     try {
       const api = driveApi();
-      const imagesOut = [];
-      for (let i = 0; i < f.images.length; i++) {
-        const im = f.images[i];
+      const uploaded = await api.mapLimit(f.images, 3, async (im) => {
         if (!im.fileId && im._file) {
           const up = await api.uploadManagedImage(im._file);
           im.fileId = up.fileId;
@@ -1817,8 +1814,9 @@
           delete im._file;
           if (im.url) { state.managed.imageUrls[up.fileId] = im.url; im._newUrl = false; }
         }
-        if (im.fileId) imagesOut.push({ fileId: im.fileId, name: im.name || '', category: formCategoryName(f, im.category), isCover: !!im.isCover });
-      }
+        return im.fileId ? { fileId: im.fileId, name: im.name || '', category: formCategoryName(f, im.category), isCover: !!im.isCover } : null;
+      });
+      const imagesOut = uploaded.filter(Boolean);
       Core.ensureSingleCover(imagesOut);
       const b = f.building || {};
       const record = {
