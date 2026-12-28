@@ -69,6 +69,8 @@
       <div class="inline-flex bg-white p-1 rounded-xl border border-slate-200 shadow-sm">
         <button type="button" data-action="set-tab" data-tab="managed" data-testid="tab-managed"
           class="px-4 py-1.5 rounded-lg text-xs font-extrabold bg-fastfive-main text-white">VC매물 <span id="managed-count" class="tabular-nums">0</span></button>
+        <button type="button" data-action="set-tab" data-tab="activity" data-testid="tab-activity"
+          class="px-4 py-1.5 rounded-lg text-xs font-extrabold text-slate-600 hover:bg-slate-100">활동로그 <span id="activity-count" class="tabular-nums">0</span></button>
         <button type="button" data-action="set-tab" data-tab="search" data-testid="tab-search"
           class="px-4 py-1.5 rounded-lg text-xs font-extrabold text-slate-600 hover:bg-slate-100">건축물대장 검색·등록</button>
       </div>
@@ -88,6 +90,13 @@
         <!-- VC매물 -->
         <section id="managed-view" class="space-y-3">
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-2.5">
+            <!-- 내 물건 | 전체 전환 (로그인 후 표시) -->
+            <div id="managed-scope-bar" class="hidden flex bg-slate-100 p-1 rounded-xl border border-slate-200" role="tablist" aria-label="VC매물 범위">
+              <button type="button" role="tab" data-action="set-managed-scope" data-scope="mine" data-testid="scope-mine" aria-selected="true"
+                class="flex-1 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-extrabold bg-white text-fastfive-main shadow-sm">내 물건 <span id="scope-mine-count" class="tabular-nums">0</span></button>
+              <button type="button" role="tab" data-action="set-managed-scope" data-scope="all" data-testid="scope-all" aria-selected="false"
+                class="flex-1 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-extrabold text-slate-600 hover:text-slate-800">전체 <span id="scope-all-count" class="tabular-nums">0</span></button>
+            </div>
             <div class="grid grid-cols-1 gap-2">
               <div>
                 <label class="block text-[11px] font-bold text-slate-500 mb-1" for="m-query">VC매물 검색</label>
@@ -117,6 +126,21 @@
             </div>
           </div>
           <div id="managed-list" class="flex flex-col gap-3"></div>
+        </section>
+
+        <!-- 활동로그: 공유드라이브의 전체 활동 기록 -->
+        <section id="activity-view" class="hidden space-y-3">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-2.5">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-[13px] font-extrabold text-slate-900">활동로그</div>
+                <div class="text-[11px] text-slate-500">공유드라이브에 쌓인 전체 활동 기록 · 활동 날짜·시간 최신순</div>
+              </div>
+              <button type="button" data-action="reload-activities" id="activity-reload" class="hidden px-2.5 py-1.5 bg-slate-100 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-200 whitespace-nowrap">새로고침</button>
+            </div>
+            <div id="activity-filter-tabs" role="tablist" aria-label="활동 유형" class="flex flex-wrap gap-1.5"></div>
+          </div>
+          <div id="activity-list" class="flex flex-col gap-2"></div>
         </section>
 
         <div id="search-view" class="hidden space-y-3">
@@ -264,9 +288,9 @@
   <div id="toast" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[70] hidden px-4 py-2.5 rounded-xl bg-slate-900 text-white text-[13px] font-bold shadow-xl max-w-[92vw]"></div>
 
   <script src="https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=7iuyqyvfur&submodules=geocoder"></script>
-  <script src="drive.js?v=20261228g"></script>
-  <script src="leads-core.js?v=20261228g"></script>
-  <script src="leads-map.js?v=20261228g"></script>
-  <script src="leads.js?v=20261228g"></script>
+  <script src="drive.js?v=20261228h"></script>
+  <script src="leads-core.js?v=20261228h"></script>
+  <script src="leads-map.js?v=20261228h"></script>
+  <script src="leads.js?v=20261228h"></script>
 </body>
 </html>

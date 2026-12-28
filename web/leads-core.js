@@ -59,6 +59,89 @@
   };
   const gradeColor = (g) => GRADE_COLORS[g] || '#94A3B8';
 
+  // ── 팀원 명단 — 담당자 선택과 활동 기록 이름 표시(vc이름.xlsx 기준) ──────
+  // 명단에 없는 이름은 선택·매칭하지 않는다(기존 자유 입력 이름은 그대로 유지).
+  const TEAM_MEMBERS = [
+    { name: '박재규', email: 'jk.park@fastfive.co.kr' },
+    { name: '김정호', email: 'jungho.k@fastfive.co.kr' },
+    { name: '김영도', email: 'youngdo.k@fastfive.co.kr' },
+    { name: '육재복', email: 'jb.youk@fastfive.co.kr' },
+    { name: '전계웅', email: 'gw.jun@fastfive.co.kr' },
+    { name: '김준석', email: 'junseok.k@fastfive.co.kr' },
+    { name: '이태연', email: 'ty.lee@fastfive.co.kr' }
+  ];
+  const normalizeMemberEmail = (v) => toStr(v).trim().toLowerCase();
+  const teamMemberByEmail = (email) => {
+    const e = normalizeMemberEmail(email);
+    if (!e) return null;
+    for (let i = 0; i < TEAM_MEMBERS.length; i++) if (TEAM_MEMBERS[i].email === e) return TEAM_MEMBERS[i];
+    return null;
+  };
+  const teamMemberByName = (name) => {
+    const n = toStr(name).trim();
+    if (!n) return null;
+    for (let i = 0; i < TEAM_MEMBERS.length; i++) if (TEAM_MEMBERS[i].name === n) return TEAM_MEMBERS[i];
+    return null;
+  };
+  // 이름·이메일·이메일 앞부분(예전 userName) 어느 쪽이 들어와도 명단의 사람을 찾는다
+  const teamMemberFromValue = (value) => {
+    const v = toStr(value).trim();
+    if (!v) return null;
+    const byName = teamMemberByName(v);
+    if (byName) return byName;
+    const byEmail = teamMemberByEmail(v);
+    if (byEmail) return byEmail;
+    const local = v.split('@')[0].toLowerCase();
+    if (!local) return null;
+    for (let i = 0; i < TEAM_MEMBERS.length; i++) {
+      if (TEAM_MEMBERS[i].email.split('@')[0] === local) return TEAM_MEMBERS[i];
+    }
+    return null;
+  };
+  // 물건 레코드의 담당자 보정 — 이름·이메일을 명단과 매칭해 manager(한글 이름)와 managerEmail 을 함께 채운다.
+  // 명단에 없는 기존 이름(자유 입력)은 지우지 않고 그대로 둔다.
+  const reconcileManagedManager = (m) => {
+    if (!m || typeof m !== 'object') return m;
+    const out = Object.assign({}, m);
+    const member = teamMemberFromValue(out.manager) || teamMemberByEmail(out.managerEmail);
+    if (member) {
+      out.manager = member.name;
+      out.managerEmail = member.email;
+    } else {
+      out.manager = toStr(out.manager).trim();
+      out.managerEmail = normalizeMemberEmail(out.managerEmail);
+    }
+    return out;
+  };
+  const managedManagerEmail = (m) => {
+    if (!m) return '';
+    const direct = normalizeMemberEmail(m.managerEmail);
+    if (direct) return direct;
+    const member = teamMemberFromValue(m.manager);
+    return member ? member.email : '';
+  };
+  const isManagedByEmail = (m, email) => {
+    const e = normalizeMemberEmail(email);
+    return !!e && managedManagerEmail(m) === e;
+  };
+  // 활동 기록에 표시할 사람 이름 — 명단 한글 이름 우선, 없으면 저장된 이름, 이메일 앞부분 순
+  const activityUserName = (a) => {
+    if (!a) return '';
+    const member = teamMemberByEmail(a.userEmail) || teamMemberFromValue(a.userName);
+    if (member) return member.name;
+    const name = toStr(a.userName).trim();
+    if (name) return name;
+    const email = toStr(a.userEmail).trim();
+    return email ? email.split('@')[0] : '';
+  };
+  // 새 활동 기록에 저장할 userName — 명단 한글 이름(명단에 없으면 이메일 앞부분)
+  const userNameForEmail = (email) => {
+    const member = teamMemberByEmail(email);
+    if (member) return member.name;
+    const e = toStr(email).trim();
+    return e ? e.split('@')[0] : '';
+  };
+
   const validateManagedInput = (input) => {
     const name = toStr(input && input.name).trim();
     if (!name) return { ok: false, message: '물건명을 입력해 주세요.' };
@@ -389,6 +472,34 @@
     return hit ? hit.label : toStr(type);
   };
 
+  // ── 활동로그(전체 활동) 탭 — 유형 필터·건수·정렬 ─────────────────
+  const ACTIVITY_LOG_TABS = [{ key: 'all', label: '전체' }].concat(ACTIVITY_TYPES);
+  // 'proposal' 은 제안서 파일이 연결된 기록도 포함한다(기존 데이터의 유형 혼재 보정)
+  const activityMatchesType = (a, type) => {
+    if (!a) return false;
+    const t = toStr(type) || 'all';
+    if (t === 'all') return true;
+    if (t === 'proposal') return a.type === 'proposal' || isProposalActivity(a);
+    return a.type === t;
+  };
+  const activityTypeCounts = (activities) => {
+    const list = Array.isArray(activities) ? activities : [];
+    const counts = { all: 0 };
+    ACTIVITY_TYPE_KEYS.forEach((k) => { counts[k] = 0; });
+    list.forEach((a) => {
+      if (!a) return;
+      counts.all++;
+      ACTIVITY_LOG_TABS.forEach((t) => { if (t.key !== 'all' && activityMatchesType(a, t.key)) counts[t.key]++; });
+    });
+    return counts;
+  };
+  // 활동로그 순서: 활동 날짜·시간 최신순, 같으면 입력 시각(createdAt) 최신순
+  const sortActivities = (activities) => (Array.isArray(activities) ? activities : [])
+    .filter((a) => !!a)
+    .slice()
+    .sort(activitySort);
+  const filterActivities = (activities, type) => sortActivities(activities).filter((a) => activityMatchesType(a, type));
+
   const todayString = (date) => {
     const d = date instanceof Date ? date : new Date();
     const y = d.getFullYear();
@@ -556,6 +667,15 @@
     GRADE_COLORS: GRADE_COLORS,
     GRADE_BADGES: GRADE_BADGES,
     gradeColor: gradeColor,
+    TEAM_MEMBERS: TEAM_MEMBERS,
+    teamMemberByEmail: teamMemberByEmail,
+    teamMemberByName: teamMemberByName,
+    teamMemberFromValue: teamMemberFromValue,
+    reconcileManagedManager: reconcileManagedManager,
+    managedManagerEmail: managedManagerEmail,
+    isManagedByEmail: isManagedByEmail,
+    activityUserName: activityUserName,
+    userNameForEmail: userNameForEmail,
     validateManagedInput: validateManagedInput,
     DEFAULT_IMAGE_CATEGORIES: DEFAULT_IMAGE_CATEGORIES,
     IMAGE_CATEGORY_MAX_LEN: IMAGE_CATEGORY_MAX_LEN,
@@ -580,6 +700,11 @@
     summarizeActivities: summarizeActivities,
     activitiesForBuilding: activitiesForBuilding,
     activityTypeLabel: activityTypeLabel,
+    ACTIVITY_LOG_TABS: ACTIVITY_LOG_TABS,
+    activityMatchesType: activityMatchesType,
+    activityTypeCounts: activityTypeCounts,
+    sortActivities: sortActivities,
+    filterActivities: filterActivities,
     todayString: todayString,
     nowTimeString: nowTimeString,
     isValidDateString: isValidDateString,

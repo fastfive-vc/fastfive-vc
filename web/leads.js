@@ -4,7 +4,10 @@
  * · 활동 기록(통화·미팅·제안서·메모)은 drive.js(FastFiveDrive)로 공유드라이브 '영업활동/활동기록.json' 에 저장한다.
  * · 제안서는 드라이브 저장 프로젝트 목록에서 골라 연결하고, [제안서 열기]는
  *   index.html?driveFile=<fileId>&district=<구>&fileName=<파일명> 으로 대시보드를 연다.
- * · 화면은 두 탭: 'VC매물'(등록 물건 카드 + Naver 지도, FF지점 카테고리·작업모드 칩 필터) / '건축물대장 검색·등록'(등록할 건물 찾기).
+ * · 화면은 세 탭: 'VC매물'(등록 물건 카드 + Naver 지도, 내 물건|전체 전환·FF지점 카테고리·작업모드 칩 필터)
+ *   / '활동로그'(공유드라이브의 전체 활동 기록, 최신 활동순 + 유형 탭) / '건축물대장 검색·등록'(등록할 건물 찾기).
+ * · 담당자는 팀원 명단(leads-core TEAM_MEMBERS, vc이름.xlsx)에서 고르고 manager(한글 이름)+managerEmail 로 저장한다.
+ *   로그인 이메일 기준 '내 물건'을 우선 노출하고, 활동 기록 이름도 명단의 한글 이름으로 표시한다.
  * · VC매물은 공유드라이브 '물건관리/물건목록.json' 에 등급·작업모드와 함께 저장하고, 이미지는 '물건관리/이미지' 에 올린다.
  * · FF지점(패스트파이브 공유오피스 지점)은 leads/ff-branches.json 에서 읽고, 좌표가 없는 지점은 브라우저에서 VWorld JSONP 로 지오코딩해 localStorage 에 캐시한다.
  * · 지도는 Naver Maps v3(leads-map.js) — 건축물대장에 좌표가 없어 주소를 지오코딩(Naver Geocoder → VWorld JSONP)해 마커로 표시한다.
@@ -116,14 +119,16 @@
     renderTimer: null,
     lastRenderAt: 0,
     debounceTimer: null,
-    tab: 'managed', // 'managed' VC매물(+FF지점) | 'search' 건축물대장 검색·등록
+    tab: 'managed', // 'managed' VC매물(+FF지점) | 'activity' 활동로그 | 'search' 건축물대장 검색·등록
     lastResultTotal: 0,
     managed: {
       items: [], loaded: false, loading: false, error: '',
       query: '', district: 'ALL', grade: '', workMode: '', sort: 'updatedDesc',
+      scope: 'mine', // 'mine' 내 물건 | 'all' 전체 (로그인 이메일 기준)
       imageUrls: {}, imagePending: {}, imageFailed: {}, lastKey: '',
       selectedId: '', selectedBranchId: '', mapSig: '', ffOnly: false
     },
+    activityLog: { type: 'all' }, // 활동로그 탭의 유형 필터: all | call | meeting | proposal | note
     ff: {
       branches: [], loaded: false, error: '', cache: {},
       pending: {}, failed: {}, queue: [], active: 0, disabled: false, errors: 0
@@ -294,6 +299,27 @@
     return null;
   };
 
+  // ── 내 물건 우선 노출 (Google 로그인 이메일 기준) ──────────────
+  // 로그인 이메일이 팀원 명단에 있는 사람이면 '내 물건'을 기본으로, 아니면 '전체'로 시작한다.
+  const defaultManagedScope = (auth) => {
+    const email = (auth && auth.email) || '';
+    return Core.teamMemberByEmail(email) ? 'mine' : 'all';
+  };
+  const myEmail = () => ((state.auth && state.auth.email) ? String(state.auth.email).trim().toLowerCase() : '');
+  const myDisplayName = () => {
+    const e = myEmail();
+    if (!e) return '';
+    const mem = Core.teamMemberByEmail(e);
+    return mem ? mem.name : e;
+  };
+  const isMyManaged = (m) => {
+    const e = myEmail();
+    if (!e || !m) return false;
+    const direct = String(m.managerEmail || '').trim().toLowerCase();
+    const mail = direct || Core.managedManagerEmail(m);
+    return !!mail && mail === e;
+  };
+
   const applyResolvedCoords = (qkey, coords) => {
     let changed = false;
     const matches = (b) => { const inp = Core.geocodeQueryFor(b); return !!(inp && inp.query === qkey); };
@@ -305,7 +331,7 @@
     if (state.detail.building && matches(state.detail.building)) { state.detail.building.lat = coords.lat; state.detail.building.lng = coords.lng; }
     if (changed && state.tab === 'search' && state.mapApi) {
       state.mapApi.setBuildings(state.pageItems, { totalMatched: state.lastResultTotal || state.pageItems.length });
-    } else if (changed && state.tab === 'managed' && state.mapApi) {
+    } else if (changed && state.tab !== 'search' && state.mapApi) {
       state.mapApi.setBuildings(managedMapItems(state.managed.items), { totalMatched: state.managed.items.length, entityLabel: '물건' });
     }
   };
@@ -394,6 +420,7 @@
       else if (auth.expiresAt && auth.expiresAt < Date.now()) { auth = null; writeDriveAuth(null); }
     }
     state.auth = auth;
+    if (auth) state.managed.scope = defaultManagedScope(auth);
   };
   const clearAuth = () => {
     writeDriveAuth(null);
@@ -404,11 +431,13 @@
     state.activitiesError = '';
     state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     state.activitiesVersion++;
+    state.activityLog = { type: 'all' };
     Object.keys(state.managed.imageUrls).forEach((k) => { try { URL.revokeObjectURL(state.managed.imageUrls[k]); } catch (e) {} });
     state.managed.items = [];
     state.managed.loaded = false;
     state.managed.loading = false;
     state.managed.error = '';
+    state.managed.scope = defaultManagedScope(null);
     state.managed.imageUrls = {};
     state.managed.imagePending = {};
     state.managed.imageFailed = {};
@@ -499,6 +528,7 @@
     };
     writeDriveAuth(auth);
     state.auth = auth;
+    state.managed.scope = defaultManagedScope(auth);
     state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     renderAll();
     await Promise.all([loadActivities(), loadManagedProperties()]);
@@ -519,6 +549,7 @@
     state.activitiesLoading = true;
     state.activitiesError = '';
     renderNotice();
+    renderActivityLog();
     if (state.detail.building) renderDetail();
     try {
       const res = await driveApi().readActivities();
@@ -544,8 +575,13 @@
     try {
       const res = await driveApi().readManagedProperties();
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : [];
-      state.managed.items = props.map((p) => Object.assign({}, p));
+      // 기존 물건의 담당자(이름)를 명단의 이메일과 매칭해 manager·managerEmail 을 함께 보정한다
+      state.managed.items = props.map((p) => Core.reconcileManagedManager(Object.assign({}, p)));
       state.managed.loaded = true;
+      // 내 담당으로 지정된 물건이 하나도 없으면 전체 보기로 시작한다
+      if (state.managed.scope === 'mine' && state.managed.items.length && !state.managed.items.some(isMyManaged)) {
+        state.managed.scope = 'all';
+      }
       ensureManagedImagesLoaded(state.managed.items);
     } catch (err) {
       if (handleAuthError(err)) return;
@@ -1020,7 +1056,7 @@
       if (state.managed.workMode && m.workMode !== state.managed.workMode) return false;
       if (tokens.length) {
         const b = managedToBuilding(m);
-        const hay = [m.name, b.name, b.address, m.jibun, m.dong, m.manager, m.note, m.grade, m.workMode].filter(Boolean).join(' ').toLowerCase();
+        const hay = [m.name, b.name, b.address, m.jibun, m.dong, m.manager, m.managerEmail, m.note, m.grade, m.workMode].filter(Boolean).join(' ').toLowerCase();
         if (!tokens.every((t) => hay.indexOf(t) >= 0)) return false;
       }
       return true;
@@ -1112,7 +1148,7 @@
       state.ff.error = 'FF지점 목록을 불러오지 못했습니다: ' + errorText(err);
       state.ff.branches = [];
     }
-    if (state.tab === 'managed') renderManaged();
+    if (state.tab !== 'search') renderManaged();
   };
   const filteredBranches = () => {
     const tokens = String(state.managed.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1176,7 +1212,7 @@
       }).then(() => {
         state.ff.active = Math.max(0, state.ff.active - 1);
         renderGeoStatus();
-        if (resolved && state.tab === 'managed') renderManaged();
+        if (resolved && state.tab !== 'search') renderManaged();
         pumpFfGeoQueue();
       });
     }
@@ -1320,7 +1356,7 @@
   };
 
   const syncManagedMap = () => {
-    if (state.tab !== 'managed' || !state.mapApi) return;
+    if (state.tab === 'search' || !state.mapApi) return; // 활동로그 탭에서도 VC매물 지도를 유지한다
     const all = state.managed.items;
     applyCachedCoordsToManaged();
     const ffOnly = !!state.managed.ffOnly;
@@ -1360,6 +1396,39 @@
     maybeFit();
   };
 
+  // 내 물건 | 전체 전환 바 — 건수는 현재 검색·필터가 적용된 목록 기준
+  const renderManagedScope = (filteredAll) => {
+    const bar = $('managed-scope-bar');
+    if (!bar) return;
+    const show = !!state.auth && state.managed.loaded && !state.managed.error && !state.managed.ffOnly;
+    bar.classList.toggle('hidden', !show);
+    bar.classList.toggle('flex', show);
+    if (!show) return;
+    const list = Array.isArray(filteredAll) ? filteredAll : [];
+    const mineCount = list.filter(isMyManaged).length;
+    const active = state.managed.scope === 'mine' ? 'mine' : 'all';
+    const paint = (scope, count) => {
+      const btn = bar.querySelector('[data-scope="' + scope + '"]');
+      if (!btn) return;
+      const on = active === scope;
+      btn.className = 'flex-1 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-extrabold ' +
+        (on ? 'bg-white text-fastfive-main shadow-sm' : 'text-slate-600 hover:text-slate-800');
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      const c = btn.querySelector('span');
+      if (c) c.textContent = String(count);
+    };
+    paint('mine', mineCount);
+    paint('all', list.length);
+  };
+
+  const managedGroupHeaderHtml = (label, count, mine) => {
+    return '<div class="flex items-center gap-2 px-0.5 pt-1" data-testid="' + (mine ? 'managed-group-mine' : 'managed-group-others') + '">' +
+      '<span class="px-2 py-0.5 rounded-md text-[11px] font-extrabold ' + (mine ? 'bg-fastfive-main text-white' : 'bg-slate-100 text-slate-600 border border-slate-200') + '">' + esc(label) + '</span>' +
+      '<span class="text-[11px] font-bold text-slate-600 tabular-nums">' + esc(count) + '건</span>' +
+      '<span class="h-px flex-1 ' + (mine ? 'bg-fastfive-main/25' : 'bg-slate-200') + '"></span>' +
+      '</div>';
+  };
+
   const renderManaged = () => {
     const listEl = $('managed-list');
     const summaryEl = $('managed-summary');
@@ -1369,6 +1438,7 @@
     if (state.managed.selectedId && !managedById(state.managed.selectedId)) state.managed.selectedId = '';
     // 'FF지점' 카테고리 필터: FF지점 목록만 표시 (로그인 없이도 표시)
     if (state.managed.ffOnly) {
+      renderManagedScope([]);
       const blist = filteredBranches();
       if (state.managed.selectedBranchId && !state.ff.branches.some((b) => b && b.id === state.managed.selectedBranchId)) state.managed.selectedBranchId = '';
       if (summaryEl) {
@@ -1387,6 +1457,7 @@
       return;
     }
     if (!state.auth) {
+      renderManagedScope([]);
       if (summaryEl) summaryEl.textContent = 'VC매물은 Google 드라이브에 저장됩니다.';
       listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4" data-testid="managed-login">' +
         '<div class="text-[13.5px] font-extrabold text-slate-900">VC매물을 보려면 로그인해 주세요</div>' +
@@ -1398,20 +1469,43 @@
       return;
     }
     if (!state.managed.loaded && !state.managed.error) {
+      renderManagedScope([]);
       if (summaryEl) summaryEl.textContent = 'VC매물을 불러오는 중…';
       listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center text-[13px] text-slate-400">VC매물을 불러오는 중…</div>';
       return;
     }
     if (state.managed.error) {
+      renderManagedScope([]);
       if (summaryEl) summaryEl.textContent = 'VC매물을 불러오지 못했습니다.';
       listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-center">' +
         '<div class="text-[13px] font-bold text-rose-600">' + esc(state.managed.error) + '</div>' +
         '<button type="button" data-action="reload-managed" class="mt-3 px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200">다시 불러오기</button></div>';
       return;
     }
-    const list = filteredManaged();
-    if (summaryEl) summaryEl.textContent = 'VC매물 ' + list.length + '개' + (state.managed.items.length !== list.length ? ' / 전체 ' + state.managed.items.length + '개' : '') + ' · Google 드라이브 물건관리/물건목록.json';
+    const filteredAll = filteredManaged();
+    renderManagedScope(filteredAll);
+    const scope = state.managed.scope === 'mine' ? 'mine' : 'all';
+    const mineList = filteredAll.filter((m) => isMyManaged(m));
+    const othersList = filteredAll.filter((m) => !isMyManaged(m));
+    const list = scope === 'mine' ? mineList : filteredAll;
+    if (summaryEl) {
+      if (scope === 'mine') {
+        summaryEl.textContent = '내 담당 물건 ' + mineList.length + '개' + (filteredAll.length !== mineList.length ? ' / 전체 ' + filteredAll.length + '개' : '') +
+          (myDisplayName() ? ' · 담당 ' + myDisplayName() : '');
+      } else {
+        summaryEl.textContent = 'VC매물 ' + list.length + '개' + (state.managed.items.length !== list.length ? ' / 전체 ' + state.managed.items.length + '개' : '') + ' · Google 드라이브 물건관리/물건목록.json';
+      }
+    }
     if (!list.length) {
+      if (scope === 'mine' && !state.managed.ffOnly && filteredAll.length) {
+        const narrowed = !!(String(state.managed.query || '').trim() || state.managed.district !== 'ALL' || state.managed.grade || state.managed.workMode);
+        listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center" data-testid="managed-mine-empty">' +
+          '<div class="text-[14px] font-extrabold text-slate-800">' + (narrowed ? '조건에 맞는 내 담당 물건이 없습니다' : '내 담당으로 지정된 물건이 없습니다') + '</div>' +
+          '<div class="mt-1 text-[12px] text-slate-500 leading-relaxed">' + esc(myDisplayName() || '') + ' 계정(' + esc(myEmail()) + ') 기준입니다.<br>' + (narrowed ? '검색·필터를 넓히거나 전체 보기로 다른 담당 물건을 확인해 보세요.' : '물건 [수정]의 담당자에서 내 이름을 고르면 여기에 먼저 모입니다.') + '</div>' +
+          '<button type="button" data-action="set-managed-scope" data-scope="all" class="mt-3 px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark">전체 물건 보기</button></div>';
+        syncManagedMap();
+        return;
+      }
       listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center">' +
         '<div class="text-[14px] font-extrabold text-slate-800">' + (state.managed.items.length ? '조건에 맞는 물건이 없습니다' : '아직 등록한 물건이 없습니다') + '</div>' +
         '<div class="mt-1 text-[12px] text-slate-500">건축물대장에서 건물을 검색해 VC매물로 등록해 보세요.</div>' +
@@ -1419,7 +1513,20 @@
       syncManagedMap();
       return;
     }
-    listEl.innerHTML = list.map((m) => managedCardHtml(m)).join('');
+    let listHtml = '';
+    if (scope === 'mine') {
+      listHtml = list.map((m) => managedCardHtml(m)).join('');
+    } else if (!mineList.length) {
+      // 내 담당 물건이 없으면 묶음 머리말 없이 그냥 전체 목록
+      listHtml = othersList.map((m) => managedCardHtml(m)).join('');
+    } else {
+      // 전체 보기에도 내 담당 물건을 먼저 묶어 보여준다
+      listHtml += managedGroupHeaderHtml('내 담당 물건', mineList.length, true) + mineList.map((m) => managedCardHtml(m)).join('');
+      if (othersList.length) {
+        listHtml += managedGroupHeaderHtml('그 외 물건', othersList.length, false) + othersList.map((m) => managedCardHtml(m)).join('');
+      }
+    }
+    listEl.innerHTML = listHtml;
     ensureManagedImagesLoaded(list);
     syncManagedMap();
   };
@@ -1436,6 +1543,95 @@
       esc(idx.districtCount || (idx.districts || []).length) + '개 구 · ' + esc(fmtBytes(idx.totalBytes)) +
       (genLabel ? ' · 수집일 ' + esc(genLabel) : '') +
       ' · 출처: 국토교통부 건축물대장(건축HUB) 표제부';
+  };
+
+  // ── 활동로그 탭 — 공유드라이브의 전체 활동 기록 ──────────────────
+  const activityBuildingName = (a) => {
+    if (!a) return '';
+    const m = a.buildingKey ? managedByKey(a.buildingKey) : null;
+    return (m && m.name) || a.buildingName || a.address || '(물건명 없음)';
+  };
+
+  const activityRowHtml = (a) => {
+    const pf = detailProposalFile(a);
+    const key = a.buildingKey || '';
+    const who = Core.activityUserName(a);
+    const name = activityBuildingName(a);
+    const dateTime = Core.activityDateTimeLabel(a);
+    return '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-1.5 cursor-pointer hover:border-fastfive-light/60 hover:shadow-md transition" data-testid="activity-card" data-action="open-activity-building" data-key="' + esc(key) + '" data-actid="' + esc(a.id || '') + '" data-type="' + esc(a.type || '') + '">' +
+      '<div class="flex flex-wrap items-center gap-1.5">' +
+        '<span class="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-extrabold tabular-nums" data-testid="activity-datetime">' + esc(dateTime) + '</span>' +
+        '<span class="px-2 py-0.5 rounded-md text-[11px] font-bold ' + typeBadgeClass(a.type) + '" data-testid="activity-type">' + esc(Core.activityTypeLabel(a.type)) + '</span>' +
+        (a.createdAt ? '<span class="ml-auto text-[10.5px] text-slate-500 tabular-nums">입력 ' + esc(dateLabel(a.createdAt)) + '</span>' : '') +
+      '</div>' +
+      '<div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">' +
+        '<div class="text-[13.5px] font-extrabold text-slate-900 break-all min-w-0" data-testid="activity-building">' + esc(name) + '</div>' +
+        (who ? '<div class="text-[11px] text-slate-600 shrink-0" data-testid="activity-user">담당 <b class="font-bold text-slate-800">' + esc(who) + '</b></div>' : '') +
+      '</div>' +
+      (a.content ? '<div class="text-[12.5px] text-slate-700 whitespace-pre-wrap break-words">' + esc(a.content) + '</div>' : '') +
+      '<div class="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">' +
+        (pf
+          ? '<button type="button" data-action="open-proposal-file" data-key="' + esc(key) + '" data-actid="' + esc(a.id || '') + '" data-testid="activity-proposal-btn" class="px-2.5 py-1.5 bg-fastfive-main text-white text-[11px] font-bold rounded-lg hover:bg-fastfive-dark whitespace-nowrap">제안서 열기 →</button>'
+          : '') +
+        '<button type="button" data-action="open-activity-building" data-key="' + esc(key) + '" data-testid="activity-detail-btn" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100 whitespace-nowrap">물건 상세 →</button>' +
+      '</div>' +
+    '</div>';
+  };
+
+  const renderActivityLog = () => {
+    const listEl = $('activity-list');
+    const tabsEl = $('activity-filter-tabs');
+    if (!listEl) return;
+    const countEl = $('activity-count');
+    if (countEl) countEl.textContent = String(state.activities.length);
+    const reloadBtn = $('activity-reload');
+    if (reloadBtn) reloadBtn.classList.toggle('hidden', !state.auth);
+    const activeType = state.activityLog.type || 'all';
+
+    if (!state.auth) {
+      if (tabsEl) tabsEl.innerHTML = '';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4" data-testid="activity-login">' +
+        '<div class="text-[13.5px] font-extrabold text-slate-900">활동로그를 보려면 로그인해 주세요</div>' +
+        '<div class="mt-1 text-[12px] text-slate-500 leading-relaxed">회사 계정(@fastfive.co.kr)으로 Google 로그인하면 공유드라이브에 쌓인 전체 활동 기록(통화·미팅·제안서·메모)을 활동 날짜·시간 최신순으로 봅니다.</div>' +
+        '<div class="mt-3">' + canLoginBox() + '</div></div>';
+      return;
+    }
+    if (state.activitiesLoading && !state.activitiesLoaded) {
+      if (tabsEl) tabsEl.innerHTML = '';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center text-[13px] text-slate-400">활동 기록을 불러오는 중…</div>';
+      return;
+    }
+    if (state.activitiesError) {
+      if (tabsEl) tabsEl.innerHTML = '';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-center">' +
+        '<div class="text-[13px] font-bold text-rose-600">' + esc(state.activitiesError) + '</div>' +
+        '<button type="button" data-action="reload-activities" class="mt-3 px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200">다시 불러오기</button></div>';
+      return;
+    }
+    const counts = Core.activityTypeCounts(state.activities);
+    if (tabsEl) {
+      tabsEl.innerHTML = Core.ACTIVITY_LOG_TABS.map((t) => {
+        const on = activeType === t.key;
+        return '<button type="button" role="tab" aria-selected="' + (on ? 'true' : 'false') + '" data-action="set-activity-type" data-type="' + esc(t.key) + '" data-testid="activity-tab-' + esc(t.key) + '" ' +
+          'class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-extrabold border ' +
+          (on ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100') + '">' +
+          esc(t.label) + ' <span class="tabular-nums ' + (on ? 'text-white/85' : 'text-slate-500') + '">' + esc(String(counts[t.key] || 0)) + '</span></button>';
+      }).join('');
+    }
+    if (!state.activities.length) {
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center" data-testid="activity-empty">' +
+        '<div class="text-[14px] font-extrabold text-slate-800">아직 활동 기록이 없습니다</div>' +
+        '<div class="mt-1 text-[12px] text-slate-500">물건을 열어 첫 통화·미팅·제안서·메모를 남겨 보세요.</div></div>';
+      return;
+    }
+    const items = Core.filterActivities(state.activities, activeType);
+    if (!items.length) {
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center" data-testid="activity-empty-type">' +
+        '<div class="text-[14px] font-extrabold text-slate-800">' + esc(Core.activityTypeLabel(activeType)) + ' 기록이 없습니다</div>' +
+        '<button type="button" data-action="set-activity-type" data-type="all" class="mt-3 px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200">전체 보기</button></div>';
+      return;
+    }
+    listEl.innerHTML = items.map((a) => activityRowHtml(a)).join('');
   };
 
   const renderDetail = () => {
@@ -1569,7 +1765,7 @@
             '<div class="flex flex-wrap items-center gap-2">' +
               '<span class="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-extrabold tabular-nums" data-testid="timeline-date">' + esc(Core.activityDateTimeLabel(a)) + '</span>' +
               '<span class="px-2 py-0.5 rounded-md text-[11px] font-bold ' + typeBadgeClass(a.type) + '">' + esc(Core.activityTypeLabel(a.type)) + '</span>' +
-              '<span class="text-[11px] text-slate-400">' + esc(a.userName || a.userEmail || '') + (a.createdAt ? ' · ' + esc(dateLabel(a.createdAt)) : '') + '</span>' +
+              '<span class="text-[11px] text-slate-400">' + esc(Core.activityUserName(a)) + (a.createdAt ? ' · ' + esc(dateLabel(a.createdAt)) : '') + '</span>' +
             '</div>' +
             (a.content ? '<div class="mt-1.5 text-[13px] text-slate-700 whitespace-pre-wrap break-words">' + esc(a.content) + '</div>' : '') +
             (pf ? '<div class="mt-2 flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">' +
@@ -1672,16 +1868,20 @@
   };
 
   const renderTabs = () => {
-    const tab = state.tab === 'search' ? 'search' : 'managed';
+    const tab = (state.tab === 'search' || state.tab === 'activity') ? state.tab : 'managed';
     const tm = $('tab-managed');
+    const ta = $('tab-activity');
     const ts = $('tab-search');
     const on = 'px-4 py-2 rounded-lg text-xs font-extrabold bg-fastfive-main text-white';
     const off = 'px-4 py-2 rounded-lg text-xs font-extrabold text-slate-600 hover:bg-slate-100';
     if (tm) tm.className = tab === 'managed' ? on : off;
+    if (ta) ta.className = tab === 'activity' ? on : off;
     if (ts) ts.className = tab === 'search' ? on : off;
     const mv = $('managed-view');
+    const av = $('activity-view');
     const sv = $('search-view');
     if (mv) mv.classList.toggle('hidden', tab !== 'managed');
+    if (av) av.classList.toggle('hidden', tab !== 'activity');
     if (sv) sv.classList.toggle('hidden', tab !== 'search');
   };
 
@@ -1692,6 +1892,7 @@
     renderTabs();
     renderManaged();
     renderResults();
+    renderActivityLog();
     if (state.detail.building) renderDetail();
     if (state.manageForm) renderManageForm();
     if (state.picker.open) renderPicker();
@@ -1757,6 +1958,25 @@
     }
     if (state.mapApi) state.mapApi.focus(branchMapItem(b));
     toast(b.name + ' · ' + b.address);
+  };
+
+  // 활동로그 행 → 물건 상세. 등록 물건이면 그 물건으로, 아니면 건축물대장 데이터·활동 기록의 이름/주소로 연다.
+  const openActivityBuilding = (key) => {
+    if (!key) return;
+    const m = managedByKey(key);
+    if (m) { openDetail(managedToBuilding(m)); return; }
+    const b = findBuildingByKey(key);
+    if (b) { openDetail(b); return; }
+    const a = state.activities.find((x) => x && x.buildingKey === key) || null;
+    if (!a) { toast('연결된 물건을 찾지 못했습니다.'); return; }
+    const pseudo = {
+      key: key, name: a.buildingName || '', road: a.address || '', jibun: '', district: a.district || '', dong: '',
+      bldDong: '', use: '', totArea: 0, platArea: 0, archArea: 0, floorsAbove: 0, floorsBelow: 0,
+      approved: '', height: 0, households: 0
+    };
+    pseudo.address = pseudo.road;
+    pseudo.searchText = '';
+    openDetail(pseudo);
   };
 
   const openDetail = (building) => {
@@ -1875,7 +2095,9 @@
 
   // 지도 범례·카테고리 칩 클릭 — '전체' / 작업모드 6종 / 'FF지점' (다시 누르면 해제)
   const onCategoryClick = (key) => {
-    if (state.tab !== 'managed') return;
+    if (state.tab === 'search') return;
+    const fromActivity = state.tab === 'activity';
+    if (fromActivity) state.tab = 'managed'; // 활동로그에서 범례를 누르면 VC매물 탭으로 돌아와 적용
     if (key === 'ALL') {
       state.managed.ffOnly = false;
       state.managed.workMode = '';
@@ -1889,7 +2111,7 @@
     }
     const msel = $('m-mode');
     if (msel) msel.value = state.managed.workMode || '';
-    renderManaged();
+    if (fromActivity) renderAll(); else renderManaged();
   };
 
   const openManageForm = (building, existing) => {
@@ -1923,7 +2145,8 @@
       name: m ? (m.name || '') : '',
       grade: m ? (m.grade || '') : '',
       workMode: m ? (Core.normalizeWorkMode(m.workMode) || '상담중') : '상담중',
-      manager: m ? (m.manager || '') : '',
+      manager: m ? (Core.reconcileManagedManager(m).manager || '') : '',
+      managerEmail: m ? (Core.reconcileManagedManager(m).managerEmail || '') : '',
       note: m ? (m.note || '') : '',
       proposalFile: (m && m.proposalFile) ? Object.assign({}, m.proposalFile) : null,
       imageCategories: cats,
@@ -2004,6 +2227,16 @@
     const b = f.building || {};
     const gradeOpts = '<option value="">등급 미지정</option>' + Core.GRADES.map((g) => '<option value="' + esc(g) + '"' + (f.grade === g ? ' selected' : '') + '>' + esc(g) + '</option>').join('');
     const modeOpts = Core.WORK_MODES.map((w) => '<option value="' + esc(w.key) + '"' + (f.workMode === w.key ? ' selected' : '') + '>' + esc(w.key) + '</option>').join('');
+    // 담당자: 명단(vc이름.xlsx)에서 고른다. 명단에 없는 기존 자유 입력 이름은 그대로 선택지로 남겨 상실하지 않게 한다.
+    const rosterHasManager = Core.TEAM_MEMBERS.some((x) => x.name === f.manager);
+    const legacyManager = (f.manager && !rosterHasManager) ? f.manager : '';
+    const managerOpts = '<option value="">담당자 없음</option>' +
+      Core.TEAM_MEMBERS.map((x) => '<option value="' + esc(x.name) + '"' + (f.manager === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') +
+      (legacyManager ? '<option value="' + esc(legacyManager) + '" selected>' + esc(legacyManager) + ' (명단에 없음)</option>' : '');
+    const managerMember = Core.teamMemberFromValue(f.manager);
+    const managerEmailText = managerMember
+      ? managerMember.email
+      : (f.manager ? '명단에 없는 이름이라 이메일이 저장되지 않습니다' : '명단에서 고르면 담당자 이메일도 함께 저장됩니다');
     const catOptions = (exclude) => f.imageCategories.filter((c) => c !== exclude)
       .map((c) => '<option value="' + esc(c) + '">' + esc(c) + '</option>').join('');
     const imageTileHtml = (im, i) => {
@@ -2070,7 +2303,8 @@
           '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-mode">작업모드</label>' +
             '<select id="mf-mode" data-testid="manage-mode" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white">' + modeOpts + '</select></div>' +
           '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-manager">담당자</label>' +
-            '<input id="mf-manager" type="text" value="' + esc(f.manager) + '" placeholder="담당자 이름" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white" /></div>' +
+            '<select id="mf-manager" data-testid="manage-manager" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40">' + managerOpts + '</select>' +
+            '<div id="mf-manager-email" class="mt-1 text-[10.5px] text-slate-400 truncate">' + esc(managerEmailText) + '</div></div>' +
           '<div><label class="block text-[11px] font-bold text-slate-500 mb-1">제안서 JSON</label>' +
             (pf ? '<div class="flex flex-wrap items-center gap-2 text-[12px]"><span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-fastfive-bg text-fastfive-main font-bold"><span class="px-1 rounded bg-white text-[10px]">' + esc(pf.district || '') + '</span>' + esc(pf.addressLabel || pf.fileName) + '</span>' +
               '<button type="button" data-action="open-picker" data-target="managed" class="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-bold text-slate-600 hover:bg-slate-100">다른 제안서</button>' +
@@ -2141,7 +2375,9 @@
         dong: f.dong || b.dong || '',
         grade: f.grade || '',
         workMode: Core.normalizeWorkMode(f.workMode) || '상담중',
-        manager: String(f.manager || '').trim(),
+        // 담당자는 명단의 한글 이름 + 이메일을 함께 저장한다(명단에 없는 옛 이름은 이메일 없이 그대로)
+        manager: (Core.teamMemberFromValue(f.manager) || { name: String(f.manager || '').trim() }).name,
+        managerEmail: (Core.teamMemberFromValue(f.manager) || { email: '' }).email,
         note: String(f.note || '').trim(),
         snapshot: {
           use: b.use || '', totArea: Number(b.totArea) || 0, platArea: Number(b.platArea) || 0, archArea: Number(b.archArea) || 0,
@@ -2210,7 +2446,7 @@
       date: f.date,
       time: f.time,
       userEmail: state.auth.email,
-      userName: String(state.auth.email || '').split('@')[0],
+      userName: Core.userNameForEmail(state.auth.email), // 명단의 한글 이름으로 저장
       proposalFile: f.type === 'proposal' ? f.proposalFile : null
     };
     const v = Core.validateActivityInput(input);
@@ -2339,13 +2575,36 @@
     }
     if (action === 'reload-activities') { loadActivities(); return; }
     if (action === 'set-tab') {
-      const tab = target.getAttribute('data-tab') === 'search' ? 'search' : 'managed';
+      const rawTab = target.getAttribute('data-tab');
+      const tab = (rawTab === 'search' || rawTab === 'activity') ? rawTab : 'managed';
       if (state.tab !== tab) {
         state.tab = tab;
         state.geo.fitPending = true;
-        cancelGeocodeScope(tab === 'managed' ? 'search' : 'managed');
+        if (tab === 'search') cancelGeocodeScope('managed');
+        else cancelGeocodeScope('search');
+        if (tab === 'activity' && state.auth && !state.activitiesLoaded && !state.activitiesLoading) loadActivities();
         renderAll();
       }
+      return;
+    }
+    if (action === 'set-managed-scope') {
+      const scope = target.getAttribute('data-scope') === 'mine' ? 'mine' : 'all';
+      if (state.managed.scope !== scope) {
+        state.managed.scope = scope;
+        renderManaged();
+      }
+      return;
+    }
+    if (action === 'set-activity-type') {
+      const type = target.getAttribute('data-type') || 'all';
+      if (state.activityLog.type !== type) {
+        state.activityLog.type = type;
+        renderActivityLog();
+      }
+      return;
+    }
+    if (action === 'open-activity-building') {
+      openActivityBuilding(target.getAttribute('data-key'));
       return;
     }
     if (action === 'reload-managed') { loadManagedProperties(); return; }
@@ -2631,7 +2890,6 @@
         const f = state.manageForm;
         if (!f) return;
         if (e.target.id === 'mf-name') f.name = e.target.value;
-        else if (e.target.id === 'mf-manager') f.manager = e.target.value;
         else if (e.target.id === 'mf-note') f.note = e.target.value;
         else if (e.target.id === 'mf-new-category') { f.newCategory = e.target.value; if (f.categoryError) { f.categoryError = ''; const errEl = managePanel.querySelector('[data-testid="manage-category-error"]'); if (errEl) errEl.remove(); } }
       });
@@ -2640,6 +2898,17 @@
         if (!f) return;
         if (e.target.id === 'mf-grade') { f.grade = e.target.value; return; }
         if (e.target.id === 'mf-mode') { f.workMode = e.target.value; return; }
+        if (e.target.id === 'mf-manager') {
+          f.manager = e.target.value || '';
+          const mem = Core.teamMemberFromValue(f.manager);
+          f.managerEmail = mem ? mem.email : '';
+          const emEl = $('mf-manager-email');
+          if (emEl) {
+            emEl.textContent = mem ? mem.email : (f.manager ? '명단에 없는 이름이라 이메일이 저장되지 않습니다' : '명단에서 고르면 담당자 이메일도 함께 저장됩니다');
+            emEl.classList.toggle('truncate', !!mem);
+          }
+          return;
+        }
         if (e.target.id === 'mf-images') {
           const added = addImagesToForm(f, f.activeCategory, e.target.files);
           e.target.value = '';

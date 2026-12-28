@@ -167,6 +167,40 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('districtFileUrl: 한글 파일명 인코딩', core.districtFileUrl('leads', '서울_강남구.json') === 'leads/' + encodeURIComponent('서울_강남구.json'));
 }
 
+// ── 4-2. 팀원 명단·담당자 보정·활동로그 (2026-12-28) ──
+{
+  check('TEAM_MEMBERS: vc이름.xlsx 명단 7명', core.TEAM_MEMBERS.length === 7 && core.teamMemberByEmail('jb.youk@fastfive.co.kr').name === '육재복');
+  check('teamMemberByEmail: 대소문자·공백 무시', core.teamMemberByEmail(' JK.PARK@fastfive.co.kr ').name === '박재규');
+  check('teamMemberByName: 명단에 없는 이름 → null', core.teamMemberByName('홍길동') === null && core.teamMemberByName('김정호').email === 'jungho.k@fastfive.co.kr');
+  check('teamMemberFromValue: 이름·이메일·이메일 앞부분 모두 매칭', core.teamMemberFromValue('김영도').email === 'youngdo.k@fastfive.co.kr' && core.teamMemberFromValue('ty.lee@fastfive.co.kr').name === '이태연' && core.teamMemberFromValue('gw.jun').name === '전계웅');
+  const r1 = core.reconcileManagedManager({ buildingKey: '1', manager: '김정호' });
+  check('reconcileManagedManager: 이름만 있는 기존 물건 → managerEmail 보정', r1.manager === '김정호' && r1.managerEmail === 'jungho.k@fastfive.co.kr');
+  const r2 = core.reconcileManagedManager({ buildingKey: '1', manager: '', managerEmail: 'Junseok.K@fastfive.co.kr' });
+  check('reconcileManagedManager: 이메일만 있으면 한글 이름 보정', r2.manager === '김준석' && r2.managerEmail === 'junseok.k@fastfive.co.kr');
+  const r3 = core.reconcileManagedManager({ buildingKey: '1', manager: '홍길동', managerEmail: '' });
+  check('reconcileManagedManager: 명단에 없는 기존 이름은 그대로 둔다', r3.manager === '홍길동' && r3.managerEmail === '');
+  check('isManagedByEmail: 내 담당 판별(이메일 대소문자 무시)', core.isManagedByEmail({ manager: '박재규' }, 'JK.PARK@fastfive.co.kr') === true && core.isManagedByEmail({ manager: '김정호' }, 'jk.park@fastfive.co.kr') === false);
+  check('activityUserName: userEmail 명단 매칭 → 한글 이름', core.activityUserName({ userEmail: 'youngdo.k@fastfive.co.kr', userName: 'youngdo.k' }) === '김영도');
+  check('activityUserName: userName이 이메일 앞부분만 있어도 한글 이름', core.activityUserName({ userEmail: '', userName: 'jb.youk' }) === '육재복');
+  check('activityUserName: 명단에 없으면 저장된 이름·이메일 앞부분 유지', core.activityUserName({ userEmail: 'guest@other.com', userName: 'guest' }) === 'guest' && core.activityUserName({ userEmail: 'guest@other.com', userName: '' }) === 'guest');
+  check('userNameForEmail: 새 기록은 명단 한글 이름으로 저장', core.userNameForEmail('ty.lee@fastfive.co.kr') === '이태연' && core.userNameForEmail('new@other.com') === 'new');
+  const acts = [
+    { id: 'a', buildingKey: 'k1', type: 'call', date: '2026-12-24', time: '09:00', createdAt: '2026-12-24T00:10:00Z' },
+    { id: 'b', buildingKey: 'k1', type: 'meeting', date: '2026-12-24', time: '15:30', createdAt: '2026-12-24T00:05:00Z' },
+    { id: 'c', buildingKey: 'k2', type: 'proposal', date: '2026-12-25', time: '10:00', createdAt: '2026-12-25T01:00:00Z', proposalFile: { fileId: 'f1', fileName: 'a.json' } },
+    { id: 'd', buildingKey: 'k2', type: 'note', date: '2026-12-23', time: '08:00', createdAt: '2026-12-23T00:00:00Z' },
+    { id: 'e', buildingKey: 'k3', type: 'call', date: '2026-12-26', time: '11:00', createdAt: '2026-12-26T02:00:00Z', proposalFile: { fileId: 'f2', fileName: 'b.json' } }
+  ];
+  check('sortActivities: 활동 날짜·시간 최신순', core.sortActivities(acts).map((a) => a.id).join(',') === 'e,c,b,a,d');
+  check('sortActivities: 같은 날짜·시간이면 입력 시각(createdAt) 최신순', core.sortActivities([
+    { id: 'x', type: 'call', date: '2026-12-24', time: '09:00', createdAt: '2026-12-24T00:01:00Z' },
+    { id: 'y', type: 'call', date: '2026-12-24', time: '09:00', createdAt: '2026-12-24T00:09:00Z' }
+  ]).map((a) => a.id).join(',') === 'y,x');
+  check('activityTypeCounts: 전체·유형별 건수', JSON.stringify(core.activityTypeCounts(acts)) === JSON.stringify({ all: 5, call: 2, meeting: 1, proposal: 2, note: 1 }));
+  check('filterActivities: 유형별 필터도 같은 최신순', core.filterActivities(acts, 'call').map((a) => a.id).join(',') === 'e,a' && core.filterActivities(acts, 'meeting').map((a) => a.id).join(',') === 'b' && core.filterActivities(acts, 'all').map((a) => a.id).join(',') === 'e,c,b,a,d');
+  check('filterActivities: 제안서 유형은 제안서 파일이 연결된 기록도 포함', core.filterActivities(acts, 'proposal').map((a) => a.id).join(',') === 'e,c');
+}
+
 // ── 5. 수집 스크립트 (fetch-bldrgst.mjs) ──
 {
   const table = fetchMod.loadSeoulDongTable();
