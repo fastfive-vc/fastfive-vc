@@ -1912,6 +1912,20 @@
         applySiteMap('', 'VWORLD', '', false);
         setSiteMapMsg(null);
       };
+      // 저장본을 불러왔거나 이전에 저장된 자동 생성 위치도가 정사각형(제안서·대시보드 카드 비율)이 아니면
+      // 예전 가로(1200×560) 캡처라도 같은 주소로 정사각형 위치도를 자동으로 다시 만든다. 직접 올린 이미지(UPLOAD)는 그대로 둔다.
+      useEffect(() => {
+        if (!siteMapImg || mapSource === 'UPLOAD') return undefined;
+        let cancelled = false;
+        (async () => {
+          const dims = await loadImageNaturalSize(siteMapImg);
+          if (cancelled || !dims || !dims.w || !dims.h) return;
+          if (Math.abs(dims.w - dims.h) <= Math.max(dims.w, dims.h) * 0.03) return;
+          const addr = siteMapAddrRef.current || address;
+          if (addr) autoSiteMap(addr, true);
+        })();
+        return () => { cancelled = true; };
+      }, [siteMapImg, mapSource]);
       // 준공 자산 매각자료의 순운영수익(NOI) 계산에 쓰는 운영비율(연 임대수익 대비 %)
       const [opexRate, setOpexRate] = useState(() => {
         try {
@@ -4902,260 +4916,6 @@
                   </div>
                 )}
 
-                {showDriveModal && (
-                  <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4" onClick={closeDriveModal}>
-                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-auto" onClick={(e) => e.stopPropagation()} data-testid="drive-modal">
-                      <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100">
-                        <div>
-                          <div className="text-base font-extrabold text-slate-900">Google 드라이브 저장소</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">회사 계정(fastfive.co.kr)으로 Google 로그인을 하고, 회사 공유드라이브의 구(자치구) 폴더에 날짜·버전별 JSON 파일로 직접 저장합니다.</div>
-                        </div>
-                        <button type="button" data-testid="drive-close" onClick={closeDriveModal} className="text-slate-400 hover:text-slate-700 shrink-0">
-                          <Icon name="x" size={18} />
-                        </button>
-                      </div>
-                      <div className="px-5 py-4 space-y-4">
-                        <div className="space-y-1.5">
-                          <label className="text-xs font-bold text-slate-700">Google OAuth 클라이언트 ID <span className="font-normal text-slate-400">— 웹 애플리케이션 OAuth 2.0 클라이언트 ID</span></label>
-                          <input
-                            type="text"
-                            data-testid="drive-client-id"
-                            value={driveCfg.clientId || ''}
-                            onChange={(e) => updateDriveCfg({ clientId: e.target.value })}
-                            placeholder="1234567890-xxxxxxxx.apps.googleusercontent.com"
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-                          />
-                          <div className="text-[11px] text-slate-500 leading-relaxed">클라이언트 ID는 이 브라우저(localStorage)에만 저장되며 사이트에는 포함되지 않습니다. Google Cloud 콘솔에서 Drive API 사용 설정, OAuth 동의 화면 <b>내부(Internal)</b>, 승인된 자바스크립트 원본 <code>https://fastfive-vc.github.io</code> 를 등록해야 합니다.</div>
-                        </div>
-
-                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                          {driveAuth ? (
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="text-[11px] text-slate-500">로그인한 계정</div>
-                                <div data-testid="drive-email" className="text-xs font-bold text-slate-800 truncate">{driveAuth.email}</div>
-                              </div>
-                              <button
-                                type="button"
-                                data-testid="drive-logout-btn"
-                                onClick={handleDriveLogout}
-                                className="px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
-                              >
-                                로그아웃
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="text-[11px] text-slate-500 leading-relaxed">
-                                저장·불러오기를 누르면 Google 로그인 창이 열립니다.<br />
-                                <span className="text-slate-400">회사 계정(@fastfive.co.kr)만 사용할 수 있습니다.</span>
-                              </div>
-                              <button
-                                type="button"
-                                data-testid="drive-login-btn"
-                                disabled={driveLoggingIn || !!driveBusy}
-                                onClick={handleDriveLogin}
-                                className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
-                              >
-                                {driveLoggingIn ? '로그인 중…' : 'Google 로그인'}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {driveMsg && (
-                          <div data-testid="drive-msg" className={`rounded-lg border p-2.5 text-[11px] font-semibold ${driveMsg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : driveMsg.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
-                            {driveMsg.text}
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid="drive-load-btn"
-                            disabled={!!driveBusy || driveLoggingIn}
-                            onClick={handleDriveLoad}
-                            className="px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            <Icon name="upload" size={14} /> {driveBusy === 'load' ? '불러오는 중…' : '드라이브에서 불러오기'}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="drive-save-btn"
-                            disabled={!!driveBusy || driveLoggingIn}
-                            onClick={handleDriveSave}
-                            className="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            <Icon name="cloud" size={14} /> {driveBusy === 'save' ? '저장 중…' : '드라이브에 저장'}
-                          </button>
-                        </div>
-
-                        <div className="rounded-lg border border-slate-200 overflow-hidden">
-                          <div className="flex items-start justify-between gap-2 px-3 py-2.5 bg-slate-50 border-b border-slate-100">
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-800">저장된 프로젝트</div>
-                              <div className="text-[10.5px] text-slate-500 mt-0.5 leading-relaxed">구 폴더를 누르면 그 안의 저장 파일을 최신순으로 보고, 검색어로 전체 구 폴더의 파일을 찾을 수 있습니다. 파일을 누르면 바로 대시보드에 열립니다.</div>
-                            </div>
-                            <button
-                              type="button"
-                              data-testid="drive-list-refresh-btn"
-                              disabled={!!driveBusy || driveLoggingIn}
-                              onClick={handleDriveList}
-                              className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                            >
-                              <Icon name="refresh-cw" size={13} /> {driveBusy === 'list' ? '목록 불러오는 중…' : '목록불러오기'}
-                            </button>
-                          </div>
-                          <div className="px-3 py-2 border-b border-slate-100 bg-white">
-                            <div className="relative">
-                              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"><Icon name="search" size={13} /></span>
-                              <input
-                                type="text"
-                                data-testid="drive-search-input"
-                                value={driveSearch}
-                                onChange={(e) => handleDriveSearchChange(e.target.value)}
-                                placeholder="파일명·주소·구 이름으로 검색 (예: 석촌동, 송파구)"
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="w-full pl-7 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-                              />
-                              {driveSearch && (
-                                <button
-                                  type="button"
-                                  data-testid="drive-search-clear"
-                                  onClick={handleDriveSearchClear}
-                                  aria-label="검색어 지우기"
-                                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-                                >
-                                  <Icon name="x" size={12} />
-                                </button>
-                              )}
-                            </div>
-                            {driveSearchActive && (
-                              <div data-testid="drive-search-summary" className="text-[10.5px] text-slate-500 mt-1.5">
-                                {Array.isArray(driveAllItems)
-                                  ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개"
-                                  : '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 주세요.'}
-                              </div>
-                            )}
-                          </div>
-                          {!driveSearchActive && driveFolder && (
-                            <div data-testid="drive-folder-bar" className="flex items-center justify-between gap-2 px-3 py-2 bg-fastfive-bg/60 border-b border-slate-100">
-                              <div className="min-w-0">
-                                <div className="text-[10.5px] text-slate-500">저장 루트 / 폴더</div>
-                                <div data-testid="drive-folder-path" className="text-xs font-bold text-slate-800 truncate flex items-center gap-1">
-                                  <Icon name="folder" size={13} className="text-fastfive-main" />
-                                  <span className="truncate">{(driveFolder.name || driveFolder.district || driveFolder.folderName || '구')}</span>
-                                  <span className="font-normal text-slate-500 shrink-0">· {driveFolderItems.length}개</span>
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  data-testid="drive-back-btn"
-                                  disabled={!!driveBusy || driveLoggingIn}
-                                  onClick={handleDriveFolderBack}
-                                  className="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1 disabled:opacity-50"
-                                >
-                                  <Icon name="arrow-left" size={12} /> 뒤로
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid="drive-all-folders-btn"
-                                  disabled={!!driveBusy || driveLoggingIn}
-                                  onClick={handleDriveFolderBack}
-                                  className="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 disabled:opacity-50"
-                                >
-                                  전체 폴더
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                          {!driveSearchActive && !driveFolder && driveFolders.length > 0 && (
-                            <div data-testid="drive-folders-summary" className="px-3 py-1.5 text-[10.5px] text-slate-500 bg-slate-50/60 border-b border-slate-100">
-                              구 폴더 {driveFolders.length}개 · 저장 파일 {driveFoldersTotalFiles}개
-                            </div>
-                          )}
-                          <div data-testid="drive-list" className="max-h-72 overflow-auto divide-y divide-slate-100">
-                            {driveSearchActive ? (
-                              driveSearchItems.length === 0 ? (
-                                <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
-                                  {!Array.isArray(driveAllItems)
-                                    ? '검색할 목록이 없습니다. Google 로그인 후 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.'
-                                    : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다."}
-                                </div>
-                              ) : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search'))
-                            ) : driveFolder ? (
-                              !driveFolderLoaded ? (
-                                <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
-                                  {driveBusy === 'folder'
-                                    ? "'" + (driveFolder.name || driveFolder.district || '') + "' 폴더의 저장 파일을 불러오는 중…"
-                                    : '폴더를 눌러 저장 파일을 불러옵니다.'}
-                                </div>
-                              ) : driveFolderItems.length === 0 ? (
-                                <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
-                                  이 폴더에 저장된 파일이 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요.
-                                </div>
-                              ) : driveFolderItems.map((item, idx) => driveFileRow(item, idx, 'folder'))
-                            ) : driveFolders.length === 0 ? (
-                              <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
-                                {driveBusy === 'list'
-                                  ? '저장된 구 폴더 목록을 불러오는 중…'
-                                  : driveFoldersLoaded
-                                    ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.'
-                                    : (driveAuth
-                                      ? '[목록불러오기]를 누르면 드라이브의 구 폴더 목록을 불러옵니다.'
-                                      : 'Google 로그인 후 [목록불러오기]를 누르면 저장된 구 폴더를 불러옵니다.')}
-                              </div>
-                            ) : driveFolders.map((folder, idx) => {
-                              const folderId = folder.folderId || folder.id;
-                              const folderName = folder.name || folder.district || folder.folderName || '';
-                              return (
-                                <button
-                                  key={(folderId || 'folder') + '-' + idx}
-                                  type="button"
-                                  data-testid="drive-folder-item"
-                                  data-folder-id={folderId || ''}
-                                  data-folder-name={folderName}
-                                  data-file-count={folder.count || 0}
-                                  disabled={!!driveBusy || driveLoggingIn}
-                                  onClick={() => handleDriveFolderOpen(folder)}
-                                  className="w-full text-left px-3 py-2 hover:bg-slate-50 disabled:opacity-50 flex items-center justify-between gap-2"
-                                >
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <Icon name="folder" size={15} className="text-fastfive-main" />
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-bold text-slate-800 truncate">{folderName}</div>
-                                      <div className="text-[10.5px] text-slate-500 mt-0.5 truncate">
-                                        {folder.latestDate
-                                          ? '최근 저장 ' + (folder.latestDateLabel || folder.latestDate) + (folder.latestAddressLabel ? ' · ' + folder.latestAddressLabel : '')
-                                          : '저장 파일 없음'}
-                                      </div>
-                                    </div>
-                                  </div>
-                                  <div className="text-[11px] font-bold text-slate-600 shrink-0 tabular-nums" data-testid="drive-folder-count">{folder.count || 0}개</div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        <div className="text-[11px] text-slate-500 leading-relaxed space-y-1">
-                          <div>현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 폴더 아래 그 구 폴더에 <code>&lt;주소&gt;_&lt;YYMMDD&gt;_v1.json</code> 파일로 저장합니다(없는 구 폴더는 자동 생성).</div>
-                          <div>같은 날 같은 주소를 다시 저장하면 기존 파일을 덮어쓰지 않고 <b>v1.1 → v1.2</b> 순으로 새 버전 파일을 만듭니다. 날짜가 바뀌면 그 날 v1부터 다시 시작합니다.</div>
-                          <div><b>저장된 프로젝트</b>는 저장 루트 아래 구 폴더(<code>_백업</code> 등 구 폴더가 아닌 항목 제외)를 폴더명 목록으로 보여 주며(저장 파일이 없는 빈 폴더는 제외), 폴더를 누르면 그 안의 저장 파일을 주소 가나다순(같은 주소는 v1 → v1.1 순)으로 보여 줍니다. 항목을 누르면 그 파일을 읽어 화면에 바로 적용합니다.</div>
-                          <div>검색칸에 입력하면 구 폴더와 무관하게 <b>전체 구 폴더의 저장 파일</b>을 파일명·주소·구 이름으로 걸러 보여 주고(결과에 구 폴더명 표시), 검색어를 지우면 폴더 목록으로 돌아갑니다.</div>
-                          <div><b>드라이브에서 불러오기</b>는 현재 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽습니다(같은 주소 파일이 없으면 그 구 폴더의 가장 최근 파일).</div>
-                          <div>현재 화면의 대지 조건과 ALT 4개가 저장 대상이며, API 키·위치도 이미지·규모도 입력은 이 브라우저에만 남습니다. 기존 <b>Data 저장</b>·<b>Data 열기</b>(로컬 파일)도 그대로 쓸 수 있습니다.</div>
-                          <div><b>로그인한 회사 계정이 저장 공유드라이브와 저장 루트 폴더에 접근 권한이 있어야</b> 저장·불러오기가 됩니다. 권한이 없으면 Drive API 오류로 안내됩니다.</div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 {showApiModal && (
                   <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4" onClick={() => setShowApiModal(false)}>
                     <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
@@ -6971,6 +6731,261 @@
               })}
             </div>
           )}
+
+          {showDriveModal && (
+            <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4" onClick={closeDriveModal}>
+              <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-auto" onClick={(e) => e.stopPropagation()} data-testid="drive-modal">
+                <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100">
+                  <div>
+                    <div className="text-base font-extrabold text-slate-900">Google 드라이브 저장소</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">회사 계정(fastfive.co.kr)으로 Google 로그인을 하고, 회사 공유드라이브의 구(자치구) 폴더에 날짜·버전별 JSON 파일로 직접 저장합니다.</div>
+                  </div>
+                  <button type="button" data-testid="drive-close" onClick={closeDriveModal} className="text-slate-400 hover:text-slate-700 shrink-0">
+                    <Icon name="x" size={18} />
+                  </button>
+                </div>
+                <div className="px-5 py-4 space-y-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700">Google OAuth 클라이언트 ID <span className="font-normal text-slate-400">— 웹 애플리케이션 OAuth 2.0 클라이언트 ID</span></label>
+                    <input
+                      type="text"
+                      data-testid="drive-client-id"
+                      value={driveCfg.clientId || ''}
+                      onChange={(e) => updateDriveCfg({ clientId: e.target.value })}
+                      placeholder="1234567890-xxxxxxxx.apps.googleusercontent.com"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
+                    />
+                    <div className="text-[11px] text-slate-500 leading-relaxed">클라이언트 ID는 이 브라우저(localStorage)에만 저장되며 사이트에는 포함되지 않습니다. Google Cloud 콘솔에서 Drive API 사용 설정, OAuth 동의 화면 <b>내부(Internal)</b>, 승인된 자바스크립트 원본 <code>https://fastfive-vc.github.io</code> 를 등록해야 합니다.</div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    {driveAuth ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] text-slate-500">로그인한 계정</div>
+                          <div data-testid="drive-email" className="text-xs font-bold text-slate-800 truncate">{driveAuth.email}</div>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="drive-logout-btn"
+                          onClick={handleDriveLogout}
+                          className="px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
+                        >
+                          로그아웃
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] text-slate-500 leading-relaxed">
+                          저장·불러오기를 누르면 Google 로그인 창이 열립니다.<br />
+                          <span className="text-slate-400">회사 계정(@fastfive.co.kr)만 사용할 수 있습니다.</span>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="drive-login-btn"
+                          disabled={driveLoggingIn || !!driveBusy}
+                          onClick={handleDriveLogin}
+                          className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
+                        >
+                          {driveLoggingIn ? '로그인 중…' : 'Google 로그인'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {driveMsg && (
+                    <div data-testid="drive-msg" className={`rounded-lg border p-2.5 text-[11px] font-semibold ${driveMsg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : driveMsg.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                      {driveMsg.text}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="drive-load-btn"
+                      disabled={!!driveBusy || driveLoggingIn}
+                      onClick={handleDriveLoad}
+                      className="px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Icon name="upload" size={14} /> {driveBusy === 'load' ? '불러오는 중…' : '드라이브에서 불러오기'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="drive-save-btn"
+                      disabled={!!driveBusy || driveLoggingIn}
+                      onClick={handleDriveSave}
+                      className="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Icon name="cloud" size={14} /> {driveBusy === 'save' ? '저장 중…' : '드라이브에 저장'}
+                    </button>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 overflow-hidden">
+                    <div className="flex items-start justify-between gap-2 px-3 py-2.5 bg-slate-50 border-b border-slate-100">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-800">저장된 프로젝트</div>
+                        <div className="text-[10.5px] text-slate-500 mt-0.5 leading-relaxed">구 폴더를 누르면 그 안의 저장 파일을 최신순으로 보고, 검색어로 전체 구 폴더의 파일을 찾을 수 있습니다. 파일을 누르면 바로 대시보드에 열립니다.</div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="drive-list-refresh-btn"
+                        disabled={!!driveBusy || driveLoggingIn}
+                        onClick={handleDriveList}
+                        className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                      >
+                        <Icon name="refresh-cw" size={13} /> {driveBusy === 'list' ? '목록 불러오는 중…' : '목록불러오기'}
+                      </button>
+                    </div>
+                    <div className="px-3 py-2 border-b border-slate-100 bg-white">
+                      <div className="relative">
+                        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"><Icon name="search" size={13} /></span>
+                        <input
+                          type="text"
+                          data-testid="drive-search-input"
+                          value={driveSearch}
+                          onChange={(e) => handleDriveSearchChange(e.target.value)}
+                          placeholder="파일명·주소·구 이름으로 검색 (예: 석촌동, 송파구)"
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="w-full pl-7 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-fastfive-light focus:outline-none"
+                        />
+                        {driveSearch && (
+                          <button
+                            type="button"
+                            data-testid="drive-search-clear"
+                            onClick={handleDriveSearchClear}
+                            aria-label="검색어 지우기"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        )}
+                      </div>
+                      {driveSearchActive && (
+                        <div data-testid="drive-search-summary" className="text-[10.5px] text-slate-500 mt-1.5">
+                          {Array.isArray(driveAllItems)
+                            ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개"
+                            : '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 주세요.'}
+                        </div>
+                      )}
+                    </div>
+                    {!driveSearchActive && driveFolder && (
+                      <div data-testid="drive-folder-bar" className="flex items-center justify-between gap-2 px-3 py-2 bg-fastfive-bg/60 border-b border-slate-100">
+                        <div className="min-w-0">
+                          <div className="text-[10.5px] text-slate-500">저장 루트 / 폴더</div>
+                          <div data-testid="drive-folder-path" className="text-xs font-bold text-slate-800 truncate flex items-center gap-1">
+                            <Icon name="folder" size={13} className="text-fastfive-main" />
+                            <span className="truncate">{(driveFolder.name || driveFolder.district || driveFolder.folderName || '구')}</span>
+                            <span className="font-normal text-slate-500 shrink-0">· {driveFolderItems.length}개</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            data-testid="drive-back-btn"
+                            disabled={!!driveBusy || driveLoggingIn}
+                            onClick={handleDriveFolderBack}
+                            className="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Icon name="arrow-left" size={12} /> 뒤로
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="drive-all-folders-btn"
+                            disabled={!!driveBusy || driveLoggingIn}
+                            onClick={handleDriveFolderBack}
+                            className="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            전체 폴더
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {!driveSearchActive && !driveFolder && driveFolders.length > 0 && (
+                      <div data-testid="drive-folders-summary" className="px-3 py-1.5 text-[10.5px] text-slate-500 bg-slate-50/60 border-b border-slate-100">
+                        구 폴더 {driveFolders.length}개 · 저장 파일 {driveFoldersTotalFiles}개
+                      </div>
+                    )}
+                    <div data-testid="drive-list" className="max-h-72 overflow-auto divide-y divide-slate-100">
+                      {driveSearchActive ? (
+                        driveSearchItems.length === 0 ? (
+                          <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
+                            {!Array.isArray(driveAllItems)
+                              ? '검색할 목록이 없습니다. Google 로그인 후 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.'
+                              : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다."}
+                          </div>
+                        ) : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search'))
+                      ) : driveFolder ? (
+                        !driveFolderLoaded ? (
+                          <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
+                            {driveBusy === 'folder'
+                              ? "'" + (driveFolder.name || driveFolder.district || '') + "' 폴더의 저장 파일을 불러오는 중…"
+                              : '폴더를 눌러 저장 파일을 불러옵니다.'}
+                          </div>
+                        ) : driveFolderItems.length === 0 ? (
+                          <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
+                            이 폴더에 저장된 파일이 없습니다. 먼저 [드라이브에 저장]을 눌러 주세요.
+                          </div>
+                        ) : driveFolderItems.map((item, idx) => driveFileRow(item, idx, 'folder'))
+                      ) : driveFolders.length === 0 ? (
+                        <div data-testid="drive-list-empty" className="px-3 py-3 text-[11px] text-slate-500 leading-relaxed">
+                          {driveBusy === 'list'
+                            ? '저장된 구 폴더 목록을 불러오는 중…'
+                            : driveFoldersLoaded
+                              ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.'
+                              : (driveAuth
+                                ? '[목록불러오기]를 누르면 드라이브의 구 폴더 목록을 불러옵니다.'
+                                : 'Google 로그인 후 [목록불러오기]를 누르면 저장된 구 폴더를 불러옵니다.')}
+                        </div>
+                      ) : driveFolders.map((folder, idx) => {
+                        const folderId = folder.folderId || folder.id;
+                        const folderName = folder.name || folder.district || folder.folderName || '';
+                        return (
+                          <button
+                            key={(folderId || 'folder') + '-' + idx}
+                            type="button"
+                            data-testid="drive-folder-item"
+                            data-folder-id={folderId || ''}
+                            data-folder-name={folderName}
+                            data-file-count={folder.count || 0}
+                            disabled={!!driveBusy || driveLoggingIn}
+                            onClick={() => handleDriveFolderOpen(folder)}
+                            className="w-full text-left px-3 py-2 hover:bg-slate-50 disabled:opacity-50 flex items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Icon name="folder" size={15} className="text-fastfive-main" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-slate-800 truncate">{folderName}</div>
+                                <div className="text-[10.5px] text-slate-500 mt-0.5 truncate">
+                                  {folder.latestDate
+                                    ? '최근 저장 ' + (folder.latestDateLabel || folder.latestDate) + (folder.latestAddressLabel ? ' · ' + folder.latestAddressLabel : '')
+                                    : '저장 파일 없음'}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="text-[11px] font-bold text-slate-600 shrink-0 tabular-nums" data-testid="drive-folder-count">{folder.count || 0}개</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="text-[11px] text-slate-500 leading-relaxed space-y-1">
+                    <div>현재 주소에서 구(예: 송파구)를 뽑아 저장 루트 폴더 아래 그 구 폴더에 <code>&lt;주소&gt;_&lt;YYMMDD&gt;_v1.json</code> 파일로 저장합니다(없는 구 폴더는 자동 생성).</div>
+                    <div>같은 날 같은 주소를 다시 저장하면 기존 파일을 덮어쓰지 않고 <b>v1.1 → v1.2</b> 순으로 새 버전 파일을 만듭니다. 날짜가 바뀌면 그 날 v1부터 다시 시작합니다.</div>
+                    <div><b>저장된 프로젝트</b>는 저장 루트 아래 구 폴더(<code>_백업</code> 등 구 폴더가 아닌 항목 제외)를 폴더명 목록으로 보여 주며(저장 파일이 없는 빈 폴더는 제외), 폴더를 누르면 그 안의 저장 파일을 주소 가나다순(같은 주소는 v1 → v1.1 순)으로 보여 줍니다. 항목을 누르면 그 파일을 읽어 화면에 바로 적용합니다.</div>
+                    <div>검색칸에 입력하면 구 폴더와 무관하게 <b>전체 구 폴더의 저장 파일</b>을 파일명·주소·구 이름으로 걸러 보여 주고(결과에 구 폴더명 표시), 검색어를 지우면 폴더 목록으로 돌아갑니다.</div>
+                    <div><b>드라이브에서 불러오기</b>는 현재 주소의 구 폴더에서 같은 주소의 가장 최근 날짜·가장 높은 버전 파일을 읽습니다(같은 주소 파일이 없으면 그 구 폴더의 가장 최근 파일).</div>
+                    <div>현재 화면의 대지 조건과 ALT 4개가 저장 대상이며, API 키·위치도 이미지·규모도 입력은 이 브라우저에만 남습니다. 기존 <b>Data 저장</b>·<b>Data 열기</b>(로컬 파일)도 그대로 쓸 수 있습니다.</div>
+                    <div><b>로그인한 회사 계정이 저장 공유드라이브와 저장 루트 폴더에 접근 권한이 있어야</b> 저장·불러오기가 됩니다. 권한이 없으면 Drive API 오류로 안내됩니다.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
         </div>
       );
     }

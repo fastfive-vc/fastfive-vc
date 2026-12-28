@@ -2488,6 +2488,22 @@ function App() {
     applySiteMap('', 'VWORLD', '', false);
     setSiteMapMsg(null);
   };
+  // 저장본을 불러왔거나 이전에 저장된 자동 생성 위치도가 정사각형(제안서·대시보드 카드 비율)이 아니면
+  // 예전 가로(1200×560) 캡처라도 같은 주소로 정사각형 위치도를 자동으로 다시 만든다. 직접 올린 이미지(UPLOAD)는 그대로 둔다.
+  useEffect(() => {
+    if (!siteMapImg || mapSource === 'UPLOAD') return undefined;
+    let cancelled = false;
+    (async () => {
+      const dims = await loadImageNaturalSize(siteMapImg);
+      if (cancelled || !dims || !dims.w || !dims.h) return;
+      if (Math.abs(dims.w - dims.h) <= Math.max(dims.w, dims.h) * 0.03) return;
+      const addr = siteMapAddrRef.current || address;
+      if (addr) autoSiteMap(addr, true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [siteMapImg, mapSource]);
   // 준공 자산 매각자료의 순운영수익(NOI) 계산에 쓰는 운영비율(연 임대수익 대비 %)
   const [opexRate, setOpexRate] = useState(() => {
     try {
@@ -8796,233 +8812,7 @@ function App() {
     className: "text-[12px] font-bold text-slate-900 tabular-nums"
   }, addrInfo && addrInfo.price ? Number(String(addrInfo.price).replace(/[^0-9.]/g, '')).toLocaleString('ko-KR') + '원/㎡' : '-'))), /*#__PURE__*/React.createElement("div", {
     className: "text-[10px] text-slate-400 mt-2 leading-relaxed"
-  }, "\uC81C\uC548\uC11C \xB7 \uB9E4\uAC01\uC790\uB8CC \uC785\uC9C0 \uC7A5\uD45C\uC5D0 \uAC19\uC740 \uAC12\uC73C\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4", addrInfo ? ' · VWorld 조회값' : ''))), showDriveModal && /*#__PURE__*/React.createElement("div", {
-    className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
-    onClick: closeDriveModal
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-auto",
-    onClick: e => e.stopPropagation(),
-    "data-testid": "drive-modal"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100"
-  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    className: "text-base font-extrabold text-slate-900"
-  }, "Google \uB4DC\uB77C\uC774\uBE0C \uC800\uC7A5\uC18C"), /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-slate-500 mt-0.5"
-  }, "\uD68C\uC0AC \uACC4\uC815(fastfive.co.kr)\uC73C\uB85C Google \uB85C\uADF8\uC778\uC744 \uD558\uACE0, \uD68C\uC0AC \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC758 \uAD6C(\uC790\uCE58\uAD6C) \uD3F4\uB354\uC5D0 \uB0A0\uC9DC\xB7\uBC84\uC804\uBCC4 JSON \uD30C\uC77C\uB85C \uC9C1\uC811 \uC800\uC7A5\uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-close",
-    onClick: closeDriveModal,
-    className: "text-slate-400 hover:text-slate-700 shrink-0"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "x",
-    size: 18
-  }))), /*#__PURE__*/React.createElement("div", {
-    className: "px-5 py-4 space-y-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "space-y-1.5"
-  }, /*#__PURE__*/React.createElement("label", {
-    className: "text-xs font-bold text-slate-700"
-  }, "Google OAuth \uD074\uB77C\uC774\uC5B8\uD2B8 ID ", /*#__PURE__*/React.createElement("span", {
-    className: "font-normal text-slate-400"
-  }, "\u2014 \uC6F9 \uC560\uD50C\uB9AC\uCF00\uC774\uC158 OAuth 2.0 \uD074\uB77C\uC774\uC5B8\uD2B8 ID")), /*#__PURE__*/React.createElement("input", {
-    type: "text",
-    "data-testid": "drive-client-id",
-    value: driveCfg.clientId || '',
-    onChange: e => updateDriveCfg({
-      clientId: e.target.value
-    }),
-    placeholder: "1234567890-xxxxxxxx.apps.googleusercontent.com",
-    autoComplete: "off",
-    spellCheck: false,
-    className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-  }), /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-slate-500 leading-relaxed"
-  }, "\uD074\uB77C\uC774\uC5B8\uD2B8 ID\uB294 \uC774 \uBE0C\uB77C\uC6B0\uC800(localStorage)\uC5D0\uB9CC \uC800\uC7A5\uB418\uBA70 \uC0AC\uC774\uD2B8\uC5D0\uB294 \uD3EC\uD568\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. Google Cloud \uCF58\uC194\uC5D0\uC11C Drive API \uC0AC\uC6A9 \uC124\uC815, OAuth \uB3D9\uC758 \uD654\uBA74 ", /*#__PURE__*/React.createElement("b", null, "\uB0B4\uBD80(Internal)"), ", \uC2B9\uC778\uB41C \uC790\uBC14\uC2A4\uD06C\uB9BD\uD2B8 \uC6D0\uBCF8 ", /*#__PURE__*/React.createElement("code", null, "https://fastfive-vc.github.io"), " \uB97C \uB4F1\uB85D\uD574\uC57C \uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
-    className: "rounded-lg border border-slate-200 bg-slate-50 p-3"
-  }, driveAuth ? /*#__PURE__*/React.createElement("div", {
-    className: "flex items-center justify-between gap-2"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "min-w-0"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-slate-500"
-  }, "\uB85C\uADF8\uC778\uD55C \uACC4\uC815"), /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-email",
-    className: "text-xs font-bold text-slate-800 truncate"
-  }, driveAuth.email)), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-logout-btn",
-    onClick: handleDriveLogout,
-    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
-  }, "\uB85C\uADF8\uC544\uC6C3")) : /*#__PURE__*/React.createElement("div", {
-    className: "flex items-center justify-between gap-2"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-slate-500 leading-relaxed"
-  }, "\uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uB97C \uB204\uB974\uBA74 Google \uB85C\uADF8\uC778 \uCC3D\uC774 \uC5F4\uB9BD\uB2C8\uB2E4.", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
-    className: "text-slate-400"
-  }, "\uD68C\uC0AC \uACC4\uC815(@fastfive.co.kr)\uB9CC \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-login-btn",
-    disabled: driveLoggingIn || !!driveBusy,
-    onClick: handleDriveLogin,
-    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
-  }, driveLoggingIn ? '로그인 중…' : 'Google 로그인'))), driveMsg && /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-msg",
-    className: `rounded-lg border p-2.5 text-[11px] font-semibold ${driveMsg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : driveMsg.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`
-  }, driveMsg.text), /*#__PURE__*/React.createElement("div", {
-    className: "flex flex-wrap items-center gap-2"
-  }, /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-load-btn",
-    disabled: !!driveBusy || driveLoggingIn,
-    onClick: handleDriveLoad,
-    className: "px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "upload",
-    size: 14
-  }), " ", driveBusy === 'load' ? '불러오는 중…' : '드라이브에서 불러오기'), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-save-btn",
-    disabled: !!driveBusy || driveLoggingIn,
-    onClick: handleDriveSave,
-    className: "px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "cloud",
-    size: 14
-  }), " ", driveBusy === 'save' ? '저장 중…' : '드라이브에 저장')), /*#__PURE__*/React.createElement("div", {
-    className: "rounded-lg border border-slate-200 overflow-hidden"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex items-start justify-between gap-2 px-3 py-2.5 bg-slate-50 border-b border-slate-100"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "min-w-0"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-xs font-bold text-slate-800"
-  }, "\uC800\uC7A5\uB41C \uD504\uB85C\uC81D\uD2B8"), /*#__PURE__*/React.createElement("div", {
-    className: "text-[10.5px] text-slate-500 mt-0.5 leading-relaxed"
-  }, "\uAD6C \uD3F4\uB354\uB97C \uB204\uB974\uBA74 \uADF8 \uC548\uC758 \uC800\uC7A5 \uD30C\uC77C\uC744 \uCD5C\uC2E0\uC21C\uC73C\uB85C \uBCF4\uACE0, \uAC80\uC0C9\uC5B4\uB85C \uC804\uCCB4 \uAD6C \uD3F4\uB354\uC758 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uD30C\uC77C\uC744 \uB204\uB974\uBA74 \uBC14\uB85C \uB300\uC2DC\uBCF4\uB4DC\uC5D0 \uC5F4\uB9BD\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-list-refresh-btn",
-    disabled: !!driveBusy || driveLoggingIn,
-    onClick: handleDriveList,
-    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "refresh-cw",
-    size: 13
-  }), " ", driveBusy === 'list' ? '목록 불러오는 중…' : '목록불러오기')), /*#__PURE__*/React.createElement("div", {
-    className: "px-3 py-2 border-b border-slate-100 bg-white"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "relative"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "search",
-    size: 13
-  })), /*#__PURE__*/React.createElement("input", {
-    type: "text",
-    "data-testid": "drive-search-input",
-    value: driveSearch,
-    onChange: e => handleDriveSearchChange(e.target.value),
-    placeholder: "\uD30C\uC77C\uBA85\xB7\uC8FC\uC18C\xB7\uAD6C \uC774\uB984\uC73C\uB85C \uAC80\uC0C9 (\uC608: \uC11D\uCD0C\uB3D9, \uC1A1\uD30C\uAD6C)",
-    autoComplete: "off",
-    spellCheck: false,
-    className: "w-full pl-7 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-fastfive-light focus:outline-none"
-  }), driveSearch && /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-search-clear",
-    onClick: handleDriveSearchClear,
-    "aria-label": "\uAC80\uC0C9\uC5B4 \uC9C0\uC6B0\uAE30",
-    className: "absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "x",
-    size: 12
-  }))), driveSearchActive && /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-search-summary",
-    className: "text-[10.5px] text-slate-500 mt-1.5"
-  }, Array.isArray(driveAllItems) ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개" : '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 주세요.')), !driveSearchActive && driveFolder && /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-folder-bar",
-    className: "flex items-center justify-between gap-2 px-3 py-2 bg-fastfive-bg/60 border-b border-slate-100"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "min-w-0"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "text-[10.5px] text-slate-500"
-  }, "\uC800\uC7A5 \uB8E8\uD2B8 / \uD3F4\uB354"), /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-folder-path",
-    className: "text-xs font-bold text-slate-800 truncate flex items-center gap-1"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "folder",
-    size: 13,
-    className: "text-fastfive-main"
-  }), /*#__PURE__*/React.createElement("span", {
-    className: "truncate"
-  }, driveFolder.name || driveFolder.district || driveFolder.folderName || '구'), /*#__PURE__*/React.createElement("span", {
-    className: "font-normal text-slate-500 shrink-0"
-  }, "\xB7 ", driveFolderItems.length, "\uAC1C"))), /*#__PURE__*/React.createElement("div", {
-    className: "flex items-center gap-1.5 shrink-0"
-  }, /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-back-btn",
-    disabled: !!driveBusy || driveLoggingIn,
-    onClick: handleDriveFolderBack,
-    className: "px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1 disabled:opacity-50"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "arrow-left",
-    size: 12
-  }), " \uB4A4\uB85C"), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    "data-testid": "drive-all-folders-btn",
-    disabled: !!driveBusy || driveLoggingIn,
-    onClick: handleDriveFolderBack,
-    className: "px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 disabled:opacity-50"
-  }, "\uC804\uCCB4 \uD3F4\uB354"))), !driveSearchActive && !driveFolder && driveFolders.length > 0 && /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-folders-summary",
-    className: "px-3 py-1.5 text-[10.5px] text-slate-500 bg-slate-50/60 border-b border-slate-100"
-  }, "\uAD6C \uD3F4\uB354 ", driveFolders.length, "\uAC1C \xB7 \uC800\uC7A5 \uD30C\uC77C ", driveFoldersTotalFiles, "\uAC1C"), /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-list",
-    className: "max-h-72 overflow-auto divide-y divide-slate-100"
-  }, driveSearchActive ? driveSearchItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-list-empty",
-    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, !Array.isArray(driveAllItems) ? '검색할 목록이 없습니다. Google 로그인 후 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.' : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다.") : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search')) : driveFolder ? !driveFolderLoaded ? /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-list-empty",
-    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, driveBusy === 'folder' ? "'" + (driveFolder.name || driveFolder.district || '') + "' 폴더의 저장 파일을 불러오는 중…" : '폴더를 눌러 저장 파일을 불러옵니다.') : driveFolderItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-list-empty",
-    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, "\uC774 \uD3F4\uB354\uC5D0 \uC800\uC7A5\uB41C \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 [\uB4DC\uB77C\uC774\uBE0C\uC5D0 \uC800\uC7A5]\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694.") : driveFolderItems.map((item, idx) => driveFileRow(item, idx, 'folder')) : driveFolders.length === 0 ? /*#__PURE__*/React.createElement("div", {
-    "data-testid": "drive-list-empty",
-    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
-  }, driveBusy === 'list' ? '저장된 구 폴더 목록을 불러오는 중…' : driveFoldersLoaded ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.' : driveAuth ? '[목록불러오기]를 누르면 드라이브의 구 폴더 목록을 불러옵니다.' : 'Google 로그인 후 [목록불러오기]를 누르면 저장된 구 폴더를 불러옵니다.') : driveFolders.map((folder, idx) => {
-    const folderId = folder.folderId || folder.id;
-    const folderName = folder.name || folder.district || folder.folderName || '';
-    return /*#__PURE__*/React.createElement("button", {
-      key: (folderId || 'folder') + '-' + idx,
-      type: "button",
-      "data-testid": "drive-folder-item",
-      "data-folder-id": folderId || '',
-      "data-folder-name": folderName,
-      "data-file-count": folder.count || 0,
-      disabled: !!driveBusy || driveLoggingIn,
-      onClick: () => handleDriveFolderOpen(folder),
-      className: "w-full text-left px-3 py-2 hover:bg-slate-50 disabled:opacity-50 flex items-center justify-between gap-2"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "flex items-center gap-2 min-w-0"
-    }, /*#__PURE__*/React.createElement(Icon, {
-      name: "folder",
-      size: 15,
-      className: "text-fastfive-main"
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "min-w-0"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "text-xs font-bold text-slate-800 truncate"
-    }, folderName), /*#__PURE__*/React.createElement("div", {
-      className: "text-[10.5px] text-slate-500 mt-0.5 truncate"
-    }, folder.latestDate ? '최근 저장 ' + (folder.latestDateLabel || folder.latestDate) + (folder.latestAddressLabel ? ' · ' + folder.latestAddressLabel : '') : '저장 파일 없음'))), /*#__PURE__*/React.createElement("div", {
-      className: "text-[11px] font-bold text-slate-600 shrink-0 tabular-nums",
-      "data-testid": "drive-folder-count"
-    }, folder.count || 0, "\uAC1C"));
-  }))), /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-slate-500 leading-relaxed space-y-1"
-  }, /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uC8FC\uC18C\uC5D0\uC11C \uAD6C(\uC608: \uC1A1\uD30C\uAD6C)\uB97C \uBF51\uC544 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354 \uC544\uB798 \uADF8 \uAD6C \uD3F4\uB354\uC5D0 ", /*#__PURE__*/React.createElement("code", null, "<\uC8FC\uC18C>_<YYMMDD>_v1.json"), " \uD30C\uC77C\uB85C \uC800\uC7A5\uD569\uB2C8\uB2E4(\uC5C6\uB294 \uAD6C \uD3F4\uB354\uB294 \uC790\uB3D9 \uC0DD\uC131)."), /*#__PURE__*/React.createElement("div", null, "\uAC19\uC740 \uB0A0 \uAC19\uC740 \uC8FC\uC18C\uB97C \uB2E4\uC2DC \uC800\uC7A5\uD558\uBA74 \uAE30\uC874 \uD30C\uC77C\uC744 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uACE0 ", /*#__PURE__*/React.createElement("b", null, "v1.1 \u2192 v1.2"), " \uC21C\uC73C\uB85C \uC0C8 \uBC84\uC804 \uD30C\uC77C\uC744 \uB9CC\uB4ED\uB2C8\uB2E4. \uB0A0\uC9DC\uAC00 \uBC14\uB00C\uBA74 \uADF8 \uB0A0 v1\uBD80\uD130 \uB2E4\uC2DC \uC2DC\uC791\uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uC800\uC7A5\uB41C \uD504\uB85C\uC81D\uD2B8"), "\uB294 \uC800\uC7A5 \uB8E8\uD2B8 \uC544\uB798 \uAD6C \uD3F4\uB354(", /*#__PURE__*/React.createElement("code", null, "_\uBC31\uC5C5"), " \uB4F1 \uAD6C \uD3F4\uB354\uAC00 \uC544\uB2CC \uD56D\uBAA9 \uC81C\uC678)\uB97C \uD3F4\uB354\uBA85 \uBAA9\uB85D\uC73C\uB85C \uBCF4\uC5EC \uC8FC\uBA70(\uC800\uC7A5 \uD30C\uC77C\uC774 \uC5C6\uB294 \uBE48 \uD3F4\uB354\uB294 \uC81C\uC678), \uD3F4\uB354\uB97C \uB204\uB974\uBA74 \uADF8 \uC548\uC758 \uC800\uC7A5 \uD30C\uC77C\uC744 \uC8FC\uC18C \uAC00\uB098\uB2E4\uC21C(\uAC19\uC740 \uC8FC\uC18C\uB294 v1 \u2192 v1.1 \uC21C)\uC73C\uB85C \uBCF4\uC5EC \uC90D\uB2C8\uB2E4. \uD56D\uBAA9\uC744 \uB204\uB974\uBA74 \uADF8 \uD30C\uC77C\uC744 \uC77D\uC5B4 \uD654\uBA74\uC5D0 \uBC14\uB85C \uC801\uC6A9\uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, "\uAC80\uC0C9\uCE78\uC5D0 \uC785\uB825\uD558\uBA74 \uAD6C \uD3F4\uB354\uC640 \uBB34\uAD00\uD558\uAC8C ", /*#__PURE__*/React.createElement("b", null, "\uC804\uCCB4 \uAD6C \uD3F4\uB354\uC758 \uC800\uC7A5 \uD30C\uC77C"), "\uC744 \uD30C\uC77C\uBA85\xB7\uC8FC\uC18C\xB7\uAD6C \uC774\uB984\uC73C\uB85C \uAC78\uB7EC \uBCF4\uC5EC \uC8FC\uACE0(\uACB0\uACFC\uC5D0 \uAD6C \uD3F4\uB354\uBA85 \uD45C\uC2DC), \uAC80\uC0C9\uC5B4\uB97C \uC9C0\uC6B0\uBA74 \uD3F4\uB354 \uBAA9\uB85D\uC73C\uB85C \uB3CC\uC544\uAC11\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB4DC\uB77C\uC774\uBE0C\uC5D0\uC11C \uBD88\uB7EC\uC624\uAE30"), "\uB294 \uD604\uC7AC \uC8FC\uC18C\uC758 \uAD6C \uD3F4\uB354\uC5D0\uC11C \uAC19\uC740 \uC8FC\uC18C\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uB0A0\uC9DC\xB7\uAC00\uC7A5 \uB192\uC740 \uBC84\uC804 \uD30C\uC77C\uC744 \uC77D\uC2B5\uB2C8\uB2E4(\uAC19\uC740 \uC8FC\uC18C \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uADF8 \uAD6C \uD3F4\uB354\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uD30C\uC77C)."), /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uD654\uBA74\uC758 \uB300\uC9C0 \uC870\uAC74\uACFC ALT 4\uAC1C\uAC00 \uC800\uC7A5 \uB300\uC0C1\uC774\uBA70, API \uD0A4\xB7\uC704\uCE58\uB3C4 \uC774\uBBF8\uC9C0\xB7\uADDC\uBAA8\uB3C4 \uC785\uB825\uC740 \uC774 \uBE0C\uB77C\uC6B0\uC800\uC5D0\uB9CC \uB0A8\uC2B5\uB2C8\uB2E4. \uAE30\uC874 ", /*#__PURE__*/React.createElement("b", null, "Data \uC800\uC7A5"), "\xB7", /*#__PURE__*/React.createElement("b", null, "Data \uC5F4\uAE30"), "(\uB85C\uCEEC \uD30C\uC77C)\uB3C4 \uADF8\uB300\uB85C \uC4F8 \uC218 \uC788\uC2B5\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB85C\uADF8\uC778\uD55C \uD68C\uC0AC \uACC4\uC815\uC774 \uC800\uC7A5 \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC640 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354\uC5D0 \uC811\uADFC \uAD8C\uD55C\uC774 \uC788\uC5B4\uC57C"), " \uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uAC00 \uB429\uB2C8\uB2E4. \uAD8C\uD55C\uC774 \uC5C6\uC73C\uBA74 Drive API \uC624\uB958\uB85C \uC548\uB0B4\uB429\uB2C8\uB2E4."))))), showApiModal && /*#__PURE__*/React.createElement("div", {
+  }, "\uC81C\uC548\uC11C \xB7 \uB9E4\uAC01\uC790\uB8CC \uC785\uC9C0 \uC7A5\uD45C\uC5D0 \uAC19\uC740 \uAC12\uC73C\uB85C \uB4E4\uC5B4\uAC11\uB2C8\uB2E4", addrInfo ? ' · VWorld 조회값' : ''))), showApiModal && /*#__PURE__*/React.createElement("div", {
     className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
     onClick: () => setShowApiModal(false)
   }, /*#__PURE__*/React.createElement("div", {
@@ -11331,7 +11121,233 @@ function App() {
     }, /*#__PURE__*/React.createElement("span", null, "FASTFIVE BUILDING SOLUTION \xB7 ", altItem.code, " (", altItem.title, ")"), /*#__PURE__*/React.createElement("span", {
       className: "font-bold text-slate-600 tabular-nums"
     }, String(pageNumB).padStart(2, '0'), " / ", String(totalA4Pages).padStart(2, '0')))));
-  })));
+  })), showDriveModal && /*#__PURE__*/React.createElement("div", {
+    className: "fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4",
+    onClick: closeDriveModal
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-auto",
+    onClick: e => e.stopPropagation(),
+    "data-testid": "drive-modal"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    className: "text-base font-extrabold text-slate-900"
+  }, "Google \uB4DC\uB77C\uC774\uBE0C \uC800\uC7A5\uC18C"), /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500 mt-0.5"
+  }, "\uD68C\uC0AC \uACC4\uC815(fastfive.co.kr)\uC73C\uB85C Google \uB85C\uADF8\uC778\uC744 \uD558\uACE0, \uD68C\uC0AC \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC758 \uAD6C(\uC790\uCE58\uAD6C) \uD3F4\uB354\uC5D0 \uB0A0\uC9DC\xB7\uBC84\uC804\uBCC4 JSON \uD30C\uC77C\uB85C \uC9C1\uC811 \uC800\uC7A5\uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-close",
+    onClick: closeDriveModal,
+    className: "text-slate-400 hover:text-slate-700 shrink-0"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "x",
+    size: 18
+  }))), /*#__PURE__*/React.createElement("div", {
+    className: "px-5 py-4 space-y-4"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "space-y-1.5"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "text-xs font-bold text-slate-700"
+  }, "Google OAuth \uD074\uB77C\uC774\uC5B8\uD2B8 ID ", /*#__PURE__*/React.createElement("span", {
+    className: "font-normal text-slate-400"
+  }, "\u2014 \uC6F9 \uC560\uD50C\uB9AC\uCF00\uC774\uC158 OAuth 2.0 \uD074\uB77C\uC774\uC5B8\uD2B8 ID")), /*#__PURE__*/React.createElement("input", {
+    type: "text",
+    "data-testid": "drive-client-id",
+    value: driveCfg.clientId || '',
+    onChange: e => updateDriveCfg({
+      clientId: e.target.value
+    }),
+    placeholder: "1234567890-xxxxxxxx.apps.googleusercontent.com",
+    autoComplete: "off",
+    spellCheck: false,
+    className: "w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono focus:ring-2 focus:ring-fastfive-light focus:outline-none"
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500 leading-relaxed"
+  }, "\uD074\uB77C\uC774\uC5B8\uD2B8 ID\uB294 \uC774 \uBE0C\uB77C\uC6B0\uC800(localStorage)\uC5D0\uB9CC \uC800\uC7A5\uB418\uBA70 \uC0AC\uC774\uD2B8\uC5D0\uB294 \uD3EC\uD568\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. Google Cloud \uCF58\uC194\uC5D0\uC11C Drive API \uC0AC\uC6A9 \uC124\uC815, OAuth \uB3D9\uC758 \uD654\uBA74 ", /*#__PURE__*/React.createElement("b", null, "\uB0B4\uBD80(Internal)"), ", \uC2B9\uC778\uB41C \uC790\uBC14\uC2A4\uD06C\uB9BD\uD2B8 \uC6D0\uBCF8 ", /*#__PURE__*/React.createElement("code", null, "https://fastfive-vc.github.io"), " \uB97C \uB4F1\uB85D\uD574\uC57C \uD569\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("div", {
+    className: "rounded-lg border border-slate-200 bg-slate-50 p-3"
+  }, driveAuth ? /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500"
+  }, "\uB85C\uADF8\uC778\uD55C \uACC4\uC815"), /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-email",
+    className: "text-xs font-bold text-slate-800 truncate"
+  }, driveAuth.email)), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-logout-btn",
+    onClick: handleDriveLogout,
+    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0"
+  }, "\uB85C\uADF8\uC544\uC6C3")) : /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500 leading-relaxed"
+  }, "\uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uB97C \uB204\uB974\uBA74 Google \uB85C\uADF8\uC778 \uCC3D\uC774 \uC5F4\uB9BD\uB2C8\uB2E4.", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-400"
+  }, "\uD68C\uC0AC \uACC4\uC815(@fastfive.co.kr)\uB9CC \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-login-btn",
+    disabled: driveLoggingIn || !!driveBusy,
+    onClick: handleDriveLogin,
+    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 shrink-0 disabled:opacity-50"
+  }, driveLoggingIn ? '로그인 중…' : 'Google 로그인'))), driveMsg && /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-msg",
+    className: `rounded-lg border p-2.5 text-[11px] font-semibold ${driveMsg.type === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : driveMsg.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`
+  }, driveMsg.text), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap items-center gap-2"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-load-btn",
+    disabled: !!driveBusy || driveLoggingIn,
+    onClick: handleDriveLoad,
+    className: "px-4 py-2 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 disabled:opacity-50"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "upload",
+    size: 14
+  }), " ", driveBusy === 'load' ? '불러오는 중…' : '드라이브에서 불러오기'), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-save-btn",
+    disabled: !!driveBusy || driveLoggingIn,
+    onClick: handleDriveSave,
+    className: "px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark flex items-center gap-1.5 disabled:opacity-50"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "cloud",
+    size: 14
+  }), " ", driveBusy === 'save' ? '저장 중…' : '드라이브에 저장')), /*#__PURE__*/React.createElement("div", {
+    className: "rounded-lg border border-slate-200 overflow-hidden"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-start justify-between gap-2 px-3 py-2.5 bg-slate-50 border-b border-slate-100"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-xs font-bold text-slate-800"
+  }, "\uC800\uC7A5\uB41C \uD504\uB85C\uC81D\uD2B8"), /*#__PURE__*/React.createElement("div", {
+    className: "text-[10.5px] text-slate-500 mt-0.5 leading-relaxed"
+  }, "\uAD6C \uD3F4\uB354\uB97C \uB204\uB974\uBA74 \uADF8 \uC548\uC758 \uC800\uC7A5 \uD30C\uC77C\uC744 \uCD5C\uC2E0\uC21C\uC73C\uB85C \uBCF4\uACE0, \uAC80\uC0C9\uC5B4\uB85C \uC804\uCCB4 \uAD6C \uD3F4\uB354\uC758 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uD30C\uC77C\uC744 \uB204\uB974\uBA74 \uBC14\uB85C \uB300\uC2DC\uBCF4\uB4DC\uC5D0 \uC5F4\uB9BD\uB2C8\uB2E4.")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-list-refresh-btn",
+    disabled: !!driveBusy || driveLoggingIn,
+    onClick: handleDriveList,
+    className: "px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "refresh-cw",
+    size: 13
+  }), " ", driveBusy === 'list' ? '목록 불러오는 중…' : '목록불러오기')), /*#__PURE__*/React.createElement("div", {
+    className: "px-3 py-2 border-b border-slate-100 bg-white"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "relative"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "search",
+    size: 13
+  })), /*#__PURE__*/React.createElement("input", {
+    type: "text",
+    "data-testid": "drive-search-input",
+    value: driveSearch,
+    onChange: e => handleDriveSearchChange(e.target.value),
+    placeholder: "\uD30C\uC77C\uBA85\xB7\uC8FC\uC18C\xB7\uAD6C \uC774\uB984\uC73C\uB85C \uAC80\uC0C9 (\uC608: \uC11D\uCD0C\uB3D9, \uC1A1\uD30C\uAD6C)",
+    autoComplete: "off",
+    spellCheck: false,
+    className: "w-full pl-7 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-fastfive-light focus:outline-none"
+  }), driveSearch && /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-search-clear",
+    onClick: handleDriveSearchClear,
+    "aria-label": "\uAC80\uC0C9\uC5B4 \uC9C0\uC6B0\uAE30",
+    className: "absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "x",
+    size: 12
+  }))), driveSearchActive && /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-search-summary",
+    className: "text-[10.5px] text-slate-500 mt-1.5"
+  }, Array.isArray(driveAllItems) ? "‘" + driveSearchQuery + "’ 검색 결과 " + driveSearchItems.length + "개" : '검색할 목록이 없습니다. 먼저 [목록불러오기]를 눌러 주세요.')), !driveSearchActive && driveFolder && /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-folder-bar",
+    className: "flex items-center justify-between gap-2 px-3 py-2 bg-fastfive-bg/60 border-b border-slate-100"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-[10.5px] text-slate-500"
+  }, "\uC800\uC7A5 \uB8E8\uD2B8 / \uD3F4\uB354"), /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-folder-path",
+    className: "text-xs font-bold text-slate-800 truncate flex items-center gap-1"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "folder",
+    size: 13,
+    className: "text-fastfive-main"
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "truncate"
+  }, driveFolder.name || driveFolder.district || driveFolder.folderName || '구'), /*#__PURE__*/React.createElement("span", {
+    className: "font-normal text-slate-500 shrink-0"
+  }, "\xB7 ", driveFolderItems.length, "\uAC1C"))), /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center gap-1.5 shrink-0"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-back-btn",
+    disabled: !!driveBusy || driveLoggingIn,
+    onClick: handleDriveFolderBack,
+    className: "px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 flex items-center gap-1 disabled:opacity-50"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    name: "arrow-left",
+    size: 12
+  }), " \uB4A4\uB85C"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    "data-testid": "drive-all-folders-btn",
+    disabled: !!driveBusy || driveLoggingIn,
+    onClick: handleDriveFolderBack,
+    className: "px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 text-[11px] font-bold rounded-lg hover:bg-slate-100 disabled:opacity-50"
+  }, "\uC804\uCCB4 \uD3F4\uB354"))), !driveSearchActive && !driveFolder && driveFolders.length > 0 && /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-folders-summary",
+    className: "px-3 py-1.5 text-[10.5px] text-slate-500 bg-slate-50/60 border-b border-slate-100"
+  }, "\uAD6C \uD3F4\uB354 ", driveFolders.length, "\uAC1C \xB7 \uC800\uC7A5 \uD30C\uC77C ", driveFoldersTotalFiles, "\uAC1C"), /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-list",
+    className: "max-h-72 overflow-auto divide-y divide-slate-100"
+  }, driveSearchActive ? driveSearchItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-list-empty",
+    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
+  }, !Array.isArray(driveAllItems) ? '검색할 목록이 없습니다. Google 로그인 후 [목록불러오기]를 눌러 저장된 프로젝트를 불러와 주세요.' : "‘" + driveSearchQuery + "’에 해당하는 저장 파일이 없습니다.") : driveSearchItems.map((item, idx) => driveFileRow(item, idx, 'search')) : driveFolder ? !driveFolderLoaded ? /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-list-empty",
+    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
+  }, driveBusy === 'folder' ? "'" + (driveFolder.name || driveFolder.district || '') + "' 폴더의 저장 파일을 불러오는 중…" : '폴더를 눌러 저장 파일을 불러옵니다.') : driveFolderItems.length === 0 ? /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-list-empty",
+    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
+  }, "\uC774 \uD3F4\uB354\uC5D0 \uC800\uC7A5\uB41C \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 [\uB4DC\uB77C\uC774\uBE0C\uC5D0 \uC800\uC7A5]\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694.") : driveFolderItems.map((item, idx) => driveFileRow(item, idx, 'folder')) : driveFolders.length === 0 ? /*#__PURE__*/React.createElement("div", {
+    "data-testid": "drive-list-empty",
+    className: "px-3 py-3 text-[11px] text-slate-500 leading-relaxed"
+  }, driveBusy === 'list' ? '저장된 구 폴더 목록을 불러오는 중…' : driveFoldersLoaded ? '저장된 구 폴더가 없습니다. 먼저 [드라이브에 저장]을 누르면 구 폴더가 만들어집니다.' : driveAuth ? '[목록불러오기]를 누르면 드라이브의 구 폴더 목록을 불러옵니다.' : 'Google 로그인 후 [목록불러오기]를 누르면 저장된 구 폴더를 불러옵니다.') : driveFolders.map((folder, idx) => {
+    const folderId = folder.folderId || folder.id;
+    const folderName = folder.name || folder.district || folder.folderName || '';
+    return /*#__PURE__*/React.createElement("button", {
+      key: (folderId || 'folder') + '-' + idx,
+      type: "button",
+      "data-testid": "drive-folder-item",
+      "data-folder-id": folderId || '',
+      "data-folder-name": folderName,
+      "data-file-count": folder.count || 0,
+      disabled: !!driveBusy || driveLoggingIn,
+      onClick: () => handleDriveFolderOpen(folder),
+      className: "w-full text-left px-3 py-2 hover:bg-slate-50 disabled:opacity-50 flex items-center justify-between gap-2"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "flex items-center gap-2 min-w-0"
+    }, /*#__PURE__*/React.createElement(Icon, {
+      name: "folder",
+      size: 15,
+      className: "text-fastfive-main"
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "min-w-0"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "text-xs font-bold text-slate-800 truncate"
+    }, folderName), /*#__PURE__*/React.createElement("div", {
+      className: "text-[10.5px] text-slate-500 mt-0.5 truncate"
+    }, folder.latestDate ? '최근 저장 ' + (folder.latestDateLabel || folder.latestDate) + (folder.latestAddressLabel ? ' · ' + folder.latestAddressLabel : '') : '저장 파일 없음'))), /*#__PURE__*/React.createElement("div", {
+      className: "text-[11px] font-bold text-slate-600 shrink-0 tabular-nums",
+      "data-testid": "drive-folder-count"
+    }, folder.count || 0, "\uAC1C"));
+  }))), /*#__PURE__*/React.createElement("div", {
+    className: "text-[11px] text-slate-500 leading-relaxed space-y-1"
+  }, /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uC8FC\uC18C\uC5D0\uC11C \uAD6C(\uC608: \uC1A1\uD30C\uAD6C)\uB97C \uBF51\uC544 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354 \uC544\uB798 \uADF8 \uAD6C \uD3F4\uB354\uC5D0 ", /*#__PURE__*/React.createElement("code", null, "<\uC8FC\uC18C>_<YYMMDD>_v1.json"), " \uD30C\uC77C\uB85C \uC800\uC7A5\uD569\uB2C8\uB2E4(\uC5C6\uB294 \uAD6C \uD3F4\uB354\uB294 \uC790\uB3D9 \uC0DD\uC131)."), /*#__PURE__*/React.createElement("div", null, "\uAC19\uC740 \uB0A0 \uAC19\uC740 \uC8FC\uC18C\uB97C \uB2E4\uC2DC \uC800\uC7A5\uD558\uBA74 \uAE30\uC874 \uD30C\uC77C\uC744 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uACE0 ", /*#__PURE__*/React.createElement("b", null, "v1.1 \u2192 v1.2"), " \uC21C\uC73C\uB85C \uC0C8 \uBC84\uC804 \uD30C\uC77C\uC744 \uB9CC\uB4ED\uB2C8\uB2E4. \uB0A0\uC9DC\uAC00 \uBC14\uB00C\uBA74 \uADF8 \uB0A0 v1\uBD80\uD130 \uB2E4\uC2DC \uC2DC\uC791\uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uC800\uC7A5\uB41C \uD504\uB85C\uC81D\uD2B8"), "\uB294 \uC800\uC7A5 \uB8E8\uD2B8 \uC544\uB798 \uAD6C \uD3F4\uB354(", /*#__PURE__*/React.createElement("code", null, "_\uBC31\uC5C5"), " \uB4F1 \uAD6C \uD3F4\uB354\uAC00 \uC544\uB2CC \uD56D\uBAA9 \uC81C\uC678)\uB97C \uD3F4\uB354\uBA85 \uBAA9\uB85D\uC73C\uB85C \uBCF4\uC5EC \uC8FC\uBA70(\uC800\uC7A5 \uD30C\uC77C\uC774 \uC5C6\uB294 \uBE48 \uD3F4\uB354\uB294 \uC81C\uC678), \uD3F4\uB354\uB97C \uB204\uB974\uBA74 \uADF8 \uC548\uC758 \uC800\uC7A5 \uD30C\uC77C\uC744 \uC8FC\uC18C \uAC00\uB098\uB2E4\uC21C(\uAC19\uC740 \uC8FC\uC18C\uB294 v1 \u2192 v1.1 \uC21C)\uC73C\uB85C \uBCF4\uC5EC \uC90D\uB2C8\uB2E4. \uD56D\uBAA9\uC744 \uB204\uB974\uBA74 \uADF8 \uD30C\uC77C\uC744 \uC77D\uC5B4 \uD654\uBA74\uC5D0 \uBC14\uB85C \uC801\uC6A9\uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, "\uAC80\uC0C9\uCE78\uC5D0 \uC785\uB825\uD558\uBA74 \uAD6C \uD3F4\uB354\uC640 \uBB34\uAD00\uD558\uAC8C ", /*#__PURE__*/React.createElement("b", null, "\uC804\uCCB4 \uAD6C \uD3F4\uB354\uC758 \uC800\uC7A5 \uD30C\uC77C"), "\uC744 \uD30C\uC77C\uBA85\xB7\uC8FC\uC18C\xB7\uAD6C \uC774\uB984\uC73C\uB85C \uAC78\uB7EC \uBCF4\uC5EC \uC8FC\uACE0(\uACB0\uACFC\uC5D0 \uAD6C \uD3F4\uB354\uBA85 \uD45C\uC2DC), \uAC80\uC0C9\uC5B4\uB97C \uC9C0\uC6B0\uBA74 \uD3F4\uB354 \uBAA9\uB85D\uC73C\uB85C \uB3CC\uC544\uAC11\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB4DC\uB77C\uC774\uBE0C\uC5D0\uC11C \uBD88\uB7EC\uC624\uAE30"), "\uB294 \uD604\uC7AC \uC8FC\uC18C\uC758 \uAD6C \uD3F4\uB354\uC5D0\uC11C \uAC19\uC740 \uC8FC\uC18C\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uB0A0\uC9DC\xB7\uAC00\uC7A5 \uB192\uC740 \uBC84\uC804 \uD30C\uC77C\uC744 \uC77D\uC2B5\uB2C8\uB2E4(\uAC19\uC740 \uC8FC\uC18C \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uADF8 \uAD6C \uD3F4\uB354\uC758 \uAC00\uC7A5 \uCD5C\uADFC \uD30C\uC77C)."), /*#__PURE__*/React.createElement("div", null, "\uD604\uC7AC \uD654\uBA74\uC758 \uB300\uC9C0 \uC870\uAC74\uACFC ALT 4\uAC1C\uAC00 \uC800\uC7A5 \uB300\uC0C1\uC774\uBA70, API \uD0A4\xB7\uC704\uCE58\uB3C4 \uC774\uBBF8\uC9C0\xB7\uADDC\uBAA8\uB3C4 \uC785\uB825\uC740 \uC774 \uBE0C\uB77C\uC6B0\uC800\uC5D0\uB9CC \uB0A8\uC2B5\uB2C8\uB2E4. \uAE30\uC874 ", /*#__PURE__*/React.createElement("b", null, "Data \uC800\uC7A5"), "\xB7", /*#__PURE__*/React.createElement("b", null, "Data \uC5F4\uAE30"), "(\uB85C\uCEEC \uD30C\uC77C)\uB3C4 \uADF8\uB300\uB85C \uC4F8 \uC218 \uC788\uC2B5\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("b", null, "\uB85C\uADF8\uC778\uD55C \uD68C\uC0AC \uACC4\uC815\uC774 \uC800\uC7A5 \uACF5\uC720\uB4DC\uB77C\uC774\uBE0C\uC640 \uC800\uC7A5 \uB8E8\uD2B8 \uD3F4\uB354\uC5D0 \uC811\uADFC \uAD8C\uD55C\uC774 \uC788\uC5B4\uC57C"), " \uC800\uC7A5\xB7\uBD88\uB7EC\uC624\uAE30\uAC00 \uB429\uB2C8\uB2E4. \uAD8C\uD55C\uC774 \uC5C6\uC73C\uBA74 Drive API \uC624\uB958\uB85C \uC548\uB0B4\uB429\uB2C8\uB2E4."))))));
 }
 class ErrorBoundary extends React.Component {
   constructor(props) {
