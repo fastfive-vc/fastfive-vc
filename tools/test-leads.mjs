@@ -400,5 +400,95 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('FF주소: 빈 주소 → null', core.normalizeBranchAddress('') === null && core.normalizeBranchAddress(null) === null);
 }
 
+// ── 8. 드라이브 제안서(건축규모검토 JSON) → VC매물 자동 등록 (2026-12-28) ──
+{
+  // 주소 비교 키
+  check('주소 비교 키: 서울특별시/서울시·괄호·번지·기호 제거',
+    core.normalizeAddressKey('서울특별시 송파구 석촌동 286-1번지') === core.normalizeAddressKey('서울시 송파구 석촌동 286-1') &&
+    core.normalizeAddressKey('서울특별시 송파구 송파대로 423 (석촌동)') === '서울송파구송파대로423',
+    core.normalizeAddressKey('서울특별시 송파구 석촌동 286-1번지') + ' / ' + core.normalizeAddressKey('서울특별시 송파구 송파대로 423 (석촌동)'));
+  check('주소에서 구·법정동 추출', core.districtOfAddress('서울시 송파구 석촌동 286-1') === '송파구' && core.districtOfAddress('경기도 성남시 분당구') === '분당구' && core.districtOfAddress('') === '' && core.dongOfAddress('서울시 송파구 석촌동 286-1') === '석촌동' && core.dongOfAddress('서울시 강남구 테헤란로 152') === '');
+  check('제안서 슬러그·파일명 비교 키', core.proposalSlugOf({ fileName: '서울시_송파구_석촌동_286-1_261224_v1.1.json' }) === '서울시_송파구_석촌동_286-1' && core.proposalFileSlugKey('서울시_송파구_석촌동_286-1_261224_v1.1.json') === core.normalizeAddressKey('서울시 송파구 석촌동 286-1'));
+
+  // 딜 모델 JSON 샘플 (대시보드 저장 JSON 구조)
+  const proposal = {
+    projectTitle: '석촌역 신축 및 패스트파이브 입점 프로젝트',
+    address: '서울시 송파구 석촌동 286-1',
+    zoning: ['제2종일반주거지역', '준주거지역'],
+    landAreaSqm: 434.8,
+    alts: [
+      { id: 'alt1', enabled: true, title: '신축 개발안', buildingAreaSqm: 260, floors: [
+        { name: '지하 2층', isAboveGround: false, areaSqm: 267, usage: '전기실, 기계식주차' },
+        { name: '지하 1층', isAboveGround: false, areaSqm: 134, usage: '업무시설(사무소)' },
+        { name: '1층', isAboveGround: true, areaSqm: 103, usage: '업무시설(사무소)' },
+        { name: '2층', isAboveGround: true, areaSqm: 260, usage: '업무시설(사무소)' },
+        { name: '3층', isAboveGround: true, areaSqm: 260, usage: '근린생활시설' }
+      ] },
+      { id: 'alt2', enabled: false, buildingAreaSqm: 100, floors: [] }
+    ]
+  };
+  const mapMeta = { fileId: 'f-1', fileName: '서울시_송파구_석촌동_286-1_261224_v1.1.json', district: '송파구', slug: '서울시_송파구_석촌동_286-1', addressLabel: '서울시 송파구 석촌동 286-1', dateLabel: '2026-12-24', version: 'v1.1', userEmail: 'kim@fastfive.co.kr' };
+  const mapped = core.mapProposalToManaged(proposal, mapMeta);
+  const rec = mapped.record;
+  check('제안서 → VC매물 매핑: 이름·주소·구·동·작업모드',
+    rec.name === '석촌역 신축 및 패스트파이브 입점 프로젝트' && rec.address === '서울시 송파구 석촌동 286-1' && rec.district === '송파구' && rec.dong === '석촌동' && rec.workMode === '상담중' && rec.grade === '' && rec.manager === '',
+    JSON.stringify({ name: rec.name, district: rec.district, dong: rec.dong }));
+  check('제안서 → VC매물 매핑: 딜 모델 요약(대표 enabled 검토안만)',
+    mapped.summary.landArea === 434.8 && mapped.summary.altCount === 2 && mapped.summary.enabledAltCount === 1 &&
+    mapped.summary.totArea === 1024 && mapped.summary.archArea === 260 &&
+    mapped.summary.floorsAbove === 3 && mapped.summary.floorsBelow === 2 && mapped.summary.use === '업무시설',
+    JSON.stringify(mapped.summary));
+  check('제안서 → VC매물 매핑: snapshot·메모(대지·용도지역·검토안 수·파일명)',
+    rec.snapshot.totArea === 1024 && rec.snapshot.platArea === 434.8 && rec.snapshot.archArea === 260 &&
+    rec.snapshot.floorsAbove === 3 && rec.snapshot.floorsBelow === 2 && rec.snapshot.use === '업무시설' &&
+    rec.note.indexOf('드라이브 제안서에서 자동 등록') === 0 && rec.note.indexOf('대지 434.8㎡') >= 0 &&
+    rec.note.indexOf('용도지역 제2종일반주거지역, 준주거지역') >= 0 && rec.note.indexOf('검토안 2개') >= 0 && rec.note.indexOf(mapMeta.fileName) >= 0,
+    rec.note);
+  check('제안서 → VC매물 매핑: 제안서 파일 연결·생성자·기본 이미지 항목·buildingKey',
+    rec.proposalFile && rec.proposalFile.fileId === 'f-1' && rec.proposalFile.fileName === mapMeta.fileName &&
+    rec.proposalFile.district === '송파구' && rec.proposalFile.addressLabel === '서울시 송파구 석촌동 286-1' &&
+    rec.buildingKey === 'proposal:서울시_송파구_석촌동_286-1' && rec.createdBy === 'kim@fastfive.co.kr' &&
+    rec.imageCategories.join(',') === '조감도,평면도' && Array.isArray(rec.images) && rec.images.length === 0,
+    JSON.stringify({ key: rec.buildingKey, pf: rec.proposalFile }));
+
+  const mappedNoAddr = core.mapProposalToManaged({ projectTitle: '제목만 있는 제안서', alts: [] }, { fileId: 'f-2', fileName: '서울시_강남구_역삼동_1_261224_v1.json', addressLabel: '서울시 강남구 역삼동 1', district: '강남구' });
+  check('주소 없는 제안서는 슬러그 주소로 폴백', mappedNoAddr.record.address === '서울시 강남구 역삼동 1' && mappedNoAddr.record.district === '강남구' && mappedNoAddr.record.name === '제목만 있는 제안서', JSON.stringify(mappedNoAddr.record).slice(0, 120));
+  let mapErr = null;
+  try { core.mapProposalToManaged({ foo: 1 }, {}); } catch (e) { mapErr = e; }
+  check('제안서 매핑: 주소·프로젝트명 없으면 오류', !!mapErr && /주소와 프로젝트명/.test(mapErr.message || ''));
+  let mapErr2 = null;
+  try { core.mapProposalToManaged(null, {}); } catch (e) { mapErr2 = e; }
+  check('제안서 매핑: null → 오류', !!mapErr2);
+
+  // 이미 등록된 매물 판별 — buildingKey / 연결 제안서 fileId / 파일명 슬러그 / 주소(jibun 포함)
+  const existing = [
+    { id: 'p1', buildingKey: '102518192', name: '석촌동빌딩', address: '서울특별시 송파구 송파대로 423 (석촌동)', jibun: '서울특별시 송파구 석촌동 286-1번지', proposalFile: { fileId: 'f-1', fileName: '서울시_송파구_석촌동_286-1_261224_v1.1.json' } },
+    { id: 'p2', buildingKey: 'proposal:서울시_강남구_역삼동_1', name: '역삼 물건' }
+  ];
+  const dupAddr = core.managedDuplicateMatch(existing, { buildingKey: 'proposal:new-slug', address: '서울시 송파구 석촌동 286-1' });
+  check('이미 등록 판별: 번지·서울시 표기 차이 나는 같은 주소(jibun)',
+    !!dupAddr && dupAddr.item.id === 'p1' && dupAddr.reason === 'address', JSON.stringify(dupAddr && { id: dupAddr.item.id, reason: dupAddr.reason }));
+  const dupKey = core.managedDuplicateMatch(existing, { buildingKey: 'proposal:서울시_강남구_역삼동_1', address: '다른 주소' });
+  check('이미 등록 판별: 같은 buildingKey', !!dupKey && dupKey.item.id === 'p2' && dupKey.reason === 'buildingKey', dupKey && dupKey.reason);
+  const dupFile = core.managedDuplicateMatch(existing, { buildingKey: 'proposal:x', address: '새 주소', proposalFile: { fileId: 'f-1', fileName: 'x_v2.json' } });
+  check('이미 등록 판별: 같은 제안서 fileId', !!dupFile && dupFile.item.id === 'p1' && dupFile.reason === 'proposalFile', dupFile && dupFile.reason);
+  const dupSlug = core.managedDuplicateMatch(existing, { buildingKey: 'proposal:y', address: '새 주소', slug: '서울시_송파구_석촌동_286-1', fileName: '서울시_송파구_석촌동_286-1_261225_v1.json' });
+  check('이미 등록 판별: 같은 주소 슬러그(새 버전 파일이어도)', !!dupSlug && dupSlug.item.id === 'p1' && dupSlug.reason === 'fileName', dupSlug && dupSlug.reason);
+  const dupNone = core.managedDuplicateMatch(existing, { buildingKey: 'proposal:새로운', address: '서울시 마포구 합정동 1-1', slug: '서울시_마포구_합정동_1-1', fileName: '서울시_마포구_합정동_1-1_261225_v1.json' });
+  check('새 물건은 중복 아님', dupNone === null);
+
+  // 저장된 제안서 파일 목록 → 같은 슬러그의 최신 날짜·버전만 고르기
+  const files = [
+    { fileId: 'old', fileName: '서울시_송파구_석촌동_286-1_261223_v1.json', district: '송파구', slug: '서울시_송파구_석촌동_286-1', addressLabel: '서울시 송파구 석촌동 286-1', date: '261223', dateLabel: '2026-12-23', major: 1, minor: 0, version: 'v1' },
+    { fileId: 'v11', fileName: '서울시_송파구_석촌동_286-1_261224_v1.1.json', district: '송파구', slug: '서울시_송파구_석촌동_286-1', addressLabel: '서울시 송파구 석촌동 286-1', date: '261224', dateLabel: '2026-12-24', major: 1, minor: 1, version: 'v1.1' },
+    { fileId: 'v1', fileName: '서울시_송파구_석촌동_286-1_261224_v1.json', district: '송파구', slug: '서울시_송파구_석촌동_286-1', addressLabel: '서울시 송파구 석촌동 286-1', date: '261224', dateLabel: '2026-12-24', major: 1, minor: 0, version: 'v1' },
+    { fileId: 'other', fileName: '서울시_강남구_역삼동_1_261220_v2.json', district: '강남구', slug: '서울시_강남구_역삼동_1', addressLabel: '서울시 강남구 역삼동 1', date: '261220', dateLabel: '2026-12-20', major: 2, minor: 0, version: 'v2' }
+  ];
+  const latest = core.latestProposalProjects(files);
+  check('제안서 최신 버전만 추리기(슬러그별 최신 날짜→major→minor, 가나다순)',
+    latest.length === 2 && latest.map((x) => x.fileId).join(',') === 'other,v11', latest.map((x) => x.fileId).join(','));
+  check('제안서 목록 빈 배열·null 안전', core.latestProposalProjects([]).length === 0 && core.latestProposalProjects(null).length === 0);
+}
+
 console.log('\nchecks=' + total + ' fails=' + failed);
 process.exitCode = failed > 0 ? 1 : 0;

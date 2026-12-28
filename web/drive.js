@@ -1026,6 +1026,68 @@
       throw lastErr || new Error('물건 정보를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
     };
 
+    // 여러 물건을 한 번에 등록·수정(일괄) — 물건목록.json 을 한 번 읽어 한 번에 쓴다(If-Match, 412 재시도).
+    const saveManagedProperties = async (records) => {
+      const input = Array.isArray(records) ? records.filter((r) => r && typeof r === 'object' && !Array.isArray(r)) : [];
+      if (!input.length) throw new Error('등록할 물건 정보가 없습니다.');
+      const prepared = input.map((record, i) => {
+        const rec = Object.assign({}, record);
+        if (!rec.buildingKey && !rec.id) throw new Error('물건 기록에는 건물 관리번호(buildingKey)가 필요합니다.');
+        if (!rec.id) rec.id = 'prp_' + now().getTime().toString(36) + '_' + i + '_' + Math.random().toString(36).slice(2, 8);
+        if (!rec.createdAt) rec.createdAt = now().toISOString();
+        rec.updatedAt = now().toISOString();
+        if (rec.images !== undefined) {
+          rec.imageCategories = normalizeImageCategories(rec.imageCategories, rec.images);
+          rec.images = normalizeManagedImages(rec.images, rec.imageCategories);
+        } else if (rec.imageCategories !== undefined) {
+          rec.imageCategories = normalizeImageCategories(rec.imageCategories, null);
+        }
+        return rec;
+      });
+      let lastErr = null;
+      for (let attempt = 1; attempt <= CFG.MANAGED_MAX_ATTEMPTS; attempt++) {
+        const cur = await readManagedRaw();
+        const properties = cur.data.properties.slice();
+        const savedRecords = [];
+        let added = 0, updated = 0;
+        prepared.forEach((rec) => {
+          const idx = properties.findIndex((p) => p && ((p.id && p.id === rec.id) || (rec.buildingKey && p.buildingKey === rec.buildingKey)));
+          const next = Object.assign({}, rec);
+          if (idx >= 0) {
+            const prev = properties[idx];
+            next.id = prev.id || next.id;
+            if (!next.createdAt) next.createdAt = prev.createdAt || next.createdAt;
+            if (!next.createdBy) next.createdBy = prev.createdBy || '';
+            if (next.imageCategories !== undefined && next.images === undefined && Array.isArray(prev.images)) {
+              next.images = normalizeManagedImages(prev.images, next.imageCategories);
+            }
+            properties[idx] = normalizeManagedProperty(Object.assign({}, prev, next));
+            savedRecords.push(properties[idx]);
+            updated++;
+          } else {
+            const norm = normalizeManagedProperty(next);
+            properties.push(norm);
+            savedRecords.push(norm);
+            added++;
+          }
+        });
+        const nextData = { version: 1, updatedAt: now().toISOString(), properties: properties };
+        try {
+          const saved = await updateFileText(cur.fileId, JSON.stringify(nextData, null, 2), { etag: cur.etag });
+          return {
+            ok: true, action: 'managed-bulk-save', records: savedRecords, added: added, updated: updated,
+            folderId: cur.folderId, fileId: cur.fileId, modifiedTime: saved.modifiedTime || null,
+            count: properties.length, attempts: attempt, data: nextData
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'CONFLICT') continue;
+          throw err;
+        }
+      }
+      throw lastErr || new Error('물건 정보를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    };
+
     const deleteManagedProperty = async (id) => {
       const targetId = String(id || '').trim();
       if (!targetId) throw new Error('삭제할 물건 ID가 없습니다.');
@@ -1095,7 +1157,7 @@
       listDistrictFolders, listFolderProjects, searchSavedProjects,
       loadSavedProject, load, save,
       ensureActivityFile, readActivities, addActivity,
-      ensureManagedFile, readManagedProperties, saveManagedProperty, deleteManagedProperty,
+      ensureManagedFile, readManagedProperties, saveManagedProperty, saveManagedProperties, deleteManagedProperty,
       uploadManagedImage, fetchFileBlob
     };
   };

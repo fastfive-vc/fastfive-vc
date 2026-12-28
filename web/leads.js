@@ -115,6 +115,7 @@
     loggingIn: false,
     tokenClient: null,
     picker: { open: false, items: null, loading: false, error: '', query: '', target: 'activity' },
+    proposalImport: { open: false, loading: false, busy: false, error: '', message: '', items: [] },
     mapApi: null,
     renderTimer: null,
     lastRenderAt: 0,
@@ -1896,6 +1897,7 @@
     if (state.detail.building) renderDetail();
     if (state.manageForm) renderManageForm();
     if (state.picker.open) renderPicker();
+    if (state.proposalImport && state.proposalImport.open) renderProposalImport();
   };
 
   // ── 상세 모달 열기·닫기 ──────────────────────────────────────────
@@ -2070,6 +2072,234 @@
     const pf = detailProposalFile(act);
     if (!pf) { toast('연결된 제안서 파일이 없습니다.'); return; }
     window.open(Core.buildDashboardUrl(pf), '_blank', 'noopener');
+  };
+
+  // ── 드라이브 제안서(건축규모검토 JSON) → VC매물 자동 등록 ─────────
+  const closeProposalImport = () => {
+    state.proposalImport = { open: false, loading: false, busy: false, error: '', message: '', items: [] };
+    const modal = $('import-modal');
+    if (modal) modal.classList.add('hidden');
+    if (!state.detail.building && !state.manageForm && !state.picker.open) document.body.classList.remove('modal-open');
+  };
+  const openProposalImport = () => {
+    if (!state.auth) { toast('드라이브 제안서를 불러오려면 Google 로그인이 필요합니다.'); return; }
+    state.proposalImport = { open: true, loading: true, busy: false, error: '', message: '', items: [] };
+    renderProposalImport();
+    loadProposalImport();
+  };
+  const proposalRowVersionKey = (row) => {
+    const d = Number(String((row && row.dateLabel) || '').replace(/[^0-9]/g, '')) || 0;
+    return d * 100000 + (Number(row && row.major) || 0) * 100 + (Number(row && row.minor) || 0);
+  };
+  const loadProposalImport = async () => {
+    const pi = state.proposalImport;
+    if (!pi || !pi.open) return;
+    pi.loading = true; pi.busy = false; pi.error = ''; pi.message = ''; pi.items = [];
+    renderProposalImport();
+    try {
+      const api = driveApi();
+      if (!state.managed.loaded && !state.managed.loading) await loadManagedProperties();
+      const res = await api.listSavedProjects();
+      const latest = Core.latestProposalProjects((res && res.items) || []);
+      if (!latest.length) {
+        pi.items = [];
+        pi.loading = false;
+        renderProposalImport();
+        return;
+      }
+      const loaded = await api.mapLimit(latest, 4, async (it) => {
+        const base = {
+          fileId: it.fileId || it.id || '',
+          fileName: it.fileName || it.name || '',
+          district: it.district || it.folderName || '',
+          folderDistrict: it.district || it.folderName || '',
+          slug: it.slug || '',
+          addressLabel: it.addressLabel || '',
+          dateLabel: it.dateLabel || '',
+          version: it.version || ''
+        };
+        const row = {
+          fileId: base.fileId, fileName: base.fileName, district: base.district, slug: base.slug,
+          addressLabel: base.addressLabel, dateLabel: base.dateLabel, version: base.version,
+          major: Number(it.major) || 0, minor: Number(it.minor) || 0,
+          title: base.addressLabel || base.slug || base.fileName, address: '', summary: null,
+          record: null, duplicate: false, duplicateLabel: '', checked: false, error: ''
+        };
+        try {
+          const text = await api.readFileText(base.fileId);
+          let data;
+          try { data = JSON.parse(text); } catch (e) { throw new Error('JSON 형식이 올바르지 않습니다.'); }
+          const mapped = Core.mapProposalToManaged(data, Object.assign({}, base, { userEmail: state.auth.email }));
+          const rec = mapped.record;
+          const dup = Core.managedDuplicateMatch(state.managed.items, Object.assign({}, rec, {
+            slug: base.slug, fileName: base.fileName, addressLabel: base.addressLabel
+          }));
+          row.addressLabel = mapped.addressLabel || base.addressLabel;
+          row.title = rec.name || row.addressLabel;
+          row.address = rec.address || '';
+          row.summary = mapped.summary;
+          row.record = rec;
+          row.duplicate = !!dup;
+          row.duplicateLabel = dup ? (dup.item.name || dup.item.buildingName || dup.item.address || '이미 등록된 물건') : '';
+          row.checked = !dup;
+        } catch (err) {
+          row.error = errorText(err);
+        }
+        return row;
+      });
+      // 같은 주소의 제안서가 서로 다른 슬러그로 중복돼 있으면 최신 날짜·버전만 남긴다
+      const byAddr = new Map();
+      loaded.forEach((row) => {
+        if (!row || row.error || !row.record) return;
+        const key = Core.normalizeAddressKey(row.address || row.addressLabel);
+        if (!key) return;
+        const prev = byAddr.get(key);
+        if (!prev) { byAddr.set(key, row); return; }
+        const newer = proposalRowVersionKey(row) >= proposalRowVersionKey(prev) ? row : prev;
+        const older = newer === row ? prev : row;
+        older.duplicate = true;
+        older.duplicateLabel = newer.title || newer.addressLabel || '같은 주소의 다른 제안서';
+        older.checked = false;
+        byAddr.set(key, newer);
+      });
+      pi.items = loaded;
+      pi.loading = false;
+      renderProposalImport();
+    } catch (err) {
+      if (handleAuthError(err)) { closeProposalImport(); return; }
+      pi.loading = false;
+      pi.error = '드라이브 제안서 목록을 불러오지 못했습니다: ' + errorText(err);
+      renderProposalImport();
+    }
+  };
+  const proposalSummaryLine = (summary) => {
+    if (!summary) return '';
+    const parts = [];
+    if (summary.landArea > 0) parts.push('대지 ' + Core.formatNumber(summary.landArea, 1) + '㎡ (' + Core.formatNumber(Core.sqmToPyung(summary.landArea), 1) + '평)');
+    if (summary.altCount > 0) parts.push('검토안 ' + summary.altCount + '개');
+    if (summary.totArea > 0) parts.push('연면적 ' + Core.formatNumber(summary.totArea, 0) + '㎡');
+    const fl = [];
+    if (summary.floorsAbove) fl.push('지상 ' + summary.floorsAbove + '층');
+    if (summary.floorsBelow) fl.push('지하 ' + summary.floorsBelow + '층');
+    if (fl.length) parts.push(fl.join(' / '));
+    if (summary.use) parts.push('주용도 ' + summary.use);
+    return parts.join(' · ');
+  };
+  const renderProposalImport = () => {
+    const modal = $('import-modal');
+    const panel = $('import-panel');
+    if (!modal || !panel) return;
+    const pi = state.proposalImport;
+    if (!pi || !pi.open) { modal.classList.add('hidden'); return; }
+    const items = Array.isArray(pi.items) ? pi.items : [];
+    const newCount = items.filter((x) => x && !x.duplicate && !x.error && x.record).length;
+    const dupCount = items.filter((x) => x && x.duplicate && !x.error && x.record).length;
+    const errCount = items.filter((x) => x && x.error).length;
+    const selectedCount = items.filter((x) => x && x.checked && !x.duplicate && !x.error && x.record).length;
+    let body = '';
+    let summaryText = '';
+    if (pi.loading) {
+      body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-loading">드라이브의 제안서 JSON을 불러오는 중…</div>';
+      summaryText = '불러오는 중…';
+    } else if (pi.error) {
+      body = '<div class="py-10 text-center"><div class="text-[12px] font-bold text-rose-600" data-testid="import-error">' + esc(pi.error) + '</div>' +
+        '<button type="button" data-action="reload-import" class="mt-3 px-3 py-2 bg-slate-100 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-200">다시 불러오기</button></div>';
+    } else if (!items.length) {
+      body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-empty">드라이브에 저장된 제안서 JSON이 없습니다. 먼저 대시보드에서 [드라이브에 저장]을 눌러 주세요.</div>';
+      summaryText = '제안서 0개';
+    } else {
+      summaryText = '제안서 프로젝트 ' + items.length + '개(최신 버전 기준) · 새로 등록 ' + newCount + '개' +
+        (dupCount ? ' · 이미 등록 ' + dupCount + '개' : '') + (errCount ? ' · 읽기 오류 ' + errCount + '개' : '');
+      body = items.map((row, i) => {
+        if (!row) return '';
+        const dur = row.error ? 'border-rose-200 bg-rose-50/40'
+          : (row.duplicate ? 'border-slate-200 bg-slate-50' : 'border-slate-200 hover:border-fastfive-light/50');
+        return '<label class="flex items-start gap-2.5 rounded-xl border ' + dur + ' p-3 cursor-pointer" data-testid="import-row" data-file-id="' + esc(row.fileId || '') + '" data-duplicate="' + (row.duplicate ? 'true' : 'false') + '" data-error="' + (row.error ? 'true' : 'false') + '">' +
+          '<input type="checkbox" data-testid="import-check" data-idx="' + i + '" class="mt-0.5 accent-fastfive-main w-4 h-4 shrink-0"' +
+            (row.checked && !row.duplicate && !row.error ? ' checked' : '') + (row.duplicate || row.error ? ' disabled' : '') + ' />' +
+          '<div class="min-w-0 flex-1">' +
+            '<div class="flex flex-wrap items-center gap-1.5">' +
+              '<span class="px-1.5 py-0.5 rounded bg-fastfive-bg text-fastfive-main text-[10px] font-extrabold">' + esc(row.district || '구미지정') + '</span>' +
+              '<span class="text-[13px] font-extrabold text-slate-900 break-all" data-testid="import-title">' + esc(row.title || row.fileName || '') + '</span>' +
+              (row.version ? '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-bold" data-testid="import-version">' + esc(row.version) + '</span>' : '') +
+              (row.dateLabel ? '<span class="text-[11px] text-slate-400 tabular-nums">' + esc(row.dateLabel) + '</span>' : '') +
+              (row.duplicate && !row.error ? '<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[10px] font-extrabold" data-testid="import-dup">이미 등록됨' + (row.duplicateLabel ? ' · ' + esc(row.duplicateLabel) : '') + '</span>' : '') +
+            '</div>' +
+            (row.address ? '<div class="text-[11.5px] text-slate-600 mt-0.5 break-words" data-testid="import-address">' + esc(row.address) + '</div>' : '') +
+            (proposalSummaryLine(row.summary) ? '<div class="text-[11px] text-slate-500 mt-0.5 tabular-nums" data-testid="import-summary">' + esc(proposalSummaryLine(row.summary)) + '</div>' : '') +
+            '<div class="text-[10.5px] text-slate-400 mt-0.5 break-all">' + esc(row.fileName || '') + '</div>' +
+            (row.error ? '<div class="text-[11px] font-bold text-rose-600 mt-0.5" data-testid="import-row-error">' + esc(row.error) + '</div>' : '') +
+          '</div>' +
+        '</label>';
+      }).join('');
+    }
+    panel.innerHTML =
+      '<div class="px-5 py-3.5 border-b border-slate-100 flex items-start justify-between gap-2">' +
+        '<div class="min-w-0">' +
+          '<div class="text-[15px] font-extrabold text-slate-900" data-testid="import-title-label">드라이브 제안서에서 VC매물 자동 등록</div>' +
+          '<div class="text-[11px] text-slate-500 mt-0.5 leading-relaxed">대시보드가 Google 드라이브에 저장한 건축규모검토 제안서 JSON(같은 주소는 최신 버전)을 읽어 VC매물로 등록합니다. 이미 등록된 물건(같은 buildingKey·주소·제안서)은 건너뜁니다.</div>' +
+        '</div>' +
+        '<button type="button" data-action="close-import" class="w-8 h-8 shrink-0 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 font-bold" aria-label="닫기">✕</button>' +
+      '</div>' +
+      '<div class="px-5 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">' +
+        '<div id="import-summary" class="text-[11.5px] text-slate-500" data-testid="import-summary-bar">' + esc(summaryText) + '</div>' +
+        '<button type="button" data-action="reload-import" class="px-2.5 py-1.5 bg-slate-100 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-200 whitespace-nowrap"' + (pi.loading ? ' disabled' : '') + '>새로고침</button>' +
+      '</div>' +
+      '<div id="import-list" class="flex-1 overflow-y-auto px-4 py-3 space-y-2" data-testid="import-list">' + body + '</div>' +
+      (pi.message ? '<div class="px-5 py-2 text-[12px] font-bold text-fastfive-main border-t border-slate-100" data-testid="import-message">' + esc(pi.message) + '</div>' : '') +
+      '<div class="px-5 py-3 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2">' +
+        '<button type="button" data-action="close-import" class="px-3.5 py-2 bg-slate-100 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-200">닫기</button>' +
+        '<button type="button" data-action="run-import" data-testid="run-import" class="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark disabled:opacity-50"' +
+          (pi.busy || pi.loading || !selectedCount ? ' disabled' : '') + '>' +
+          (pi.busy ? '등록 중…' : '선택 항목 VC매물로 등록' + (selectedCount ? ' (' + selectedCount + ')' : '')) + '</button>' +
+      '</div>';
+    modal.classList.remove('hidden');
+    document.body.classList.add('modal-open');
+  };
+  const runProposalImport = async () => {
+    const pi = state.proposalImport;
+    if (!pi || !pi.open || pi.busy || pi.loading) return;
+    if (!state.auth) { pi.error = 'Google 로그인이 필요합니다.'; renderProposalImport(); return; }
+    const picked = (pi.items || []).filter((x) => x && x.checked && !x.duplicate && !x.error && x.record);
+    if (!picked.length) { toast('등록할 제안서를 선택해 주세요.'); return; }
+    pi.busy = true; pi.error = ''; pi.message = '';
+    renderProposalImport();
+    try {
+      const records = [];
+      const skipped = [];
+      const working = (state.managed.items || []).slice();
+      picked.forEach((row) => {
+        const dup = Core.managedDuplicateMatch(working, Object.assign({}, row.record, {
+          slug: row.slug, fileName: row.fileName, addressLabel: row.addressLabel
+        }));
+        if (dup) { skipped.push(row.title || row.addressLabel || row.fileName); return; }
+        const rec = Object.assign({}, row.record, { createdBy: state.auth.email, updatedBy: state.auth.email });
+        records.push(rec);
+        working.push(rec);
+      });
+      if (!records.length) {
+        pi.busy = false;
+        pi.message = '선택한 제안서는 모두 이미 등록된 물건이라 새로 등록하지 않았습니다.';
+        renderProposalImport();
+        return;
+      }
+      const res = await driveApi().saveManagedProperties(records);
+      const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items.concat(records);
+      state.managed.items = props.map((p) => Core.reconcileManagedManager(Object.assign({}, p)));
+      state.managed.loaded = true;
+      if (state.managed.scope === 'mine' && !state.managed.items.some(isMyManaged)) state.managed.scope = 'all';
+      const added = (res && typeof res.added === 'number') ? res.added : records.length;
+      pi.busy = false;
+      closeProposalImport();
+      toast('드라이브 제안서에서 VC매물 ' + added + '건을 등록했습니다.' + (skipped.length ? ' (이미 등록 ' + skipped.length + '건 건너뜀)' : ''));
+      ensureManagedImagesLoaded(state.managed.items);
+      renderAll();
+    } catch (err) {
+      pi.busy = false;
+      if (handleAuthError(err)) { closeProposalImport(); return; }
+      pi.error = '등록하지 못했습니다: ' + errorText(err);
+      renderProposalImport();
+    }
   };
 
   // ── VC매물 등록·수정·삭제 ────────────────────────────────────
@@ -2778,6 +3008,10 @@
     if (action === 'open-picker') { openPicker(target.getAttribute('data-target')); return; }
     if (action === 'close-picker') { closePicker(); return; }
     if (action === 'reload-projects') { loadProjects(); return; }
+    if (action === 'open-proposal-import') { openProposalImport(); return; }
+    if (action === 'close-import') { closeProposalImport(); return; }
+    if (action === 'reload-import') { loadProposalImport(); return; }
+    if (action === 'run-import') { runProposalImport(); return; }
     if (action === 'pick-project') {
       const idx = Number(target.closest('[data-action="pick-project"]').getAttribute('data-idx'));
       pickProject(idx);
@@ -2868,6 +3102,19 @@
           state.picker.query = e.target.value;
           renderPickerList();
         }
+      });
+    }
+    // 드라이브 제안서 일괄 등록 — 체크박스 토글
+    const importPanel = $('import-panel');
+    if (importPanel) {
+      importPanel.addEventListener('change', (e) => {
+        const pi = state.proposalImport;
+        if (!pi || !e.target || e.target.getAttribute('data-testid') !== 'import-check') return;
+        const idx = Number(e.target.getAttribute('data-idx'));
+        const row = Array.isArray(pi.items) ? pi.items[idx] : null;
+        if (!row || row.duplicate || row.error) { e.target.checked = !e.target.checked; return; }
+        row.checked = !!e.target.checked;
+        renderProposalImport();
       });
     }
     // VC매물 필터
@@ -3034,7 +3281,8 @@
     }
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
-      if (state.picker.open) closePicker();
+      if (state.proposalImport && state.proposalImport.open) closeProposalImport();
+      else if (state.picker.open) closePicker();
       else if (state.manageForm && state.manageForm.pendingCategoryDelete) {
         state.manageForm.pendingCategoryDelete = null;
         renderManageForm();

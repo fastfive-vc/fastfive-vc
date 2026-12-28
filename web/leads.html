@@ -122,7 +122,10 @@
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div id="managed-summary" class="text-[11.5px] text-slate-500 min-w-0">VC매물을 불러오는 중…</div>
-              <button type="button" data-action="set-tab" data-tab="search" class="px-3 py-1.5 bg-fastfive-main text-white text-[11.5px] font-bold rounded-lg hover:bg-fastfive-dark whitespace-nowrap">+ 건축물대장에서 VC매물 등록</button>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" data-action="open-proposal-import" data-testid="open-proposal-import" class="px-3 py-1.5 bg-white border border-fastfive-main/40 text-fastfive-main text-[11.5px] font-bold rounded-lg hover:bg-fastfive-bg whitespace-nowrap">드라이브 제안서로 등록</button>
+                <button type="button" data-action="set-tab" data-tab="search" class="px-3 py-1.5 bg-fastfive-main text-white text-[11.5px] font-bold rounded-lg hover:bg-fastfive-dark whitespace-nowrap">+ 건축물대장에서 VC매물 등록</button>
+              </div>
             </div>
           </div>
           <div id="managed-list" class="flex flex-col gap-3"></div>
@@ -284,13 +287,21 @@
     </div>
   </div>
 
+  <!-- 드라이브 제안서 가져오기(건축규모검토 JSON → VC매물 일괄 등록) 모달 -->
+  <div id="import-modal" class="fixed inset-0 z-[62] hidden">
+    <div class="absolute inset-0 bg-slate-900/45" data-action="close-import"></div>
+    <div class="relative h-full w-full flex items-start md:items-center justify-center p-2 md:p-6 pointer-events-none">
+      <div id="import-panel" class="pointer-events-auto bg-white w-full max-w-2xl max-h-[96vh] md:max-h-[88vh] flex flex-col rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"></div>
+    </div>
+  </div>
+
   <!-- 토스트 -->
   <div id="toast" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[70] hidden px-4 py-2.5 rounded-xl bg-slate-900 text-white text-[13px] font-bold shadow-xl max-w-[92vw]"></div>
 
   <script src="https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=7iuyqyvfur&submodules=geocoder"></script>
-  <script src="drive.js?v=20261228h"></script>
-  <script src="leads-core.js?v=20261228h"></script>
-  <script src="leads-map.js?v=20261228h"></script>
-  <script src="leads.js?v=20261228h"></script>
+  <script src="drive.js?v=20261228i"></script>
+  <script src="leads-core.js?v=20261228i"></script>
+  <script src="leads-map.js?v=20261228i"></script>
+  <script src="leads.js?v=20261228i"></script>
 </body>
 </html>

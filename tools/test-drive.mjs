@@ -950,6 +950,33 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   let e2 = null;
   try { await api.deleteManagedProperty(''); } catch (e) { e2 = e; }
   check('물건 삭제 id 없음 → 오류', !!e2);
+
+  // 일괄 등록(saveManagedProperties) — 한 번의 쓰기로 여러 물건 추가 + ETag 충돌 재시도
+  mock.conflictNext();
+  const bulk = await api.saveManagedProperties([
+    { buildingKey: 'proposal:a', name: '제안서 물건 A', address: '서울시 송파구 석촌동 286-1', district: '송파구', workMode: '작업중',
+      proposalFile: { fileId: 'pf1', fileName: '서울시_송파구_석촌동_286-1_261224_v1.1.json', district: '송파구', addressLabel: '서울시 송파구 석촌동 286-1' },
+      imageCategories: ['조감도', '평면도'], images: [] },
+    { buildingKey: 'proposal:b', name: '제안서 물건 B', address: '서울시 강남구 역삼동 1', district: '강남구', workMode: '상담중' }
+  ]);
+  check('물건 일괄 등록(한 번에 추가)·작업중→상담중 정규화·제안서 연결 유지',
+    bulk.added === 2 && bulk.updated === 0 && bulk.count === 3 && bulk.attempts === 2 &&
+    bulk.records.length === 2 && bulk.records[0].workMode === '상담중' &&
+    bulk.records[0].proposalFile && bulk.records[0].proposalFile.fileId === 'pf1' &&
+    bulk.records[0].imageCategories.join(',') === '조감도,평면도' &&
+    !!bulk.records[0].id && bulk.data.properties.some((p) => p.buildingKey === 'proposal:b'),
+    JSON.stringify({ added: bulk.added, updated: bulk.updated, count: bulk.count, attempts: bulk.attempts }));
+  const bulkUp = await api.saveManagedProperties([
+    { buildingKey: 'proposal:a', name: '제안서 물건 A(수정)', grade: 'B' }
+  ]);
+  check('물건 일괄 등록: 같은 buildingKey 는 수정(중복 없음)',
+    bulkUp.added === 0 && bulkUp.updated === 1 && bulkUp.count === 3 &&
+    bulkUp.data.properties.filter((p) => p.buildingKey === 'proposal:a').length === 1 &&
+    bulkUp.records[0].name === '제안서 물건 A(수정)' && bulkUp.records[0].grade === 'B',
+    JSON.stringify({ added: bulkUp.added, updated: bulkUp.updated, count: bulkUp.count }));
+  let eBulk = null;
+  try { await api.saveManagedProperties([]); } catch (e) { eBulk = e; }
+  check('물건 일괄 등록: 빈 목록 → 오류', !!eBulk);
   let e3 = false;
   try { drive.normalizeManagedData({ foo: 1 }); } catch (e) { e3 = true; }
   check('normalizeManagedData 배열·빈값·형식 오류',

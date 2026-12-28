@@ -653,6 +653,215 @@
     return { query: main.trim(), type: 'road' };
   };
 
+  // ── 드라이브 제안서(건축규모검토 JSON) → VC매물 자동 등록 ─────────
+  // 주소 비교용 키: 괄호(동) 제거, '서울특별시/서울시' → '서울', '번지' 제거, 공백·기호 제거
+  const normalizeAddressKey = (v) => {
+    let s = toStr(v).toLowerCase();
+    s = s.replace(/\([^()]*\)/g, '');
+    s = s.replace(/서울특별시/g, '서울').replace(/서울시/g, '서울');
+    s = s.replace(/번지/g, '');
+    return s.replace(/[^가-힣0-9a-z-]/g, '');
+  };
+
+  // 서울특별시 25개 자치구 (주소에서 구 추출 시 우선 탐색)
+  const SEOUL_DISTRICTS = [
+    '종로구', '중구', '용산구', '성동구', '광진구', '동대문구', '중랑구', '성북구', '강북구', '도봉구',
+    '노원구', '은평구', '서대문구', '마포구', '양천구', '강서구', '구로구', '금천구', '영등포구', '동작구',
+    '관악구', '서초구', '강남구', '송파구', '강동구'
+  ];
+  const districtOfAddress = (address) => {
+    const raw = toStr(address);
+    const compact = raw.replace(/\s+/g, '');
+    if (!compact) return '';
+    for (let i = 0; i < SEOUL_DISTRICTS.length; i++) {
+      if (compact.indexOf(SEOUL_DISTRICTS[i]) >= 0) return SEOUL_DISTRICTS[i];
+    }
+    const m = raw.match(/([가-힣]{1,4}구)(?=\s|[0-9]|$)/);
+    return (m && m[1] && m[1].length >= 2) ? m[1] : '';
+  };
+  // 주소에서 법정동 이름 추출 (예: '서울시 송파구 석촌동 286-1' → '석촌동')
+  const dongOfAddress = (address) => {
+    const m = toStr(address).match(/([가-힣0-9]+동)(?:\s|\d|$)/);
+    return m ? m[1] : '';
+  };
+
+  // 제안서 파일명에서 슬러그 추출: '서울시_송파구_석촌동_286-1_261224_v1.1.json' → '서울시_송파구_석촌동_286-1'
+  const proposalSlugOf = (meta) => {
+    const m = meta || {};
+    const slug = toStr(m.slug).trim();
+    if (slug) return slug;
+    return toStr(m.fileName || m.name).replace(/_\d{6}_v\d+(?:\.\d+)?\.json$/i, '').trim();
+  };
+  const proposalBuildingKey = (slugOrAddress) => 'proposal:' + (toStr(slugOrAddress).trim() || 'unknown');
+
+  // 딜 모델 JSON(alts[].floors)에서 대표 검토안 요약 — 연면적·건축면적·층수·주용도
+  const proposalFloorSummary = (data) => {
+    const alts = (data && Array.isArray(data.alts)) ? data.alts.filter((a) => a && typeof a === 'object') : [];
+    const enabled = alts.filter((a) => a.enabled !== false);
+    const primary = enabled[0] || alts[0] || null;
+    const floors = (primary && Array.isArray(primary.floors)) ? primary.floors.filter((f) => f && typeof f === 'object') : [];
+    let above = 0, below = 0, totArea = 0;
+    const usages = [];
+    floors.forEach((f) => {
+      totArea += toNum(f.areaSqm);
+      if (f.isAboveGround === true) above++;
+      else if (f.isAboveGround === false) below++;
+      const u = toStr(f.usage).replace(/\([^()]*\)/g, '').trim();
+      if (u && f.isAboveGround !== false) usages.push(u);
+    });
+    let use = '';
+    if (usages.length) {
+      const counts = {};
+      usages.forEach((u) => { counts[u] = (counts[u] || 0) + 1; });
+      use = usages.slice().sort((a, b) => (counts[b] - counts[a]) || (usages.indexOf(a) - usages.indexOf(b)))[0] || '';
+    }
+    return {
+      altCount: alts.length,
+      enabledAltCount: enabled.length,
+      primaryTitle: primary ? toStr(primary.title) : '',
+      totArea: round(totArea, 2),
+      archArea: primary ? round(toNum(primary.buildingAreaSqm), 2) : 0,
+      floorsAbove: above,
+      floorsBelow: below,
+      use: use
+    };
+  };
+
+  // 드라이브 제안서 JSON(딜 모델) → VC매물 스키마 레코드
+  // meta: { fileId, fileName, district/folderDistrict, slug, addressLabel, dateLabel, version, userEmail }
+  const mapProposalToManaged = (proposal, meta) => {
+    if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) {
+      throw new Error('제안서 JSON 형식이 올바르지 않습니다.');
+    }
+    const m = meta || {};
+    const proposalAddress = toStr(proposal.address).trim();
+    const projectTitle = toStr(proposal.projectTitle).trim();
+    if (!proposalAddress && !projectTitle) {
+      throw new Error('제안서에 주소와 프로젝트명이 없습니다.');
+    }
+    const slug = proposalSlugOf(m);
+    const slugLabel = toStr(m.addressLabel).trim() || slug.replace(/_+/g, ' ').trim();
+    const address = proposalAddress || slugLabel;
+    const folderDistrict = toStr(m.folderDistrict || m.district).trim();
+    const district = districtOfAddress(address) || (folderDistrict || '구미지정');
+    const fileId = toStr(m.fileId).trim();
+    const fileName = toStr(m.fileName).trim();
+    const summary = proposalFloorSummary(proposal);
+    const landArea = round(toNum(proposal.landAreaSqm), 2);
+    summary.landArea = landArea;
+    const zoning = Array.isArray(proposal.zoning)
+      ? proposal.zoning.map((z) => toStr(z).trim()).filter(Boolean)
+      : (toStr(proposal.zoning).trim() ? [toStr(proposal.zoning).trim()] : []);
+    const noteParts = ['드라이브 제안서에서 자동 등록'];
+    if (fileName) noteParts.push('파일 ' + fileName);
+    if (landArea > 0) noteParts.push('대지 ' + formatNumber(landArea, 1) + '㎡');
+    if (zoning.length) noteParts.push('용도지역 ' + zoning.join(', '));
+    if (summary.altCount > 0) noteParts.push('검토안 ' + summary.altCount + '개');
+    if (toStr(m.dateLabel).trim()) noteParts.push(toStr(m.dateLabel).trim());
+    const proposalFile = fileId ? {
+      fileId: fileId,
+      fileName: fileName,
+      district: folderDistrict || district,
+      addressLabel: address
+    } : null;
+    const lat = Number(proposal.lat), lng = Number(proposal.lng);
+    const record = {
+      buildingKey: proposalBuildingKey(slug || address || projectTitle),
+      name: projectTitle || slugLabel || address,
+      buildingName: '',
+      address: address,
+      jibun: '',
+      district: district,
+      dong: dongOfAddress(address),
+      grade: '',
+      workMode: '상담중',
+      manager: '',
+      managerEmail: '',
+      note: noteParts.join(' · '),
+      snapshot: {
+        use: summary.use,
+        totArea: summary.totArea,
+        platArea: landArea,
+        archArea: summary.archArea,
+        floorsAbove: summary.floorsAbove,
+        floorsBelow: summary.floorsBelow,
+        approved: '',
+        height: 0,
+        households: 0
+      },
+      imageCategories: DEFAULT_IMAGE_CATEGORIES.slice(),
+      images: []
+    };
+    if (proposalFile) record.proposalFile = proposalFile;
+    if (isFinite(lat) && isFinite(lng) && lat && lng) { record.lat = lat; record.lng = lng; }
+    if (toStr(m.userEmail).trim()) {
+      record.createdBy = toStr(m.userEmail).trim();
+      record.updatedBy = toStr(m.userEmail).trim();
+    }
+    return { record: record, summary: summary, slug: slug, addressLabel: address };
+  };
+
+  // 제안서 파일명의 슬러그 비교 키 ('..._261224_v1.1.json' → 주소 비교 키)
+  const proposalFileSlugKey = (fileName) => {
+    const base = toStr(fileName).replace(/_\d{6}_v\d+(?:\.\d+)?\.json$/i, '');
+    return normalizeAddressKey(base.replace(/_+/g, ' '));
+  };
+
+  // 이미 등록된 VC매물과 같은 건인지: buildingKey · 연결 제안서(fileId/파일명 슬러그) · 주소 비교
+  // candidate: 제안서 레코드(또는 record + slug/fileName/addressLabel). 맞으면 { item, reason } 반환.
+  const managedDuplicateMatch = (items, candidate) => {
+    const list = Array.isArray(items) ? items : [];
+    const c = candidate || {};
+    const cKey = toStr(c.buildingKey).trim();
+    const cFileId = toStr(c.proposalFile && c.proposalFile.fileId).trim();
+    const cSlugKey = proposalFileSlugKey(c.fileName || (c.proposalFile && c.proposalFile.fileName) || '');
+    const cSlugNorm = normalizeAddressKey(toStr(c.slug).replace(/_+/g, ' '));
+    const cAddrKeys = [
+      c.address, c.jibun, c.addressLabel,
+      toStr(c.slug).replace(/_+/g, ' ')
+    ].map(normalizeAddressKey).filter((k) => k && k.length >= 4);
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m || typeof m !== 'object') continue;
+      if (cKey && toStr(m.buildingKey).trim() === cKey) return { item: m, reason: 'buildingKey' };
+      const pf = (m.proposalFile && typeof m.proposalFile === 'object') ? m.proposalFile : null;
+      if (pf) {
+        if (cFileId && toStr(pf.fileId).trim() === cFileId) return { item: m, reason: 'proposalFile' };
+        const fKey = proposalFileSlugKey(pf.fileName || '');
+        if (fKey && ((cSlugKey && fKey === cSlugKey) || (cSlugNorm && fKey === cSlugNorm))) return { item: m, reason: 'fileName' };
+      }
+      const existingKeys = [m.address, m.jibun, m.road].map(normalizeAddressKey).filter((k) => k && k.length >= 4);
+      if (cAddrKeys.length && existingKeys.some((k) => cAddrKeys.indexOf(k) >= 0)) return { item: m, reason: 'address' };
+    }
+    return null;
+  };
+
+  // 저장된 제안서 파일 목록에서 같은 슬러그(같은 주소/프로젝트)의 최신 날짜·버전 파일만 하나씩 고른다
+  const compareProposalVersion = (a, b) => {
+    const da = toStr(a && a.date), db = toStr(b && b.date);
+    if (da !== db) return da < db ? -1 : 1;
+    const ma = Number(a && a.major) || 0, mb = Number(b && b.major) || 0;
+    if (ma !== mb) return ma - mb;
+    const na = Number(a && a.minor) || 0, nb = Number(b && b.minor) || 0;
+    if (na !== nb) return na - nb;
+    return 0;
+  };
+  const latestProposalProjects = (items) => {
+    const list = Array.isArray(items) ? items.filter((it) => it && typeof it === 'object') : [];
+    const bySlug = new Map();
+    list.forEach((it) => {
+      const slug = toStr(it.slug).trim() || proposalSlugOf({ fileName: it.fileName || it.name });
+      if (!slug) return;
+      const cur = bySlug.get(slug);
+      if (!cur || compareProposalVersion(it, cur) > 0) bySlug.set(slug, it);
+    });
+    return Array.from(bySlug.values()).sort((a, b) => {
+      const ka = toStr(a.addressLabel || a.slug || a.fileName);
+      const kb = toStr(b.addressLabel || b.slug || b.fileName);
+      return ka.localeCompare(kb, 'ko', { numeric: true });
+    });
+  };
+
   return {
     COLUMNS: COLUMNS,
     SQM_TO_PYUNG: SQM_TO_PYUNG,
@@ -717,6 +926,18 @@
     detectDistrictFromQuery: detectDistrictFromQuery,
     districtFileUrl: districtFileUrl,
     geocodeQueryFor: geocodeQueryFor,
-    normalizeBranchAddress: normalizeBranchAddress
+    normalizeBranchAddress: normalizeBranchAddress,
+    normalizeAddressKey: normalizeAddressKey,
+    SEOUL_DISTRICTS: SEOUL_DISTRICTS,
+    districtOfAddress: districtOfAddress,
+    dongOfAddress: dongOfAddress,
+    proposalSlugOf: proposalSlugOf,
+    proposalBuildingKey: proposalBuildingKey,
+    proposalFloorSummary: proposalFloorSummary,
+    mapProposalToManaged: mapProposalToManaged,
+    proposalFileSlugKey: proposalFileSlugKey,
+    managedDuplicateMatch: managedDuplicateMatch,
+    compareProposalVersion: compareProposalVersion,
+    latestProposalProjects: latestProposalProjects
   };
 });
