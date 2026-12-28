@@ -947,11 +947,17 @@
     // 물건 등록·수정(upsert) — buildingKey(또는 id) 같은 기록이 있으면 갱신, 없으면 새로 추가. ETag 재시도.
     const saveManagedProperty = async (record) => {
       if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('물건 정보가 올바르지 않습니다.');
-      const rec = Object.assign({}, record);
+      let rec = Object.assign({}, record);
       if (!rec.buildingKey && !rec.id) throw new Error('물건 기록에는 건물 관리번호(buildingKey)가 필요합니다.');
       if (!rec.id) rec.id = 'prp_' + now().getTime().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
       if (!rec.createdAt) rec.createdAt = now().toISOString();
       rec.updatedAt = now().toISOString();
+      if (rec.images !== undefined) {
+        rec.imageCategories = normalizeImageCategories(rec.imageCategories, rec.images);
+        rec.images = normalizeManagedImages(rec.images, rec.imageCategories);
+      } else if (rec.imageCategories !== undefined) {
+        rec.imageCategories = normalizeImageCategories(rec.imageCategories, null);
+      }
       let lastErr = null;
       for (let attempt = 1; attempt <= CFG.MANAGED_MAX_ATTEMPTS; attempt++) {
         const cur = await readManagedRaw();
@@ -962,15 +968,19 @@
           rec.id = prev.id || rec.id;
           if (!rec.createdAt) rec.createdAt = prev.createdAt || rec.createdAt;
           if (!rec.createdBy) rec.createdBy = prev.createdBy || '';
-          properties[idx] = Object.assign({}, prev, rec);
+          if (rec.imageCategories !== undefined && rec.images === undefined && Array.isArray(prev.images)) {
+            rec.images = normalizeManagedImages(prev.images, rec.imageCategories);
+          }
+          properties[idx] = normalizeManagedProperty(Object.assign({}, prev, rec));
         } else {
-          properties.push(rec);
+          properties.push(normalizeManagedProperty(rec));
         }
+        const savedRec = properties.find((p) => p && p.id === rec.id) || rec;
         const nextData = { version: 1, updatedAt: now().toISOString(), properties: properties };
         try {
           const saved = await updateFileText(cur.fileId, JSON.stringify(nextData, null, 2), { etag: cur.etag });
           return {
-            ok: true, action: 'managed-save', record: rec,
+            ok: true, action: 'managed-save', record: savedRec,
             folderId: cur.folderId, fileId: cur.fileId, modifiedTime: saved.modifiedTime || null,
             count: properties.length, attempts: attempt, data: nextData
           };
@@ -1071,22 +1081,72 @@
     };
   };
 
+  // 물건 이미지 항목(카테고리) 기본값 — 기존 데이터(category·imageCategories 없음)에 그대로 적용된다
+  const DEFAULT_IMAGE_CATEGORIES = ['조감도', '평면도'];
+
+  // 이미지 항목 목록 정리 — 비어 있으면 기본 항목, 이미지에만 있는 항목도 목록에 포함
+  const normalizeImageCategories = (raw, images) => {
+    const list = [];
+    const push = (v) => {
+      const s = typeof v === 'string' ? v.trim() : '';
+      if (s && list.indexOf(s) < 0) list.push(s);
+    };
+    if (Array.isArray(raw)) raw.forEach(push);
+    if (!list.length) DEFAULT_IMAGE_CATEGORIES.forEach(push);
+    if (Array.isArray(images)) images.forEach((im) => { if (im && typeof im.category === 'string') push(im.category); });
+    return list;
+  };
+
+  // 물건 이미지 정리 — [{ fileId, name, category, isCover }] 로 맞춘다.
+  // 기존(role:'highlight', category 없음) 이미지도 깨지지 않게 기본 항목으로 옮기고 대표 1장을 보장한다.
+  const normalizeManagedImages = (raw, categories) => {
+    const cats = (Array.isArray(categories) && categories.length) ? categories : DEFAULT_IMAGE_CATEGORIES.slice();
+    const out = [];
+    let coverSet = false;
+    (Array.isArray(raw) ? raw : []).forEach((im) => {
+      if (!im || typeof im !== 'object') return;
+      const fileId = typeof im.fileId === 'string' ? im.fileId.trim() : '';
+      if (!fileId) return;
+      const name = typeof im.name === 'string' ? im.name : '';
+      let category = typeof im.category === 'string' ? im.category.trim() : '';
+      if (!category || cats.indexOf(category) < 0) category = cats[0] || DEFAULT_IMAGE_CATEGORIES[0];
+      const isCover = (im.isCover === true || im.role === 'highlight') && !coverSet;
+      if (isCover) coverSet = true;
+      out.push({ fileId: fileId, name: name, category: category, isCover: isCover });
+    });
+    if (out.length && !coverSet) out[0].isCover = true;
+    return out;
+  };
+
+  const normalizeManagedProperty = (p) => {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return p;
+    const copy = Object.assign({}, p);
+    const cats = normalizeImageCategories(p.imageCategories, p.images);
+    copy.imageCategories = cats;
+    copy.images = normalizeManagedImages(p.images, cats);
+    return copy;
+  };
+
   // 물건목록.json 내용 정리 — { version, updatedAt, properties: [] } 형태로 맞춘다
   const normalizeManagedData = (raw) => {
     if (raw === undefined || raw === null || raw === '') return { version: 1, updatedAt: '', properties: [] };
-    if (Array.isArray(raw)) return { version: 1, updatedAt: '', properties: raw.slice() };
+    if (Array.isArray(raw)) return { version: 1, updatedAt: '', properties: raw.map(normalizeManagedProperty) };
     if (typeof raw !== 'object') throw new Error('물건목록.json 형식이 올바르지 않습니다.');
     const properties = Array.isArray(raw.properties) ? raw.properties.slice() : null;
     if (!properties) throw new Error('물건목록.json 형식이 올바르지 않습니다. (properties 배열이 없습니다)');
     return {
       version: Number(raw.version) || 1,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
-      properties: properties
+      properties: properties.map(normalizeManagedProperty)
     };
   };
 
   const api = {
     CFG, SEOUL_GU,
+    DEFAULT_IMAGE_CATEGORIES: DEFAULT_IMAGE_CATEGORIES,
+    normalizeImageCategories: normalizeImageCategories,
+    normalizeManagedImages: normalizeManagedImages,
+    normalizeManagedProperty: normalizeManagedProperty,
     normalizeActivitiesData: normalizeActivitiesData,
     normalizeManagedData: normalizeManagedData,
     districtOf, cleanDistrictParam, isDistrictFolderName, sanitizeSlug, slugOfData, slugOfAddress,

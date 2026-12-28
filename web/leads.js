@@ -1021,9 +1021,13 @@
 
   const imageThumbHtml = (m, im) => {
     const url = im && im.fileId ? state.managed.imageUrls[im.fileId] : '';
-    return '<div class="shrink-0 w-20 h-14 rounded-lg overflow-hidden bg-slate-100 border border-slate-200" data-testid="managed-thumb">' +
+    const isCover = !!(im && (im.isCover || im.role === 'highlight'));
+    const coverBadge = isCover ? '<span class="absolute left-1 top-1 px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[9px] font-extrabold">대표</span>' : '';
+    const catBadge = (im && im.category) ? '<span class="absolute left-1 bottom-1 px-1.5 py-0.5 rounded bg-slate-900/70 text-white text-[9px] font-bold" data-testid="managed-thumb-category">' + esc(im.category) + '</span>' : '';
+    return '<div class="relative shrink-0 w-20 h-14 rounded-lg overflow-hidden bg-slate-100 border border-slate-200" data-testid="managed-thumb">' +
       (url ? '<img src="' + esc(url) + '" alt="" class="w-full h-full object-cover" />'
-           : '<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">' + (im && im.role === 'highlight' ? '대표' : '이미지') + '</div>') +
+           : '<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">' + (isCover ? '대표' : '이미지') + '</div>') +
+      coverBadge + catBadge +
       '</div>';
   };
 
@@ -1033,7 +1037,7 @@
     const act = state.activitiesByKey.get(m.buildingKey);
     const pf = managedProposalFile(m);
     const imgs = Array.isArray(m.images) ? m.images.filter((im) => im && im.fileId) : [];
-    const hi = imgs.find((im) => im.role === 'highlight') || imgs[0] || null;
+    const hi = imgs.find((im) => im.isCover || im.role === 'highlight') || imgs[0] || null;
     const hiUrl = hi ? (state.managed.imageUrls[hi.fileId] || '') : '';
     const preview = hiUrl
       ? '<img src="' + esc(hiUrl) + '" alt="" class="w-full h-full object-cover" data-testid="managed-highlight" />'
@@ -1583,12 +1587,19 @@
     if (!building) return;
     const m = existing || managedByKey(building.key);
     const base = m ? managedToBuilding(m) : building;
+    // 기존 데이터에 항목(imageCategories)이 없으면 기본 항목(조감도·평면도)을 만든다
+    const cats = (m && Array.isArray(m.imageCategories) && m.imageCategories.length)
+      ? m.imageCategories.filter((c, i, arr) => typeof c === 'string' && c.trim() && arr.indexOf(c) === i)
+      : Drive.DEFAULT_IMAGE_CATEGORIES.slice();
+    const fallbackCat = cats[0] || Drive.DEFAULT_IMAGE_CATEGORIES[0];
     const imgs = (m && Array.isArray(m.images) ? m.images : []).map((im) => ({
       fileId: im.fileId || '', name: im.name || '',
-      role: im.role === 'highlight' ? 'highlight' : 'extra',
+      category: (im.category && cats.indexOf(im.category) >= 0) ? im.category : fallbackCat,
+      isCover: !!(im.isCover || im.role === 'highlight'),
       url: im.fileId ? (state.managed.imageUrls[im.fileId] || '') : '',
       _newUrl: false
     }));
+    Core.ensureSingleCover(imgs);
     state.manageForm = {
       mode: m ? 'edit' : 'create',
       recordId: m ? (m.id || '') : '',
@@ -1605,6 +1616,11 @@
       manager: m ? (m.manager || '') : '',
       note: m ? (m.note || '') : '',
       proposalFile: (m && m.proposalFile) ? Object.assign({}, m.proposalFile) : null,
+      imageCategories: cats,
+      activeCategory: fallbackCat,
+      newCategory: '',
+      categoryError: '',
+      pendingCategoryDelete: null,
       images: imgs,
       existing: m || null,
       busy: false,
@@ -1624,6 +1640,51 @@
     if (!state.detail.building && !state.picker.open) document.body.classList.remove('modal-open');
   };
 
+  // ── 이미지 항목(카테고리) 편집 헬퍼 ──
+  const ensureFormCover = (f) => {
+    if (!f || !Array.isArray(f.images)) return;
+    Core.ensureSingleCover(f.images);
+  };
+  const formCategoryName = (f, category) => {
+    if (!f) return Drive.DEFAULT_IMAGE_CATEGORIES[0];
+    if (category && f.imageCategories.indexOf(category) >= 0) return category;
+    if (f.activeCategory && f.imageCategories.indexOf(f.activeCategory) >= 0) return f.activeCategory;
+    return f.imageCategories[0] || Drive.DEFAULT_IMAGE_CATEGORIES[0];
+  };
+  const addImagesToForm = (f, category, files) => {
+    if (!f) return 0;
+    const cat = formCategoryName(f, category);
+    const list = Array.prototype.slice.call(files || []);
+    let added = 0;
+    list.forEach((file) => {
+      if (!file || !/^image\//.test(file.type || '')) return;
+      if (file.size > 15 * 1024 * 1024) { toast('이미지 한 장은 15MB 이하만 올릴 수 있습니다.'); return; }
+      const url = URL.createObjectURL(file);
+      f.images.push({ fileId: '', name: file.name || 'image', category: cat, isCover: false, url: url, _file: file, _newUrl: true });
+      added++;
+    });
+    if (added) {
+      f.activeCategory = cat;
+      f.categoryError = '';
+      ensureFormCover(f);
+    }
+    return added;
+  };
+  const removeFormCategory = (f, category, moveTarget) => {
+    if (!f || !category) return;
+    const rest = [];
+    f.images.forEach((im) => {
+      if (!im || im.category !== category) { if (im) rest.push(im); return; }
+      if (moveTarget) { im.category = moveTarget; rest.push(im); return; }
+      if (im._newUrl && im.url) { try { URL.revokeObjectURL(im.url); } catch (e) {} }
+    });
+    f.images = rest;
+    f.imageCategories = f.imageCategories.filter((c) => c !== category);
+    if (f.activeCategory === category) f.activeCategory = moveTarget || f.imageCategories[0] || '';
+    if (f.pendingCategoryDelete && f.pendingCategoryDelete.category === category) f.pendingCategoryDelete = null;
+    ensureFormCover(f);
+  };
+
   const renderManageForm = () => {
     const modal = $('manage-modal');
     const panel = $('manage-panel');
@@ -1633,16 +1694,52 @@
     const b = f.building || {};
     const gradeOpts = '<option value="">등급 미지정</option>' + Core.GRADES.map((g) => '<option value="' + esc(g) + '"' + (f.grade === g ? ' selected' : '') + '>' + esc(g) + '</option>').join('');
     const modeOpts = Core.WORK_MODES.map((w) => '<option value="' + esc(w.key) + '"' + (f.workMode === w.key ? ' selected' : '') + '>' + esc(w.key) + '</option>').join('');
-    const imgsHtml = f.images.map((im, i) => {
+    const catOptions = (exclude) => f.imageCategories.filter((c) => c !== exclude)
+      .map((c) => '<option value="' + esc(c) + '">' + esc(c) + '</option>').join('');
+    const imageTileHtml = (im, i) => {
       const url = im.url || (im.fileId ? (state.managed.imageUrls[im.fileId] || '') : '');
-      return '<div class="relative rounded-lg overflow-hidden border ' + (im.role === 'highlight' ? 'border-fastfive-main ring-2 ring-fastfive-main/30' : 'border-slate-200') + ' bg-slate-100 w-24 h-20 shrink-0" data-testid="manage-image">' +
+      return '<div class="relative rounded-lg overflow-hidden border ' + (im.isCover ? 'border-fastfive-main ring-2 ring-fastfive-main/30' : 'border-slate-200') + ' bg-slate-100 w-24 h-20 shrink-0" data-testid="manage-image" data-idx="' + i + '" data-category="' + esc(im.category) + '">' +
         (url ? '<img src="' + esc(url) + '" alt="" class="w-full h-full object-cover" />' : '<div class="w-full h-full flex items-center justify-center text-[10px] text-slate-400">이미지</div>') +
-        (im.role === 'highlight' ? '<span class="absolute left-1 top-1 px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[9px] font-extrabold">대표</span>' : '') +
+        (im.isCover ? '<span class="absolute left-1 top-1 px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[9px] font-extrabold">대표</span>' : '') +
         '<div class="absolute inset-x-1 bottom-1 flex gap-1 justify-center">' +
-          (im.role !== 'highlight' ? '<button type="button" data-action="manage-set-highlight" data-idx="' + i + '" class="px-1.5 py-0.5 rounded bg-white/90 text-slate-700 text-[9px] font-bold hover:bg-white">대표로</button>' : '') +
+          (!im.isCover ? '<button type="button" data-action="manage-set-highlight" data-idx="' + i + '" class="px-1.5 py-0.5 rounded bg-white/90 text-slate-700 text-[9px] font-bold hover:bg-white">대표로</button>' : '') +
           '<button type="button" data-action="manage-remove-image" data-idx="' + i + '" class="px-1.5 py-0.5 rounded bg-white/90 text-rose-600 text-[9px] font-bold hover:bg-white">삭제</button>' +
         '</div></div>';
+    };
+    const categoriesHtml = f.imageCategories.map((cat, ci) => {
+      const catImages = f.images.map((im, i) => ({ im, i })).filter((x) => x.im && x.im.category === cat);
+      const tiles = catImages.map((x) => imageTileHtml(x.im, x.i)).join('');
+      const active = f.activeCategory === cat;
+      return '<div class="rounded-xl border ' + (active ? 'border-fastfive-main ring-1 ring-fastfive-main/30 bg-fastfive-bg/30' : 'border-slate-200 bg-white') + ' p-2.5 space-y-2" data-testid="manage-category" data-category="' + esc(cat) + '" data-cidx="' + ci + '" data-active="' + (active ? 'true' : 'false') + '">' +
+        '<div class="flex flex-wrap items-center justify-between gap-2">' +
+          '<div class="flex items-center gap-1.5 min-w-0">' +
+            '<input type="text" data-testid="manage-category-name" data-cidx="' + ci + '" value="' + esc(cat) + '" aria-label="항목 이름" title="항목 이름을 고쳐 쓰세요" maxlength="20" class="w-36 px-2 py-1 text-[12px] font-extrabold text-slate-800 bg-transparent border border-transparent hover:border-slate-200 focus:border-fastfive-main focus:bg-white rounded" />' +
+            '<span class="text-[10px] text-slate-400 tabular-nums" data-testid="manage-category-count">' + catImages.length + '장</span>' +
+            '<span class="text-[10px] font-bold text-fastfive-main' + (active ? '' : ' hidden') + '" data-testid="manage-category-selected">선택됨</span>' +
+          '</div>' +
+          '<div class="flex items-center gap-1.5">' +
+            '<label class="inline-flex items-center gap-1 px-2 py-1 bg-white border border-slate-200 rounded-md text-[10px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer">' +
+              '<input type="file" accept="image/*" multiple class="hidden" data-testid="manage-category-file" data-cidx="' + ci + '" data-category="' + esc(cat) + '" />+ 사진 추가</label>' +
+            '<button type="button" data-action="manage-remove-category" data-cidx="' + ci + '" data-testid="manage-remove-category" class="px-2 py-1 bg-white border border-rose-200 text-rose-600 text-[10px] font-bold rounded-md hover:bg-rose-50">항목 삭제</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="flex flex-wrap gap-2 min-h-[64px] rounded-lg border border-dashed border-slate-200 bg-slate-50/60 p-2" data-testid="manage-category-drop" data-cidx="' + ci + '" data-category="' + esc(cat) + '">' +
+          (tiles || '<div class="w-full text-center text-[11px] text-slate-400 py-3" data-testid="manage-category-empty">사진을 여기로 끌어다 놓거나 [+ 사진 추가]를 누르세요.</div>') +
+        '</div>' +
+      '</div>';
     }).join('');
+    const pendingDel = f.pendingCategoryDelete;
+    const pendingDelHtml = pendingDel ? (
+      '<div class="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2" data-testid="manage-category-delete-confirm">' +
+        '<div class="text-[12px] font-bold text-amber-900">‘' + esc(pendingDel.category) + '’ 항목에 사진 ' + esc(pendingDel.count) + '장이 있습니다. 어떻게 할까요?</div>' +
+        '<div class="flex flex-wrap items-center gap-2">' +
+          '<select id="mf-move-target" data-testid="manage-move-target" class="px-2 py-1.5 text-[12px] border border-slate-200 rounded-lg bg-white">' + catOptions(pendingDel.category) + '</select>' +
+          '<button type="button" data-action="manage-confirm-move-category" data-testid="manage-confirm-move-category" class="px-2.5 py-1.5 bg-fastfive-main text-white text-[11px] font-bold rounded-lg hover:bg-fastfive-dark">다른 항목으로 이동</button>' +
+          '<button type="button" data-action="manage-confirm-remove-category" data-testid="manage-confirm-remove-category" class="px-2.5 py-1.5 bg-white border border-rose-200 text-rose-600 text-[11px] font-bold rounded-lg hover:bg-rose-50">사진도 함께 삭제</button>' +
+          '<button type="button" data-action="manage-cancel-remove-category" data-testid="manage-cancel-remove-category" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">취소</button>' +
+        '</div>' +
+      '</div>'
+    ) : '';
     const pf = f.proposalFile;
     panel.innerHTML = '<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">' +
       '<div><div class="text-lg font-extrabold text-slate-900" data-testid="manage-title">' + (f.mode === 'edit' ? '우리 물건 수정' : '우리 물건 등록') + '</div>' +
@@ -1674,11 +1771,16 @@
             '<textarea id="mf-note" rows="2" placeholder="메모" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white">' + esc(f.note) + '</textarea></div>' +
           '<div class="md:col-span-2">' +
             '<div class="flex flex-wrap items-center justify-between gap-2 mb-1">' +
-              '<label class="text-[11px] font-bold text-slate-500" for="mf-images">이미지 <span class="font-normal text-slate-400">대표(하이라이트) 1장 · 투시도/사진 여러 장 (Google 드라이브 물건관리/이미지)</span></label>' +
+              '<label class="text-[11px] font-bold text-slate-500" for="mf-images">이미지 <span class="font-normal text-slate-400">항목별 관리 · 대표(하이라이트) 1장 · 드래그&드롭/파일 선택 (Google 드라이브 물건관리/이미지)</span></label>' +
               '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer">' +
-                '<input id="mf-images" type="file" accept="image/*" multiple class="hidden" />+ 이미지 추가</label>' +
+                '<input id="mf-images" type="file" accept="image/*" multiple data-testid="manage-image-input" class="hidden" />+ 이미지 추가 <span class="font-normal text-slate-400">→ <span data-testid="manage-active-category">' + esc(f.activeCategory || formCategoryName(f, '')) + '</span></span></label>' +
             '</div>' +
-            '<div class="flex flex-wrap gap-2" data-testid="manage-images">' + (imgsHtml || '<div class="text-[11px] text-slate-400 py-2">이미지가 없습니다.</div>') + '</div>' +
+            '<div class="flex flex-wrap items-center gap-1.5 mb-2">' +
+              '<input id="mf-new-category" type="text" data-testid="manage-new-category" value="' + esc(f.newCategory || '') + '" placeholder="새 항목 이름 (예: 투시도)" maxlength="20" class="w-40 px-2.5 py-1.5 text-[12px] border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40" />' +
+              '<button type="button" data-action="manage-add-category" data-testid="manage-add-category" class="px-2.5 py-1.5 bg-white border border-fastfive-main/40 text-fastfive-main text-[11px] font-bold rounded-lg hover:bg-fastfive-bg">+ 항목 추가</button>' +
+              (f.categoryError ? '<span data-testid="manage-category-error" class="text-[11px] font-bold text-rose-600">' + esc(f.categoryError) + '</span>' : '') +
+            '</div>' +
+            '<div class="space-y-2" data-testid="manage-images" data-active-category="' + esc(f.activeCategory || '') + '">' + (categoriesHtml || '') + pendingDelHtml + '</div>' +
           '</div>' +
         '</div>' +
         (f.error ? '<div data-testid="manage-error" class="text-[12px] font-bold text-rose-600">' + esc(f.error) + '</div>' : '') +
@@ -1715,9 +1817,9 @@
           delete im._file;
           if (im.url) { state.managed.imageUrls[up.fileId] = im.url; im._newUrl = false; }
         }
-        if (im.fileId) imagesOut.push({ fileId: im.fileId, name: im.name || '', role: im.role === 'highlight' ? 'highlight' : 'extra' });
+        if (im.fileId) imagesOut.push({ fileId: im.fileId, name: im.name || '', category: formCategoryName(f, im.category), isCover: !!im.isCover });
       }
-      if (imagesOut.length && !imagesOut.some((x) => x.role === 'highlight')) imagesOut[0].role = 'highlight';
+      Core.ensureSingleCover(imagesOut);
       const b = f.building || {};
       const record = {
         id: f.recordId || undefined,
@@ -1738,6 +1840,7 @@
           approved: b.approved || '', height: Number(b.height) || 0, households: Number(b.households) || 0
         },
         proposalFile: f.proposalFile || null,
+        imageCategories: (f.imageCategories || []).slice(),
         images: imagesOut,
         createdBy: (f.existing && f.existing.createdBy) ? f.existing.createdBy : state.auth.email,
         updatedBy: state.auth.email
@@ -1967,7 +2070,10 @@
       const f = state.manageForm;
       if (!f) return;
       const idx = Number(target.getAttribute('data-idx'));
-      if (isFinite(idx) && f.images[idx]) { f.images.forEach((im, i) => { im.role = i === idx ? 'highlight' : 'extra'; }); renderManageForm(); }
+      if (isFinite(idx) && f.images[idx]) {
+        f.images.forEach((im, i) => { if (im) im.isCover = (i === idx); });
+        renderManageForm();
+      }
       return;
     }
     if (action === 'manage-remove-image') {
@@ -1978,9 +2084,66 @@
         const rem = f.images[idx];
         if (rem && rem._newUrl && rem.url) { try { URL.revokeObjectURL(rem.url); } catch (e) {} }
         f.images.splice(idx, 1);
-        if (f.images.length && !f.images.some((im) => im.role === 'highlight')) f.images[0].role = 'highlight';
+        ensureFormCover(f); // 대표가 지워지면 남은 첫 장이 대표로
         renderManageForm();
       }
+      return;
+    }
+    if (action === 'manage-add-category') {
+      const f = state.manageForm;
+      if (!f) return;
+      const inp = $('mf-new-category');
+      const raw = inp ? inp.value : (f.newCategory || '');
+      const v = Core.validateImageCategoryName({ name: raw, categories: f.imageCategories });
+      if (!v.ok) { f.newCategory = String(raw || ''); f.categoryError = v.message; renderManageForm(); return; }
+      f.imageCategories.push(v.name);
+      f.activeCategory = v.name;
+      f.newCategory = '';
+      f.categoryError = '';
+      renderManageForm();
+      return;
+    }
+    if (action === 'manage-remove-category') {
+      const f = state.manageForm;
+      if (!f) return;
+      const cidx = Number(target.getAttribute('data-cidx'));
+      const name = f.imageCategories[cidx];
+      if (!name) return;
+      if (f.imageCategories.length <= 1) { toast('이미지 항목은 최소 1개가 필요합니다.'); return; }
+      const count = f.images.filter((im) => im && im.category === name).length;
+      if (count > 0) {
+        f.pendingCategoryDelete = { category: name, count: count };
+        renderManageForm();
+      } else {
+        removeFormCategory(f, name, null);
+        renderManageForm();
+      }
+      return;
+    }
+    if (action === 'manage-cancel-remove-category') {
+      const f = state.manageForm;
+      if (!f) return;
+      f.pendingCategoryDelete = null;
+      renderManageForm();
+      return;
+    }
+    if (action === 'manage-confirm-remove-category') {
+      const f = state.manageForm;
+      if (!f || !f.pendingCategoryDelete) return;
+      removeFormCategory(f, f.pendingCategoryDelete.category, null);
+      renderManageForm();
+      return;
+    }
+    if (action === 'manage-confirm-move-category') {
+      const f = state.manageForm;
+      if (!f || !f.pendingCategoryDelete) return;
+      const from = f.pendingCategoryDelete.category;
+      const sel = $('mf-move-target');
+      const to = sel ? sel.value : '';
+      if (!to || to === from || f.imageCategories.indexOf(to) < 0) { toast('사진을 옮길 다른 항목을 골라 주세요.'); return; }
+      removeFormCategory(f, from, to);
+      f.activeCategory = to;
+      renderManageForm();
       return;
     }
     if (action === 'manage-clear-proposal') {
@@ -2148,28 +2311,143 @@
         if (e.target.id === 'mf-name') f.name = e.target.value;
         else if (e.target.id === 'mf-manager') f.manager = e.target.value;
         else if (e.target.id === 'mf-note') f.note = e.target.value;
+        else if (e.target.id === 'mf-new-category') { f.newCategory = e.target.value; if (f.categoryError) { f.categoryError = ''; const errEl = managePanel.querySelector('[data-testid="manage-category-error"]'); if (errEl) errEl.remove(); } }
       });
       managePanel.addEventListener('change', (e) => {
         const f = state.manageForm;
         if (!f) return;
-        if (e.target.id === 'mf-grade') f.grade = e.target.value;
-        else if (e.target.id === 'mf-mode') f.workMode = e.target.value;
-        else if (e.target.id === 'mf-images') {
-          const files = Array.prototype.slice.call(e.target.files || []);
-          files.forEach((file) => {
-            if (!file || !/^image\//.test(file.type || '')) return;
-            if (file.size > 15 * 1024 * 1024) { toast('이미지 한 장은 15MB 이하만 올릴 수 있습니다.'); return; }
-            const url = URL.createObjectURL(file);
-            f.images.push({ fileId: '', name: file.name || 'image', role: f.images.length ? 'extra' : 'highlight', url: url, _file: file, _newUrl: true });
-          });
+        if (e.target.id === 'mf-grade') { f.grade = e.target.value; return; }
+        if (e.target.id === 'mf-mode') { f.workMode = e.target.value; return; }
+        if (e.target.id === 'mf-images') {
+          const added = addImagesToForm(f, f.activeCategory, e.target.files);
           e.target.value = '';
+          if (!added) { toast('이미지 파일만 올릴 수 있습니다. (한 장 15MB 이하)'); return; }
           renderManageForm();
+          return;
         }
+        if (e.target.getAttribute && e.target.getAttribute('data-testid') === 'manage-category-file') {
+          const cidx = Number(e.target.getAttribute('data-cidx'));
+          const cat = f.imageCategories[cidx] || '';
+          const added = addImagesToForm(f, cat, e.target.files);
+          e.target.value = '';
+          if (!added) { toast('이미지 파일만 올릴 수 있습니다. (한 장 15MB 이하)'); return; }
+          renderManageForm();
+          return;
+        }
+        if (e.target.getAttribute && e.target.getAttribute('data-testid') === 'manage-category-name') {
+          const cidx = Number(e.target.getAttribute('data-cidx'));
+          const cur = f.imageCategories[cidx];
+          if (!cur) return;
+          const v = Core.validateImageCategoryName({ name: e.target.value, categories: f.imageCategories, current: cur });
+          if (!v.ok) {
+            f.categoryError = v.message;
+            toast(v.message);
+            renderManageForm();
+            return;
+          }
+          if (v.name === cur) { e.target.value = cur; f.categoryError = ''; return; }
+          f.imageCategories[cidx] = v.name;
+          f.images.forEach((im) => { if (im && im.category === cur) im.category = v.name; });
+          if (f.activeCategory === cur) f.activeCategory = v.name;
+          if (f.pendingCategoryDelete && f.pendingCategoryDelete.category === cur) f.pendingCategoryDelete = null;
+          f.categoryError = '';
+          renderManageForm();
+          return;
+        }
+      });
+      managePanel.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        if (e.target && e.target.id === 'mf-new-category') {
+          e.preventDefault();
+          const btn = managePanel.querySelector('[data-action="manage-add-category"]');
+          if (btn) handleAction('manage-add-category', btn);
+          return;
+        }
+        if (e.target && e.target.getAttribute && e.target.getAttribute('data-testid') === 'manage-category-name') {
+          e.preventDefault();
+          e.target.blur(); // change 이벤트로 이름 검증·저장
+        }
+      });
+      // 항목 박스 클릭 → 그 항목을 '선택된 항목'으로 (문서 click 핸들러보다 먼저 실행)
+      managePanel.addEventListener('click', (e) => {
+        const f = state.manageForm;
+        if (!f || !e.target || !e.target.closest) return;
+        if (e.target.closest('[data-action]')) return;
+        if (e.target.closest('input, button, label, select, textarea')) return;
+        const box = e.target.closest('[data-testid="manage-category"]');
+        if (!box) return;
+        const name = box.getAttribute('data-category');
+        if (!name || f.activeCategory === name) return;
+        f.activeCategory = name;
+        managePanel.querySelectorAll('[data-testid="manage-category"]').forEach((el) => {
+          const on = el.getAttribute('data-category') === name;
+          el.setAttribute('data-active', on ? 'true' : 'false');
+          el.classList.toggle('border-fastfive-main', on);
+          el.classList.toggle('border-slate-200', !on);
+          el.classList.toggle('ring-1', on);
+          el.classList.toggle('ring-fastfive-main/30', on);
+          el.classList.toggle('bg-fastfive-bg/30', on);
+          el.classList.toggle('bg-white', !on);
+          const label = el.querySelector('[data-testid="manage-category-selected"]');
+          if (label) label.classList.toggle('hidden', !on);
+        });
+        const activeLabel = managePanel.querySelector('[data-testid="manage-active-category"]');
+        if (activeLabel) activeLabel.textContent = name;
+        const imagesWrap = managePanel.querySelector('[data-testid="manage-images"]');
+        if (imagesWrap) imagesWrap.setAttribute('data-active-category', name);
+      });
+      // 드래그&드롭 — 항목 박스에 놓으면 그 항목에, 바깥(이미지 영역)에 놓으면 선택된 항목에 추가
+      let dragHoverEl = null;
+      const clearDragHover = () => {
+        if (dragHoverEl) {
+          dragHoverEl.classList.remove('ring-2', 'ring-fastfive-main', 'bg-fastfive-bg');
+          dragHoverEl = null;
+        }
+      };
+      managePanel.addEventListener('dragover', (e) => {
+        const f = state.manageForm;
+        const dt = e.dataTransfer;
+        if (!f || !dt) return;
+        const types = dt.types ? Array.prototype.slice.call(dt.types) : [];
+        if (types.indexOf('Files') < 0) return;
+        e.preventDefault();
+        try { dt.dropEffect = 'copy'; } catch (err) {}
+        const box = e.target && e.target.closest ? e.target.closest('[data-testid="manage-category"]') : null;
+        if (box) {
+          if (dragHoverEl !== box) clearDragHover();
+          dragHoverEl = box;
+          box.classList.add('ring-2', 'ring-fastfive-main', 'bg-fastfive-bg');
+        }
+      });
+      managePanel.addEventListener('dragleave', (e) => {
+        const box = dragHoverEl;
+        if (!box) return;
+        if (e.relatedTarget && box.contains(e.relatedTarget)) return;
+        clearDragHover();
+      });
+      managePanel.addEventListener('drop', (e) => {
+        const f = state.manageForm;
+        if (!f) return;
+        const dt = e.dataTransfer;
+        if (!dt) return;
+        e.preventDefault();
+        clearDragHover();
+        const box = e.target && e.target.closest ? e.target.closest('[data-testid="manage-category"]') : null;
+        let category = box ? box.getAttribute('data-category') : '';
+        if (!category) category = formCategoryName(f, f.activeCategory);
+        const added = addImagesToForm(f, category, dt.files);
+        if (!added) { toast('이미지 파일만 올릴 수 있습니다. (한 장 15MB 이하)'); return; }
+        toast('‘' + category + '’ 항목에 사진 ' + added + '장을 추가했습니다.');
+        renderManageForm();
       });
     }
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       if (state.picker.open) closePicker();
+      else if (state.manageForm && state.manageForm.pendingCategoryDelete) {
+        state.manageForm.pendingCategoryDelete = null;
+        renderManageForm();
+      }
       else if (state.manageForm) closeManageForm(false);
       else if (state.detail.building) closeDetail();
     });

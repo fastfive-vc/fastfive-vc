@@ -322,6 +322,25 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('물건 입력 검증: 물건명 필수', core.validateManagedInput({ name: '' }).ok === false && core.validateManagedInput({ name: '  ' }).message === '물건명을 입력해 주세요.');
   check('물건 입력 검증: 작업모드·등급', core.validateManagedInput({ name: '강남4호점', workMode: '설계중', grade: 'A' }).ok === true && core.validateManagedInput({ name: 'x', workMode: '이상한모드' }).ok === false && core.validateManagedInput({ name: 'x', grade: 'Z' }).ok === false);
 
+  // 이미지 항목(카테고리) 헬퍼 — 기본 항목·이름 검증·묶기·대표 1장
+  check('기본 이미지 항목 조감도·평면도', core.DEFAULT_IMAGE_CATEGORIES.join(',') === '조감도,평면도', core.DEFAULT_IMAGE_CATEGORIES.join(','));
+  check('항목 이름 검증: 빈값', core.validateImageCategoryName({ name: '  ', categories: ['조감도'] }).ok === false && core.validateImageCategoryName({ name: '  ', categories: ['조감도'] }).message === '항목 이름을 입력해 주세요.');
+  check('항목 이름 검증: 중복', core.validateImageCategoryName({ name: '조감도', categories: ['조감도', '평면도'] }).ok === false && core.validateImageCategoryName({ name: '조감도', categories: ['조감도', '평면도'] }).message === '이미 같은 항목이 있습니다.');
+  check('항목 이름 검증: 자기 이름 편집 허용·길이 제한·앞뒤 공백 제거', core.validateImageCategoryName({ name: '조감도', categories: ['조감도', '평면도'], current: '조감도' }).ok === true && core.validateImageCategoryName({ name: '가'.repeat(21), categories: [] }).ok === false && core.validateImageCategoryName({ name: ' 투시도 ', categories: [] }).name === '투시도');
+  const grouped = core.groupImagesByCategory([
+    { fileId: 'a', category: '평면도' },
+    { fileId: 'b', category: '조감도' },
+    { fileId: 'c', category: '투시도' },
+    { fileId: 'd' }
+  ], ['조감도', '평면도']);
+  check('이미지를 항목 순서대로 묶기(목록 밖 항목·항목 없는 이미지 처리)',
+    grouped.length === 3 && grouped[0].category === '조감도' && grouped[0].images.length === 2 && grouped[1].category === '평면도' && grouped[1].images[0].fileId === 'a' && grouped[2].category === '투시도',
+    JSON.stringify(grouped.map((g) => [g.category, g.images.length])));
+  const cov = core.ensureSingleCover([{ isCover: true }, { isCover: true }, {}]);
+  check('대표 이미지 1장 보장(여러 장이면 첫 장만)', cov[0].isCover === true && cov[1].isCover === false && cov[2].isCover === false);
+  const cov2 = core.ensureSingleCover([{}, {}]);
+  check('대표가 없으면 첫 이미지가 대표', cov2[0].isCover === true && cov2[1].isCover === false);
+
   const g1 = core.geocodeQueryFor({ road: '서울특별시 강남구 개포로109길 69 (개포동)', jibun: '서울특별시 강남구 개포동 12-2번지' });
   check('지오코딩 검색어: 도로명 우선 + 괄호 동 제거', g1 && g1.type === 'road' && g1.query === '서울특별시 강남구 개포로109길 69', JSON.stringify(g1));
   const g2 = core.geocodeQueryFor({ road: '', jibun: '서울특별시 강남구 개포동 12-2번지' });

@@ -62,6 +62,53 @@
     return { ok: true, message: '' };
   };
 
+  // ── 물건 이미지 항목(카테고리) — 기본 항목과 이름 검증·묶기 헬퍼 ──
+  const DEFAULT_IMAGE_CATEGORIES = ['조감도', '평면도'];
+  const IMAGE_CATEGORY_MAX_LEN = 20;
+
+  // 항목 이름 검증: 빈값·중복·길이. current 는 이름 편집 시 자기 자신을 허용하기 위해 받는다.
+  const validateImageCategoryName = (input) => {
+    const raw = (typeof input === 'string') ? { name: input } : (input || {});
+    const name = toStr(raw.name).trim();
+    if (!name) return { ok: false, message: '항목 이름을 입력해 주세요.' };
+    if (name.length > IMAGE_CATEGORY_MAX_LEN) return { ok: false, message: '항목 이름은 ' + IMAGE_CATEGORY_MAX_LEN + '자 이하로 입력해 주세요.' };
+    const current = toStr(raw.current).trim();
+    const cats = Array.isArray(raw.categories) ? raw.categories : [];
+    if (name !== current && cats.some((c) => toStr(c).trim() === name)) {
+      return { ok: false, message: '이미 같은 항목이 있습니다.' };
+    }
+    return { ok: true, message: '', name: name };
+  };
+
+  // 항목 순서대로 이미지를 묶는다. 목록에 없는 항목명이 이미지에 있으면 뒤에 따로 묶는다.
+  const groupImagesByCategory = (images, categories) => {
+    const cats = (Array.isArray(categories) ? categories : []).map((c) => toStr(c).trim()).filter(Boolean);
+    const list = Array.isArray(images) ? images : [];
+    const out = cats.map((category) => ({ category: category, images: [] }));
+    list.forEach((im) => {
+      if (!im) return;
+      const c = toStr(im.category).trim() || cats[0] || DEFAULT_IMAGE_CATEGORIES[0];
+      let bucket = out.find((g) => g.category === c);
+      if (!bucket) { bucket = { category: c, images: [] }; out.push(bucket); }
+      bucket.images.push(im);
+    });
+    return out;
+  };
+
+  // 대표 이미지는 항상 정확히 1장 — 여러 장이 표시됐으면 첫 장만 남기고, 없으면 첫 장을 대표로.
+  const ensureSingleCover = (images) => {
+    const list = Array.isArray(images) ? images : [];
+    let seen = false;
+    list.forEach((im) => {
+      if (!im) return;
+      const on = !!im.isCover && !seen;
+      im.isCover = on;
+      if (on) seen = true;
+    });
+    if (list.length && !seen && list[0]) list[0].isCover = true;
+    return list;
+  };
+
   const SORT_OPTIONS = [
     { key: 'areaDesc', label: '연면적 큰 순' },
     { key: 'areaAsc', label: '연면적 작은 순' },
@@ -481,6 +528,11 @@
     GRADE_BADGES: GRADE_BADGES,
     gradeColor: gradeColor,
     validateManagedInput: validateManagedInput,
+    DEFAULT_IMAGE_CATEGORIES: DEFAULT_IMAGE_CATEGORIES,
+    IMAGE_CATEGORY_MAX_LEN: IMAGE_CATEGORY_MAX_LEN,
+    validateImageCategoryName: validateImageCategoryName,
+    groupImagesByCategory: groupImagesByCategory,
+    ensureSingleCover: ensureSingleCover,
     SORT_OPTIONS: SORT_OPTIONS,
     sqmToPyung: sqmToPyung,
     pyungToSqm: pyungToSqm,

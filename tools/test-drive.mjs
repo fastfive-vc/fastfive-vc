@@ -902,10 +902,21 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   check('물건 등록 저장', s1.count === 1 && !!s1.record.id && s1.data.properties[0].name === '강남4호점' && s1.data.properties[0].workMode === '작업중', JSON.stringify(s1.record).slice(0, 120));
   const id1 = s1.record.id;
 
-  const s2 = await api.saveManagedProperty({ buildingKey: '102413230', name: '강남4호점', grade: 'B', workMode: '입점완료', updatedBy: 'kim@fastfive.co.kr' });
+  const s2 = await api.saveManagedProperty({ buildingKey: '102413230', name: '강남4호점', grade: 'B', workMode: '입점완료', updatedBy: 'kim@fastfive.co.kr',
+    imageCategories: ['조감도', '평면도', '투시도'],
+    images: [
+      { fileId: 'img1', name: 'aero.png', category: '조감도', isCover: false },
+      { fileId: 'img2', name: 'plan.png', category: '평면도', isCover: true }
+    ] });
   check('같은 건물 재저장 → 수정(중복 없음)',
     s2.count === 1 && s2.record.id === id1 && s2.data.properties[0].workMode === '입점완료' && s2.data.properties[0].grade === 'B' && s2.data.properties[0].createdBy === 'kim@fastfive.co.kr',
     JSON.stringify(s2.data.properties[0]).slice(0, 160));
+  check('물건 저장 시 이미지 항목·분류·대표 저장',
+    s2.data.properties[0].imageCategories.join(',') === '조감도,평면도,투시도' &&
+    s2.data.properties[0].images.length === 2 && s2.data.properties[0].images[0].category === '조감도' &&
+    s2.data.properties[0].images[1].category === '평면도' && s2.data.properties[0].images[1].isCover === true &&
+    s2.data.properties[0].images[0].isCover === false,
+    JSON.stringify(s2.data.properties[0].images));
 
   mock.conflictNext();
   const s3 = await api.saveManagedProperty({ buildingKey: '200000001', name: '역삼2호점', address: '서울특별시 강남구 역삼동 2', district: '강남구', workMode: '설계중' });
@@ -939,6 +950,40 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   try { drive.normalizeManagedData({ foo: 1 }); } catch (e) { e3 = true; }
   check('normalizeManagedData 배열·빈값·형식 오류',
     drive.normalizeManagedData([{ id: 'a' }]).properties.length === 1 && drive.normalizeManagedData(null).properties.length === 0 && drive.normalizeManagedData({ properties: [{ id: 'z' }] }).properties.length === 1 && e3);
+
+  // 기존 데이터(category·imageCategories 없음)도 기본 항목으로 깨지지 않게 정리
+  const legacy = drive.normalizeManagedData({
+    properties: [{
+      id: 'legacy', name: '옛 물건',
+      images: [
+        { fileId: 'f1', name: 'old1.png', role: 'highlight' },
+        { fileId: 'f2', name: 'old2.png', role: 'extra' }
+      ]
+    }]
+  }).properties[0];
+  check('기존 물건목록(category·imageCategories 없음) → 기본 항목·대표 유지',
+    legacy.imageCategories.join(',') === '조감도,평면도' &&
+    legacy.images.length === 2 && legacy.images[0].category === '조감도' && legacy.images[1].category === '조감도' &&
+    legacy.images[0].isCover === true && legacy.images[1].isCover === false && legacy.images[0].role === undefined,
+    JSON.stringify(legacy.images));
+  const mixed = drive.normalizeManagedData({
+    properties: [{
+      id: 'p2',
+      imageCategories: ['조감도', '평면도', '투시도', '투시도', ' '],
+      images: [
+        { fileId: 'x1', name: 'a.png', category: '평면도' },
+        { fileId: 'x2', name: 'b.png', category: '없는항목', isCover: true },
+        { fileId: 'x3', name: 'c.png', category: '평면도', isCover: true },
+        { fileId: '', name: 'ghost.png', category: '평면도' }
+      ]
+    }]
+  }).properties[0];
+  check('이미지 항목 목록·분류 정리(중복/빈값 제거, 없는 항목 추가, 대표 1장, fileId 없는 이미지 제외)',
+    mixed.imageCategories.join(',') === '조감도,평면도,투시도,없는항목' &&
+    mixed.images.length === 3 && mixed.images[1].category === '없는항목' &&
+    mixed.images[1].isCover === true && mixed.images[2].isCover === false,
+    JSON.stringify({ cats: mixed.imageCategories, imgs: mixed.images }));
+  check('drive 기본 이미지 항목 상수 노출', drive.DEFAULT_IMAGE_CATEGORIES.join(',') === '조감도,평면도');
 }
 
 console.log('\nchecks=' + total + ' fails=' + failed);
