@@ -154,8 +154,8 @@ function createMockDrive() {
       }), { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"' + (f.rev || 1) + '"' } });
     }
 
-    // files.update — uploadType=media (PUT /upload/drive/v3/files/{id}) + If-Match 검사
-    if (u.hostname === 'www.googleapis.com' && u.pathname.startsWith('/upload/drive/v3/files/') && method === 'PUT') {
+    // files.update — uploadType=media (PATCH /upload/drive/v3/files/{id}) + If-Match 검사
+    if (u.hostname === 'www.googleapis.com' && u.pathname.startsWith('/upload/drive/v3/files/') && method === 'PATCH') {
       const id = decodeURIComponent(u.pathname.slice('/upload/drive/v3/files/'.length));
       const f = files.get(id);
       if (!f) return jsonRes(404, { error: { message: 'File not found: ' + id } });
@@ -795,10 +795,12 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   mock.resetCalls();
   const a1 = await makeApi().addActivity(rec1);
   check('addActivity 첫 기록 → count 1 · attempts 1', a1.ok === true && a1.action === 'activity-add' && a1.count === 1 && a1.attempts === 1, JSON.stringify({ count: a1.count, attempts: a1.attempts }));
-  const putCall = mock.calls.filter((c) => c.method === 'PUT' && c.path.indexOf('/upload/drive/v3/files/') === 0).slice(-1)[0];
-  check('활동 저장 PUT: uploadType=media · supportsAllDrives=true · If-Match ETag',
+  const putCall = mock.calls.filter((c) => c.method === 'PATCH' && c.path.indexOf('/upload/drive/v3/files/') === 0).slice(-1)[0];
+  check('활동 저장 PATCH: uploadType=media · supportsAllDrives=true · If-Match ETag',
     !!putCall && putCall.params.uploadType === 'media' && putCall.params.supportsAllDrives === 'true' && /^".+"$/.test(String(putCall.headers['If-Match'] || '')) && /^Bearer /.test(String(putCall.headers.Authorization || '')),
-    putCall ? JSON.stringify({ uploadType: putCall.params.uploadType, supports: putCall.params.supportsAllDrives, ifMatch: putCall.headers['If-Match'] }) : 'no PUT call');
+    putCall ? JSON.stringify({ uploadType: putCall.params.uploadType, supports: putCall.params.supportsAllDrives, ifMatch: putCall.headers['If-Match'] }) : 'no PATCH call');
+  check('미디어 갱신은 PUT 이 아닌 PATCH (Drive API v3)',
+    mock.calls.filter((c) => c.method === 'PUT').length === 0);
   const saved1 = JSON.parse(mock.files.get(r0.fileId).content);
   check('활동기록.json에 첫 레코드 저장', saved1.activities.length === 1 && saved1.activities[0].id === 'act_1' && saved1.activities[0].type === 'call' && saved1.activities[0].content === '임대 조건 통화' && saved1.version === 1 && !!saved1.updatedAt);
 

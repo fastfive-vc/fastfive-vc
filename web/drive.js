@@ -833,6 +833,8 @@
     };
 
     // 파일 본문 덮어쓰기(uploadType=media). opts.etag 가 있으면 If-Match 로 선행 수정을 막는다.
+    // Drive API v3 은 기존 파일 갱신에 PATCH 를 쓴다 — PUT 은 업로드 서버가 404(HTML, CORS 헤더 없음)를 돌려줘
+    // 브라우저 fetch 가 "연결하지 못했습니다"로 실패한다.
     const updateFileText = async (fileId, text, opts) => {
       const o = opts || {};
       const headers = { 'Content-Type': 'application/json' };
@@ -843,7 +845,7 @@
           uploadType: 'media',
           supportsAllDrives: 'true',
           fields: CFG.LIST_FIELDS
-        }), { method: 'PUT', headers: headers, body: text });
+        }), { method: 'PATCH', headers: headers, body: text });
       } catch (err) {
         if (err && (err.status === 412 || err.status === 409)) {
           const e = new Error('활동기록이 다른 사람에 의해 먼저 수정되었습니다.');
