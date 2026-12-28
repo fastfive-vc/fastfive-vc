@@ -1,10 +1,11 @@
-# FASTFIVE 건축물대장 물건찾기 (leads) — 데이터 수집 & 페이지 안내
+# FASTFIVE 물건관리 (leads) — 데이터 수집 & 페이지 안내
 
 서울 전체 건축물대장(표제부)을 미리 받아 `web/leads/` 에 구별 JSON 으로 두고, 정적 페이지 `web/leads.html` 에서
-**규모(연면적·층수)·주소·건물명·동**으로 물건을 찾고, 건물별 **활동 기록(통화·미팅·제안서·메모)** 과 **제안서 발송 표시**를
-Google 드라이브에 저장·연결하는 화면이다. 이번 1차 버전은 **지도 영역을 비워 둔 placeholder** 로 두고 Naver 지도는 나중에 붙인다.
+**우리가 관리하는 물건**을 등록·관리하는 화면이다. 건축물대장 검색은 등록할 건물을 찾는 **보조 기능**이고, 주 화면은
+**우리 물건** 탭이다(등급·작업모드·담당자·메모·이미지·제안서 연결·활동 타임라인). 우리 물건과 활동 기록은 Google 드라이브에
+저장하고, 지도는 **Naver Maps v3**(Client ID `7iuyqyvfur`, `https://fastfive-vc.github.io` 도메인 등록)로 표시한다.
 
-- 페이지: `https://fastfive-vc.github.io/fastfive-vc/leads.html` (대시보드 헤더의 **[건축물대장 검색]** 링크로도 이동)
+- 페이지: `https://fastfive-vc.github.io/fastfive-vc/leads.html` (대시보드 헤더의 **[물건관리]** 링크로도 이동)
 - 함께 바뀐 것: 대시보드 `index.html` 은 `?driveFile=<fileId>&district=<구>&fileName=<파일명>` 으로 열면
   드라이브의 제안서 JSON 을 자동으로 읽어 기존 사업성검토 대시보드에 적용한다(로그인 전이면 로그인 뒤 이어서 연다).
 
@@ -14,20 +15,20 @@ Google 드라이브에 저장·연결하는 화면이다. 이번 1차 버전은 
 
 ```
 web/
-├─ leads.html                    건축물대장 물건찾기 페이지 (Tailwind CDN · fastfive 토큰 · 한국어 UI)
-├─ leads.js                      페이지 로직 (구별 lazy load·검색·필터·상세·활동·제안서)
-├─ leads-core.js                 공용 순수 로직 (압축 행 풀기·검색/필터/정렬·활동 요약·URL) — Node require 가능
-├─ leads-map.js                  지도 플레이스홀더 모듈 (Naver 지도 교체 지점)
+├─ leads.html                    물건관리 페이지 (Tailwind CDN · fastfive 토큰 · 한국어 UI · Naver Maps v3 스크립트)
+├─ leads.js                      페이지 로직 (우리 물건·검색·필터·상세·활동·제안서·지오코딩·물건 등록/수정)
+├─ leads-core.js                 공용 순수 로직 (압축 행 풀기·검색/필터/정렬·활동 요약·URL·등급/작업모드) — Node require 가능
+├─ leads-map.js                  Naver 지도 모듈 (마커·라벨·범례·선택·fit·상태 표시)
 ├─ leads/
 │  ├─ index.json                 구별 파일 요약 (구 이름·파일·건수·용량·법정동·주용도·수집일)
 │  └─ 서울_<구>.json             구별 표제부 데이터 25개 (압축 행 배열)
-├─ drive.js                      + 영업활동(활동기록.json) 읽기·추가 (readActivities / addActivity)
+├─ drive.js                      + 영업활동(활동기록.json) · 물건관리(물건목록.json + 이미지) 읽기·저장·삭제
 └─ src/app.jsx                   + ?driveFile= 제안서 자동 열기, 헤더 [건축물대장 검색] 링크
 tools/
 ├─ fetch-bldrgst.mjs             서울 25개 구·법정동 표제부 수집 스크립트 (Node)
 ├─ data/seoul-bjdong.json        서울 법정동 코드 표 (25개 구 · 467개 동)
 ├─ test-leads.mjs                leads-core·수집 스크립트 단위 테스트
-└─ test-drive.mjs                + 활동기록(영업활동/활동기록.json) 테스트
+└─ test-drive.mjs                + 활동기록 · 물건관리(물건목록.json·이미지) 테스트
 ```
 
 ---
@@ -209,17 +210,31 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 
 ### 3.1 화면 구성
 
-1. **헤더**: FASTFIVE 로고 · `건축물대장 물건찾기` · [사업성검토 대시보드 →] · Google 로그인/이메일.
-2. **지도 자리**: `leads-map.js` 플레이스홀더(점선 컨테이너 + 현재 목록 건수·좌표 보유 건수·선택 건물).
-3. **검색·필터**
+1. **헤더**: FASTFIVE 로고 · `물건관리` · [사업성검토 대시보드 →] · Google 로그인/이메일.
+2. **지도(Naver Maps v3)**: `leads-map.js` — 현재 탭의 목록을 마커로 표시. 우리 물건은 작업모드 라벨(작업/설계/건축/보류/완료/입점)·
+   색상 마커 + 범례, 검색 목록은 제안서/활동/일반 색상 마커. 마커 클릭 시 해당 물건/건물 상세(또는 연결된 제안서 대시보드) 열기.
+   하단에 건물·마커 건수와 주소→좌표 변환 상태, 선택 물건 표시.
+3. **탭**: `우리 물건`(기본) / `건축물대장 검색·등록`.
+4. **우리 물건 탭**
+   - 필터: 검색(물건명·건물명·주소·동·담당자·메모), 구, 등급(A·B·C·N·FF·D), 작업모드(작업중·설계중·건축중·보류·건축완료·입점완료).
+   - 카드: 대표(하이라이트) 이미지 · 물건명 · 등급/작업모드/제안서/활동 배지 · 건물명·주소 · 연면적(㎡/평)·층수·사용승인 ·
+     담당자·메모 · 이미지 썸네일 스트립(가로 스크롤) · [상세] [수정].
+   - 카드 몸통 클릭: 연결된 제안서 JSON이 있으면 대시보드를 새 창으로 열고, 없으면 상세 모달을 연다.
+   - [수정]: 물건명·등급·작업모드·담당자·메모·제안서 JSON 연결·이미지(대표 1장 + 추가 여러 장)·삭제.
+   - 로그인 전에는 Google 로그인 안내, 로그인 후 공유드라이브의 `물건관리/물건목록.json` 을 불러온다.
+5. **건축물대장 검색·등록 탭 — 검색·필터**
    - 검색: 주소(도로명·지번)·건물명·법정동·동명·관리번호·사용승인일 (공백 낱말 AND)
    - 필터: 구(서울 전체/25개 구), 주용도, **연면적 최소~최대(㎡/평 토글 — 전환 시 입력값 환산)**, 대지면적 최소~최대,
      지상 층수 최소~최대, 사용승인 연도 최소~최대, `제안서 발송한 건물만`, `활동 기록이 있는 건물만`
    - 정렬: 연면적 큰/작은 순(기본 큰 순), 지상층 높은 순, 사용승인 최신/오래된 순, 주소/건물명 가나다순
-4. **활동 연결 안내**: 로그인 전에는 Google 로그인 안내(+ OAuth 클라이언트 ID 입력칸 — 대시보드와 같은 localStorage `fastfive_drive_cfg`),
+   - 각 행에 **제안서 발송·활동 N·등록된 작업모드 배지**와 `+ 물건 등록`(이미 등록된 건물은 `물건 관리`) 버튼.
+6. **활동 연결 안내**: 로그인 전에는 Google 로그인 안내(+ OAuth 클라이언트 ID 입력칸 — 대시보드와 같은 localStorage `fastfive_drive_cfg`),
    로그인 후에는 연결 계정·활동 기록 건수·새로고침.
-5. **결과 목록**: 구·주소·건물명·연면적(㎡/평)·층수·사용승인, **제안서 발송·활동 N 배지**. 페이지당 50건, 페이지네이션.
-6. **상세 모달**: 규모·주소·관리번호 등 전체 항목, 사업성검토 대시보드 새 창 링크, 활동 입력 폼, 날짜별 타임라인.
+7. **결과 목록**: 구·주소·건물명·연면적(㎡/평)·층수·사용승인, 페이지당 50건, 페이지네이션.
+8. **물건 등록·수정 모달**: 건축물대장 정보 자동 표시(건물명·주소·연면적·층수·주용도·사용승인·관리번호) + 입력
+   물건명·등급·작업모드·담당자·메모·제안서 JSON(드라이브 저장 목록에서 선택)·이미지(대표/추가 업로드). 이미 등록된 건물이면 수정 모드.
+9. **상세 모달**: 관리 물건이면 상단에 `우리 물건` 패널(등급·작업모드·담당자·메모·이미지·수정/삭제·제안서 열기), 그 아래 건축물대장 정보,
+   사업성검토 대시보드 링크, 활동 입력 폼, 날짜별 타임라인. 등록 전 건물이면 `+ 우리 물건으로 등록` 버튼.
 
 ### 3.2 데이터 로딩 전략 (lazy load + 캐시)
 
@@ -231,20 +246,20 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
   그 구만 불러오도록 구를 자동 전환한다. 여러 구에 같은 동 이름(예: `신사동`)은 구를 추정하지 않는다.
 - 결과 계산은 필터·정렬·구 로드 시점·활동 버전을 키로 캐시한다. 대량 구를 불러오는 중에는 렌더를 180ms 간격으로 합친다.
 
-### 3.3 Naver 지도 붙이기 (추후)
+### 3.3 Naver 지도·주소 지오코딩
 
-- 지도 영역은 `leads-map.js` 의 `FastFiveLeadsMap.create(container, { onSelect })` 가 그리는 플레이스홀더다.
-  `leads.js` 는 이 모듈의 인터페이스만 호출한다:
-  - `setBuildings(list)` — 현재 검색 결과 (Naver 지도에서는 `b.lat && b.lng` 가 있는 건물만 마커로)
-  - `setBadges(byKey)` — 제안서/활동 배지(마커 색·라벨용)
-  - `focus(building)` — 선택 건물로 이동(`map.setCenter`), 마커 클릭 시 `onSelect(building)` 호출
-  - `getState()` / `destroy()`
-- 교체 방법: `leads-map.js` 의 `create()` 에서 `naver.maps.Map` 을 만들고 위 함수들을 그대로 구현한다.
-  `leads.html` 에 Naver Maps v3 스크립트(`https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=...`)와 키를 추가하면 된다.
-- **좌표 데이터가 아직 없다.** 나중에 좌표를 넣을 때:
-  1. 수집 스크립트 또는 별도 지오코딩 단계에서 `web/leads/서울_<구>.json` 행 끝에 좌표 두 열(위도·경도)을 추가하고 `columns` 를 늘린다.
-  2. `leads-core.js` `decodeRow` 에서 `b.lat`, `b.lng` 를 읽는다.
-  3. `leads-map.js` 를 Naver 지도로 교체 — 페이지 쪽 수정은 없다.
+- `web/leads.html` 에서 `https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=7iuyqyvfur&submodules=geocoder` 를 먼저 로드하고,
+  `web/leads-map.js` 의 `FastFiveLeadsMap.create(container, { onSelect })` 가 `naver.maps.Map` 을 만든다.
+  - `setBuildings(list, { totalMatched })` — 좌표(`lat/lng`)가 있는 건물만 마커로. `mapLabel`/`mapColor` 가 있으면 라벨 마커(우리 물건 작업모드), 없으면 색상 점 마커.
+  - `setBadges(byKey)` · `setLegend(items)` · `setGeoStatus({kind,text})` · `focus(building)` · `fitToMarkers()` · `getState()` · `destroy()`.
+  - SDK가 없거나 초기화 실패하면 같은 영역에 오류 안내를 그리고 나머지 화면은 그대로 동작한다.
+- **좌표**: 건축물대장 표제부 API 에는 좌표가 없어서, 현재 화면 목록(우리 물건 / 검색 1페이지, 최대 50건)의 주소를 브라우저에서 지오코딩한다.
+  1. `naver.maps.Service.geocode`(Geocoding 서브모듈)로 주소 검색 → `v2.addresses[0].x/y`(경도/위도).
+  2. 실패(Geocoding 서비스가 Application에 없을 때 403/500 포함)하면 **VWorld 주소 API(JSONP)** `api.vworld.kr/req/address?request=getcoord` 로 대체 시도.
+  3. 성공 좌표는 `localStorage.fastfive_leads_geo_v1` 에 주소 문자열 기준으로 캐시(같은 주소 건물끼리 1회만 호출). 동시 2건씩 처리.
+  4. 둘 다 실패하면 지도 하단에 안내를 표시하고 마커 없이 목록·등록 기능은 계속 동작한다.
+  - Naver Geocoding 을 쓰려면 NCP Maps Application 에 **Geocoding** 서비스를 함께 선택해야 한다(현재 키는 Web Dynamic Map 만 등록 → 403 확인).
+- **NOTE**: `naver.maps.Service.geocode` 요청은 브라우저의 NCP 도메인 설정(`https://fastfive-vc.github.io`)이 필요하다.
 
 ---
 
@@ -282,6 +297,38 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 
 - `proposalFile` 은 제안서(`type='proposal'`)에만 들어간다. 페이지에서 드라이브 저장 프로젝트 목록(`listSavedProjects`)에서 JSON 을 골라 연결한다.
 
+### 4.2.1 우리 물건 — `물건관리/물건목록.json` · `물건관리/이미지/`
+
+- 공유드라이브 저장 루트 아래 **`물건관리/물건목록.json`** 한 파일(없으면 폴더·파일 자동 생성, 초기값 `{ "version": 1, "updatedAt": "...", "properties": [] }`).
+- `properties[]` 레코드(buildingKey 기준 upsert, ETag `If-Match` 412 재시도 최대 4회):
+
+```json
+{
+  "id": "prp_...",
+  "buildingKey": "102413230",
+  "name": "강남4호점",
+  "buildingName": "대치동대우아이빌멤버스",
+  "address": "서울특별시 강남구 삼성로85길 42 (대치동)",
+  "jibun": "서울특별시 강남구 대치동 891-26번지",
+  "district": "강남구",
+  "dong": "대치동",
+  "grade": "A | B | C | N | FF | D | ''",
+  "workMode": "작업중 | 설계중 | 건축중 | 보류 | 건축완료 | 입점완료",
+  "manager": "김담당",
+  "note": "메모",
+  "snapshot": { "use": "공동주택", "totArea": 15297327, "platArea": 0, "archArea": 0, "floorsAbove": 12, "floorsBelow": 4, "approved": "2003-12-04", "height": 34.8, "households": 134 },
+  "proposalFile": { "fileId": "1AbC...", "fileName": "..._261224_v1.json", "district": "강남구", "addressLabel": "..." },
+  "images": [ { "fileId": "1XyZ...", "name": "render1.png", "role": "highlight" }, { "fileId": "1Qwe...", "name": "render2.png", "role": "extra" } ],
+  "createdBy": "kim@fastfive.co.kr", "updatedBy": "kim@fastfive.co.kr",
+  "createdAt": "2026-12-28T...", "updatedAt": "2026-12-28T..."
+}
+```
+
+- 이미지 파일은 같은 공유드라이브의 **`물건관리/이미지/`** 폴더에 multipart/related 로 업로드하고(`uploadManagedImage`), 표시할 때는
+  `files/{id}?alt=media` 로 Blob 을 받아 `URL.createObjectURL` 로 그린다(`fetchFileBlob`). 물건 삭제 시 이미지 파일은 지우지 않는다.
+- 제안서 JSON 연결은 `proposalFile`(물건) 또는 최신 `proposal` 활동의 `proposalFile` 중 하나라도 있으면 카드 클릭 시 대시보드로 열린다.
+- 등급·작업모드 목록·색은 `web/leads-core.js` 의 `GRADES`/`WORK_MODES` 에서 바꿀 수 있다.
+
 ### 4.3 동시성·오류 처리
 
 - 추가는 항상 **최신 파일을 다시 읽어 → 내 기록만 덧붙여 → 저장** 한다. 저장 요청에는 메타데이터에서 받은 **ETag 를 `If-Match`** 로 보내,
@@ -293,6 +340,9 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 
 ### 4.4 화면 동작
 
+- **물건 등록**: 건축물대장 검색 목록의 `+ 물건 등록`(또는 상세의 `+ 우리 물건으로 등록`) → 물건명·등급·작업모드·담당자·메모·제안서·이미지 입력 → 저장.
+  이미 등록된 건물은 `물건 관리`/`수정`으로 같은 폼에서 수정·삭제한다.
+- **우리 물건 카드**: 대표 이미지·물건명·배지·이미지 스트립을 보여주고, 카드 클릭 시 연결된 제안서 JSON 으로 대시보드를 연다(없으면 상세 모달).
 - 건물 상세 → 활동 종류(통화/미팅/제안서/메모) · 날짜(기본 오늘) · 내용(제안서는 연결 파일이 필수, 내용은 선택) → **[기록 저장]**.
 - 타임라인은 **날짜 내림차순**으로, 각 항목에 `YYYY-MM-DD` 날짜 배지 · 종류 배지 · 작성자 · 작성 시각 · 내용을 보여 준다.
 - 목록 행과 상세 헤더에 **제안서 발송**(제안서 기록이 있을 때, 여러 건이면 숫자) · **활동 N** 배지가 표시된다.
@@ -317,17 +367,17 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 
 - `npm test` = `node tools/test-drive.mjs && node tools/test-leads.mjs`
 - 단위 테스트(목/스텁, 실제 Google/실제 Drive/실제 배포 사이트 미호출):
-  - `test-drive.mjs`: 기존 저장·불러오기·목록·검색·정렬(137 checks) + **활동기록(영업활동/활동기록.json)** 생성·읽기·추가·proposalFile 보존·중복 id 방지·412 충돌 재시도·깨진 JSON 보호·401·기존 파일 재사용 (24 checks 추가 → **161 checks**)
-  - `test-leads.mjs`: 압축 행 복원·주소 조합(서울숲길 포함), 평 환산·숫자·날짜, 검색(낱말 AND)·주용도·연면적(㎡/평)·대지면적·층수·연도·제안서/활동 필터, 정렬, 페이지네이션, 활동 요약·검증·레코드, 대시보드 URL, 구 자동 추정, 수집 스크립트(compactRow·dedupe·응답 파싱·22자리 관리번호 보존·05 재시도·페이지네이션·축약 인코딩·index 생성), 실데이터 표본 (**101 checks**)
-- Chrome headless(Playwright + `/usr/bin/google-chrome`) 목 테스트: `~/agent-state/work/test_leads_web.py` — **55/55 PASS, pageerror 0** (2026-12-24).
+  - `test-drive.mjs`: 기존 저장·불러오기·목록·검색·정렬(137 checks) + 활동기록 24 checks + 물건관리 11 checks → **172 checks**
+  - `test-leads.mjs`: 압축 행 복원·주소 조합·평 환산·검색/필터/정렬/페이지네이션·활동 요약·대시보드 URL·구 자동 추정·수집 스크립트·실데이터 표본 + 작업모드/등급/물건 입력 검증/지오코딩 검색어 (**110 checks**)
+- Chrome headless(Playwright + `/usr/bin/google-chrome`) 목 테스트: `~/agent-state/work/test_leads_web.py` — **56/56 PASS, pageerror 0** (2026-12-28, Naver SDK·Drive 목) + `~/agent-state/work/test_manage_web.py` — **32/32 PASS, pageerror 0** (물건 등록·등급/작업모드·이미지 2장·대표 변경·지도 라벨 마커·활동·제안서 연결·카드→대시보드 새 창·삭제).
   GIS(`window.google.accounts.oauth2`)와 `googleapis.com` Drive API·userinfo 를 목 라우트로 대체하고, `web/` 를 로컬 http 로 서빙해 실행한다.
   검색·필터(㎡/평·층수·연도·주용도)·정렬·페이지네이션·구 자동 선택·상세·로그인·활동 3종 타임라인·제안서 피커/배지/필터·새 창 대시보드 자동 열기(pending→로그인)·새로고침 유지·index.html [드라이브] 모달 회귀를 확인.
 - 라이브 스모크(2026-12-25 00:10 KST 복구분, 커밋 219c49b, Actions run 51614612259 재실행 success — 첫 실행은 업로드 산출물을 못 찾아 실패해 재실행): `leads.html` 200, 요약 583,434건·25개 구·59.9MB, 강남구 24,521건 로드, 상세·검색, `index.html` 링크, pageerror 0. 라이브 `leads/index.json` totalCount=583,434 확인.
 - 실제 배포(GitHub Pages) 반영은 `main` 푸시 → Actions 성공 → 라이브 URL `leads.html`·`leads/index.json`·`leads/서울_강남구.json` 200 확인으로 검증한다.
 
 ### NOT TESTED
-- 실제 회사 Google 계정 로그인, 실제 공유드라이브의 `영업활동/활동기록.json` 읽기·추가 (샌드박스에 실계정 권한 없음 — 목 테스트만).
-- 실제 Naver 지도(키 발급 전, 플레이스홀더만 존재), 좌표 데이터.
+- 실제 회사 Google 계정 로그인, 실제 공유드라이브의 `영업활동/활동기록.json`·`물건관리/물건목록.json`·`물건관리/이미지` 읽기·저장 (샌드박스에 실계정 권한 없음 — 목 테스트만).
+- 실제 Naver 지도 타일 렌더링(키 `7iuyqyvfur` 로 SDK 로드·Map 생성은 `https://fastfive-vc.github.io` 오리진 목 테스트에서 확인). 실제 Naver Geocoding 은 이 키에 Geocoding 서비스가 없어 403(대체: VWorld JSONP, 샌드박스 네트워크에서 VWorld 직접 호출 불가 → 실제 응답 미확인).
 - 데이터 이후 갱신분(이번 데이터는 2026-12-25 00:10 KST 복구분까지 583,434건 기준).
 
 ---
@@ -335,7 +385,9 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 ## 6. 유지보수 지점
 
 - 데이터 갱신: `npm run fetch:leads -- --force` (또는 구별 `--districts`) → `web/leads/` 변경분을 커밋 → Pages 자동 배포.
-- 페이지 로직: `web/leads-core.js`(순수 함수, Node 테스트 대상) / `web/leads.js`(DOM·상태) / `web/leads-map.js`(지도 교체 지점).
-- 활동기록 API: `web/drive.js` `createApi()` 의 `readActivities` / `addActivity` / `ensureActivityFile`, 상수 `CFG.ACTIVITY_FOLDER_NAME`·`ACTIVITY_FILE_NAME`.
+- 페이지 로직: `web/leads-core.js`(순수 함수, Node 테스트 대상) / `web/leads.js`(DOM·상태) / `web/leads-map.js`(Naver 지도·마커·상태 표시).
+- 활동기록 API: `web/drive.js` `createApi()` 의 `readActivities` / `addActivity` / `ensureActivityFile`.
+- 물건관리 API: `web/drive.js` `createApi()` 의 `readManagedProperties` / `saveManagedProperty` / `deleteManagedProperty` / `uploadManagedImage` / `fetchFileBlob`, 상수 `CFG.MANAGED_FOLDER_NAME`·`MANAGED_FILE_NAME`·`MANAGED_IMAGE_FOLDER_NAME`.
+- Naver 지도 키·도메인: `web/leads.html` 의 `maps.js?ncpKeyId=7iuyqyvfur` (NCP 콘솔 Maps Application 에 `https://fastfive-vc.github.io` 도메인 등록).
 - 대시보드 자동 열기: `web/src/app.jsx` `readDriveFileParam` / `clearDriveFileParams` / `runDriveOpenFile` / `closeDriveModal` / mount 시 `useEffect`.
 - 배포 캐시: `web/leads.html`·`web/index.html` 의 `?v=` 버전을 함께 올린다.

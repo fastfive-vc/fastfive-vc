@@ -1,19 +1,20 @@
-/* FASTFIVE 건축물대장 물건찾기 — 지도 영역 (플레이스홀더)
+/* FASTFIVE 물건관리 — 지도 영역 (Naver Maps v3)
  *
- * 이번 1차 버전은 지도 영역을 비워 둔다. Naver 지도는 키 발급 후 이 파일을 교체해 붙인다.
  * 페이지(leads.js)는 아래 인터페이스만 호출한다:
  *
  *   const map = FastFiveLeadsMap.create(container, { onSelect(building) })
- *   map.setBuildings(list)      // 현재 검색 결과(좌표가 있으면 마커로 표시) — 지금은 개수만 표시
- *   map.setBadges(byKey)        // 활동 요약 Map (제안서 발송 등 표시용) — 지금은 미사용
- *   map.focus(building)         // 선택한 건물로 이동 — 지금은 선택 표시만
- *   map.getState()              // { provider, buildings, selectedKey, hasCoords }
+ *   map.setBuildings(list, { totalMatched })  // 현재 목록(좌표가 있는 건물만 마커로)
+ *   map.setBadges(byKey)                       // 활동 요약 Map (제안서 발송 등)
+ *   map.setLegend(items)                       // [{ label, color }] — 작업모드 범례
+ *   map.setGeoStatus({ kind, text })           // 주소→좌표 변환 상태 표시
+ *   map.focus(building)                        // 선택한 건물로 이동·강조
+ *   map.fitToMarkers()                         // 현재 마커 전체가 보이도록 맞춤
+ *   map.getState()                             // { provider, buildings, markers, selectedKey, hasCoords }
  *   map.destroy()
  *
- * 나중에 Naver 지도를 붙일 때: create() 안에서 naver.maps.Map(container, {...}) 을 만들고
- * setBuildings() 에서 building.lat/lng 가 있는 건물만 Marker 로 그리고, focus() 에서 setCenter() 한다.
- * 데이터(web/leads/서울_<구>.json)에는 아직 좌표 필드가 없다 — 좌표 소스를 붙이면
- * leads-core.js 의 decodeRow 가 lat/lng 를 채우고 지도 모듈이 그대로 읽을 수 있게만 해 둔다.
+ * · Naver Maps JS v3 (maps.js?ncpKeyId=...) 스크립트는 leads.html 에서 먼저 로드한다.
+ * · 건축물대장 데이터에는 좌표가 없어서 leads.js 가 주소를 지오코딩해 building.lat/lng 를 채워 준다.
+ * · 관리 물건은 building.mapLabel(작업/설계/…), building.mapColor 로 라벨 마커를 그린다.
  */
 (function (root) {
   'use strict';
@@ -21,68 +22,279 @@
   const esc = (v) => String(v === undefined || v === null ? '' : v)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+  const SEOUL_CENTER = { lat: 37.5665, lng: 126.9780 };
+  const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B' };
+
+  const hasNaver = () => !!(root.naver && root.naver.maps && typeof root.naver.maps.Map === 'function');
+
+  const coordOf = (b) => {
+    if (!b) return null;
+    const lat = Number(b.lat), lng = Number(b.lng);
+    if (!isFinite(lat) || !isFinite(lng) || lat < 33 || lat > 39 || lng < 124 || lng > 132) return null;
+    return { lat: lat, lng: lng };
+  };
+
+  const iconFor = (b, kind, selected) => {
+    const maps = root.naver.maps;
+    const label = b && b.mapLabel ? String(b.mapLabel) : '';
+    if (label) {
+      const color = (b && b.mapColor) || COLORS.default;
+      const w = Math.max(34, label.length * 12 + 18);
+      const h = 24;
+      const html = '<div data-map-marker="1" data-marker-kind="managed" data-marker-label="' + esc(label) + '" ' +
+        'style="display:flex;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
+        'border-radius:9999px;background:' + esc(color) + ';color:#fff;font-size:10.5px;font-weight:800;letter-spacing:-0.02em;' +
+        'border:' + (selected ? 3 : 2) + 'px solid ' + (selected ? COLORS.selected : '#ffffff') + ';' +
+        'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer">' + esc(label) + '</div>';
+      return { content: html, size: new maps.Size(w, h), anchor: new maps.Point(w / 2, h / 2) };
+    }
+    const size = selected ? 24 : 18;
+    const color = selected ? COLORS.selected : (kind === 'proposal' ? COLORS.proposal : (kind === 'activity' ? COLORS.activity : COLORS.default));
+    const html = '<div data-map-marker="1" data-marker-kind="' + esc(kind) + '" ' +
+      'style="width:' + size + 'px;height:' + size + 'px;box-sizing:border-box;border-radius:9999px;' +
+      'background:' + color + ';border:' + (kind === 'proposal' ? 3 : 2) + 'px solid #ffffff;' +
+      'box-shadow:0 1px 4px rgba(15,23,42,.4);cursor:pointer"></div>';
+    return { content: html, size: new maps.Size(size, size), anchor: new maps.Point(size / 2, size / 2) };
+  };
+
   const create = (container, options) => {
     if (!container) throw new Error('지도 컨테이너가 없습니다.');
     const opts = options || {};
-    const state = { provider: 'placeholder', buildings: [], selected: null, badges: null };
+    const state = {
+      mode: 'naver',
+      reason: '',
+      buildings: [],
+      totalMatched: 0,
+      badges: null,
+      legend: [],
+      selected: null,
+      geo: { kind: 'ok', text: '' },
+      markers: new Map(),
+      map: null
+    };
 
-    const render = () => {
+    container.innerHTML = '';
+    if (!container.style.position || container.style.position === 'static') {
+      try { if (root.getComputedStyle(container).position === 'static') container.style.position = 'relative'; } catch (e) {}
+    }
+    container.setAttribute('data-map-provider', 'naver');
+
+    let map = null;
+    let mapHost = null;
+    let overlay = null;
+
+    if (hasNaver()) {
+      try {
+        mapHost = document.createElement('div');
+        mapHost.style.cssText = 'position:absolute;inset:0;';
+        container.appendChild(mapHost);
+        map = new root.naver.maps.Map(mapHost, {
+          center: new root.naver.maps.LatLng(SEOUL_CENTER.lat, SEOUL_CENTER.lng),
+          zoom: 11,
+          minZoom: 6,
+          maxZoom: 19,
+          zoomControl: true,
+          zoomControlOptions: { position: root.naver.maps.Position.TOP_RIGHT },
+          scaleControl: true,
+          mapDataControl: false
+        });
+        state.map = map;
+      } catch (err) {
+        state.mode = 'fallback';
+        state.reason = '네이버 지도를 초기화하지 못했습니다: ' + ((err && err.message) || err);
+        map = null;
+        state.map = null;
+      }
+    } else {
+      state.mode = 'fallback';
+      state.reason = '네이버 지도 스크립트를 불러오지 못했습니다.';
+    }
+
+    overlay = document.createElement('div');
+    overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:10;';
+    container.appendChild(overlay);
+    if (state.mode === 'fallback') container.setAttribute('data-map-provider', 'fallback');
+
+    const badgeOf = (key) => {
+      if (!state.badges) return null;
+      if (typeof state.badges.get === 'function') return state.badges.get(key) || null;
+      return state.badges[key] || null;
+    };
+
+    const markerSig = (b, kind, selected) => kind + '|' + (selected ? '1' : '0') + '|' + String((b && b.mapLabel) || '') + '|' + String((b && b.mapColor) || '');
+
+    const syncMarkers = () => {
+      if (!state.map) return;
+      const seen = new Set();
+      state.buildings.forEach((b) => {
+        if (!b || !b.key) return;
+        const c = coordOf(b);
+        if (!c) return;
+        seen.add(b.key);
+        const act = badgeOf(b.key);
+        const kind = b.mapLabel ? 'managed' : (act && act.proposalCount > 0 ? 'proposal' : (act && act.count > 0 ? 'activity' : 'default'));
+        const selected = !!(state.selected && String(state.selected.key) === String(b.key));
+        const sig = markerSig(b, kind, selected);
+        let rec = state.markers.get(b.key);
+        if (!rec) {
+          const marker = new root.naver.maps.Marker({
+            position: new root.naver.maps.LatLng(c.lat, c.lng),
+            map: state.map,
+            icon: iconFor(b, kind, selected),
+            title: b.name || b.address || b.key
+          });
+          marker.__building = b;
+          root.naver.maps.Event.addListener(marker, 'click', () => {
+            const cur = marker.__building;
+            if (cur && typeof opts.onSelect === 'function') opts.onSelect(cur);
+          });
+          rec = { marker: marker, sig: sig, lat: c.lat, lng: c.lng };
+          state.markers.set(b.key, rec);
+        } else {
+          rec.marker.__building = b;
+          if (rec.lat !== c.lat || rec.lng !== c.lng) {
+            rec.marker.setPosition(new root.naver.maps.LatLng(c.lat, c.lng));
+            rec.lat = c.lat; rec.lng = c.lng;
+          }
+          if (rec.sig !== sig) {
+            rec.marker.setIcon(iconFor(b, kind, selected));
+            rec.sig = sig;
+          }
+        }
+        const z = selected ? 100 : (kind === 'proposal' ? 30 : (b.mapLabel ? 25 : (kind === 'activity' ? 20 : 10)));
+        if (typeof rec.marker.setZIndex === 'function') rec.marker.setZIndex(z);
+      });
+      state.markers.forEach((rec, key) => {
+        if (!seen.has(key)) {
+          try { rec.marker.setMap(null); } catch (e) {}
+          state.markers.delete(key);
+        }
+      });
+    };
+
+    const renderOverlay = () => {
+      if (!overlay) return;
       const total = state.buildings.length;
-      const withCoords = state.buildings.reduce((n, b) => n + (b && b.lat && b.lng ? 1 : 0), 0);
-      const selectedText = state.selected
-        ? ('선택: ' + esc(state.selected.name || '(건물명 없음)') + ' · ' + esc(state.selected.address || ''))
-        : '검색 결과의 건물을 누르면 이곳에 선택 정보가 표시됩니다.';
-      container.innerHTML =
-        '<div data-map-provider="placeholder" data-map-status="placeholder" class="relative h-full w-full rounded-xl border border-dashed border-fastfive-light/50 bg-fastfive-bg/60 overflow-hidden">' +
-          '<div class="absolute inset-0 opacity-60" style="background-image:linear-gradient(#d7e3de 1px, transparent 1px),linear-gradient(90deg, #d7e3de 1px, transparent 1px);background-size:34px 34px"></div>' +
-          '<div class="relative h-full w-full flex flex-col items-center justify-center text-center px-4 py-4">' +
-            '<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-fastfive-light/40 text-[11px] font-extrabold text-fastfive-main shadow-sm">' +
-              '<span class="w-1.5 h-1.5 rounded-full bg-fastfive-light"></span> 지도 자리 (Naver 지도 추후 연결)' +
-            '</div>' +
-            '<div class="mt-2 text-[15px] md:text-base font-extrabold text-slate-800">지도 영역은 비워 두었습니다</div>' +
-            '<div class="mt-1 text-[12px] md:text-[13px] text-slate-500 max-w-xl leading-relaxed">' +
-              'Naver 지도는 키 발급 후 이 컨테이너에 연결됩니다. 지금은 아래 검색·필터·목록으로 물건을 찾아 주세요.' +
-            '</div>' +
-            '<div class="mt-2 text-[11px] text-slate-400">건축물대장 표제부 데이터에는 좌표가 없습니다 · 현재 목록 <b class="tabular-nums text-slate-500">' + esc(total.toLocaleString('ko-KR')) + '건</b> · 좌표 보유 <b class="tabular-nums text-slate-500">' + esc(withCoords.toLocaleString('ko-KR')) + '건</b></div>' +
-            '<div class="mt-1.5 text-[11px] text-fastfive-main font-bold truncate max-w-full" data-map-selection="1">' + selectedText + '</div>' +
-          '</div>' +
+      const withCoords = total ? state.buildings.reduce((n, b) => n + (coordOf(b) ? 1 : 0), 0) : state.markers.size;
+      const sel = state.selected;
+      let html = '';
+
+      if (state.mode === 'fallback') {
+        html += '<div data-map-provider="fallback" data-map-status="fallback" class="absolute inset-0 flex items-center justify-center p-4" style="pointer-events:auto">' +
+          '<div class="max-w-md text-center rounded-xl bg-white/95 border border-slate-200 shadow-sm px-4 py-3">' +
+            '<div class="text-[13px] font-extrabold text-slate-800">네이버 지도를 표시하지 못했습니다</div>' +
+            '<div class="mt-1 text-[11px] leading-relaxed text-slate-500">' + esc(state.reason || '잠시 후 새로고침해 주세요.') + '</div>' +
+            '<div class="mt-1.5 text-[11px] text-slate-400">현재 목록 <b class="tabular-nums">' + esc(total.toLocaleString('ko-KR')) + '건</b></div>' +
+          '</div></div>';
+        overlay.innerHTML = html;
+        return;
+      }
+
+      // 범례 (왼쪽 위)
+      const legend = Array.isArray(state.legend) ? state.legend : [];
+      if (legend.length) {
+        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[80%]">' +
+          legend.map((it) => '<span class="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/95 border border-slate-200 text-[10.5px] font-bold text-slate-700 shadow-sm">' +
+            '<span style="width:8px;height:8px;border-radius:9999px;background:' + esc(it.color || COLORS.default) + ';display:inline-block"></span>' + esc(it.label) + '</span>').join('') +
+          '</div>';
+      }
+
+      // 하단: 선택 정보 + 변환 상태 + 건수
+      let bottom = '';
+      if (sel) {
+        bottom += '<div data-map-selected="1" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/95 border border-slate-200 shadow-sm text-[11px] font-bold text-slate-800 max-w-full">' +
+          '<span class="truncate">' + esc(sel.name || '(건물명 없음)') + ' · ' + esc(sel.address || '') + '</span></div>';
+      }
+      if (state.geo && state.geo.text) {
+        const kind = state.geo.kind || 'loading';
+        const cls = kind === 'off' || kind === 'error'
+          ? 'bg-rose-50 border-rose-200 text-rose-700'
+          : 'bg-white/95 border-slate-200 text-slate-600';
+        bottom += '<div data-map-geo="' + esc(kind) + '" class="self-start inline-flex px-2.5 py-1.5 rounded-lg border shadow-sm text-[11px] font-semibold max-w-full">' + esc(state.geo.text) + '</div>';
+      }
+      bottom += '<div data-map-status="' + esc(state.mode) + '" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 border border-slate-200 text-[10.5px] text-slate-500 shadow-sm">' +
+        '건물 <b class="tabular-nums text-slate-700">' + esc(total.toLocaleString('ko-KR')) + '건</b> · 마커 <b class="tabular-nums text-slate-700">' + esc(state.markers.size.toLocaleString('ko-KR')) + '개</b>' +
+        (withCoords && withCoords !== total ? ' · 좌표 보유 ' + esc(withCoords.toLocaleString('ko-KR')) + '건' : '') +
         '</div>';
+      html += '<div class="absolute left-2 right-2 bottom-2 flex flex-col gap-1 items-start">' + bottom + '</div>';
+      overlay.innerHTML = html;
     };
 
     const api = {
-      isPlaceholder: true,
-      provider: 'placeholder',
-      setBuildings(list) {
+      provider: 'naver',
+      isPlaceholder: false,
+      setBuildings(list, meta) {
         state.buildings = Array.isArray(list) ? list : [];
-        if (state.selected && !state.buildings.some((b) => b && b.key === state.selected.key)) state.selected = null;
-        render();
+        if (meta && meta.totalMatched !== undefined) state.totalMatched = Number(meta.totalMatched) || 0;
+        else state.totalMatched = state.buildings.length;
+        if (state.selected && !state.buildings.some((b) => b && String(b.key) === String(state.selected.key))) state.selected = null;
+        syncMarkers();
+        renderOverlay();
       },
       setBadges(byKey) {
         state.badges = byKey || null;
       },
+      setLegend(items) {
+        state.legend = Array.isArray(items) ? items : [];
+        renderOverlay();
+      },
+      setGeoStatus(info) {
+        state.geo = { kind: (info && info.kind) || 'ok', text: (info && info.text) || '' };
+        renderOverlay();
+      },
       focus(building) {
         state.selected = building || null;
-        render();
-        if (state.selected && typeof opts.onSelect === 'function') {
-          // 목록을 넘겨받은 지도(나중의 Naver 지도)에서 마커 클릭을 흉내 낼 때도 같은 경로를 쓴다
+        syncMarkers();
+        renderOverlay();
+        if (building && state.map) {
+          const c = coordOf(building);
+          if (c) {
+            const pos = new root.naver.maps.LatLng(c.lat, c.lng);
+            state.map.panTo(pos);
+            if (state.map.getZoom() < 15) state.map.setZoom(15);
+          }
         }
+      },
+      fitToMarkers() {
+        if (!state.map) return 0;
+        const pts = [];
+        state.markers.forEach((rec) => pts.push(new root.naver.maps.LatLng(rec.lat, rec.lng)));
+        if (!pts.length) return 0;
+        if (pts.length === 1) {
+          state.map.setCenter(pts[0]);
+          if (state.map.getZoom() < 15) state.map.setZoom(16);
+          return 1;
+        }
+        try {
+          const bounds = new root.naver.maps.LatLngBounds();
+          pts.forEach((p) => bounds.extend(p));
+          state.map.fitBounds(bounds);
+          if (state.map.getZoom() > 17) state.map.setZoom(17);
+        } catch (e) {}
+        return pts.length;
       },
       getState() {
         return {
-          provider: state.provider,
+          provider: state.mode === 'fallback' ? 'fallback' : 'naver',
           buildings: state.buildings.length,
+          markers: state.markers.size,
           selectedKey: state.selected ? state.selected.key : null,
-          hasCoords: state.buildings.some((b) => b && b.lat && b.lng)
+          hasCoords: state.markers.size > 0,
+          totalMatched: state.totalMatched,
+          geo: state.geo && state.geo.kind ? state.geo.kind : 'ok'
         };
       },
       destroy() {
+        state.markers.forEach((rec) => { try { rec.marker.setMap(null); } catch (e) {} });
+        state.markers.clear();
         container.innerHTML = '';
+        state.map = null;
       }
     };
 
-    render();
+    renderOverlay();
     return api;
   };
 
-  root.FastFiveLeadsMap = { provider: 'placeholder', create: create };
+  root.FastFiveLeadsMap = { provider: 'naver', create: create };
 })(typeof window !== 'undefined' ? window : globalThis);

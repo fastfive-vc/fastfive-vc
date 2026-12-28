@@ -32,8 +32,8 @@
 │  ├─ data.json                  기본값 (Data 저장 JSON 과 같은 스키마)
 │  ├─ img/logo-default.png       표지 로고
 │  ├─ img/logo-white.png         PPT 흰색 로고
-│  ├─ leads.html                 건축물대장 물건찾기 페이지 (검색·필터·활동·제안서, 지도는 placeholder)
-│  ├─ leads.js / leads-core.js / leads-map.js   물건찾기 로직·공용 순수 함수·지도 교체 지점
+│  ├─ leads.html                 물건관리 페이지 (우리 물건 등록·등급·작업모드·이미지·활동·제안서, Naver 지도)
+│  ├─ leads.js / leads-core.js / leads-map.js   물건관리 로직·공용 순수 함수·Naver 지도 모듈
 │  ├─ leads/index.json           구별 데이터 요약 (구·건수·용량·주요도)
 │  ├─ leads/서울_<구>.json        서울 25개 구 건축물대장 표제부 (압축 행, 구별 1.8~2.8MB)
 │  └─ .nojekyll                  GitHub Pages Jekyll 처리 생략
@@ -56,7 +56,7 @@
 | 기본값 | 코드에 하드코딩 | `data.json` 에서 부팅 시 fetch (같은 스키마 = `Data 저장` JSON) |
 | 로고 | 인라인 base64 2개(180KB) | `img/*.png` 파일로 분리, 부팅 시 fetch→data URI |
 | 드라이브 저장 | 없음 | 헤더 **[드라이브]** → 회사 계정 Google 로그인 → Drive API 로 구 폴더에 날짜·버전 파일 저장/불러오기 + **저장된 프로젝트 목록에서 클릭해 바로 열기** |
-| 건축물대장 물건찾기 | 없음 | 헤더 **[건축물대장 검색]** → `leads.html` (서울 표제부 검색·필터·활동기록·제안서 연결, 지도 자리 placeholder). 활동기록은 공유드라이브 `영업활동/활동기록.json` 에 저장, `index.html?driveFile=…` 로 제안서 자동 열기 — 상세 `docs/FASTFIVE 건축물대장 물건찾기 안내.md` |
+| 물건관리 | 없음 | 헤더 **[물건관리]** → `leads.html` (우리 물건 등록·등급·작업모드·이미지·활동기록·제안서 연결 + 건축물대장 검색·등록, Naver 지도). 우리 물건은 공유드라이브 `물건관리/물건목록.json`·`물건관리/이미지`, 활동기록은 `영업활동/활동기록.json` 에 저장, `index.html?driveFile=…` 로 제안서 자동 열기 — 상세 `docs/FASTFIVE 건축물대장 물건찾기 안내.md` |
 | 아이콘 | lucide UMD 키 불일치로 아이콘이 렌더되지 않던 문제 | `Icon` 컴포넌트에서 PascalCase 변환 조회를 추가해 복구 |
 | 저장 JSON | 기본 로고(data URI ≈111KB)가 `coverLogoSrc`로 매번 포함 | 기본 로고는 제외(사용자가 바꾼 로고만 포함) → 11KB |
 

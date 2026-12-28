@@ -113,7 +113,12 @@ function createMockDrive() {
       const bm = ctype.match(/boundary=([^;]+)/);
       if (!bm) return jsonRes(400, { error: { message: 'no boundary' } });
       const boundary = bm[1];
-      const sections = String(init.body || '').split('--' + boundary)
+      let bodyStr = init.body;
+      if (bodyStr && typeof bodyStr !== 'string') {
+        if (typeof bodyStr.arrayBuffer === 'function') bodyStr = Buffer.from(await bodyStr.arrayBuffer()).toString('latin1');
+        else bodyStr = String(bodyStr);
+      }
+      const sections = String(bodyStr || '').split('--' + boundary)
         .filter((s) => s.trim() !== '' && s.trim() !== '--');
       const parts = sections.map((s) => {
         const raw = s.replace(/^\r\n/, '').replace(/\r\n$/, '');
@@ -137,7 +142,12 @@ function createMockDrive() {
       const id = decodeURIComponent(u.pathname.slice('/drive/v3/files/'.length));
       const f = files.get(id);
       if (!f) return jsonRes(404, { error: { message: 'File not found: ' + id } });
-      if (params.alt === 'media') return new Response(f.content, { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"' + (f.rev || 1) + '"' } });
+      if (params.alt === 'media') {
+        if (String(f.mimeType || '').indexOf('image/') === 0) {
+          return new Response(Buffer.from(String(f.content || ''), 'latin1'), { status: 200, headers: { 'Content-Type': f.mimeType, ETag: '"' + (f.rev || 1) + '"' } });
+        }
+        return new Response(f.content, { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"' + (f.rev || 1) + '"' } });
+      }
       return new Response(JSON.stringify({
         id: f.id, name: f.name, parents: f.parents, modifiedTime: f.modifiedTime,
         version: String(f.rev || 1), size: String((f.content || '').length)
@@ -864,6 +874,69 @@ check('filterSavedProjects 여러 낱말 모두 일치',
     JSON.stringify({ folders: mock2.folders.size, files: mock2.files.size, count: rOld.count }));
   const aOld = await mock2.api().addActivity({ id: 'new_1', buildingKey: '1', type: 'call', content: '추가', date: '2026-12-24' });
   check('기존 파일에 이어서 기록 추가', aOld.count === 2 && JSON.parse(mock2.files.get(rOld.fileId).content).activities.length === 2);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 8. 물건관리(물건목록.json + 이미지)
+// ═══════════════════════════════════════════════════════════════
+{
+  const mock = createMockDrive();
+  const api = mock.api();
+  const r0 = await api.readManagedProperties();
+  check('물건목록.json 최초 생성·0건',
+    r0.count === 0 && r0.data.properties.length === 0 &&
+    Array.from(mock.folders.values()).some((f) => f.name === '물건관리') &&
+    Array.from(mock.files.values()).some((f) => f.name === '물건목록.json'),
+    JSON.stringify({ folders: mock.folders.size, files: mock.files.size, count: r0.count }));
+
+  const rec = {
+    buildingKey: '102413230', name: '강남4호점', buildingName: '테스트빌딩',
+    address: '서울특별시 강남구 테헤란로 1', jibun: '서울특별시 강남구 역삼동 1번지', district: '강남구', dong: '역삼동',
+    grade: 'A', workMode: '작업중', manager: '김담당', note: '메모',
+    snapshot: { use: '업무시설', totArea: 1000, floorsAbove: 10 }, proposalFile: null, images: [],
+    createdBy: 'kim@fastfive.co.kr', updatedBy: 'kim@fastfive.co.kr'
+  };
+  const s1 = await api.saveManagedProperty(rec);
+  check('물건 등록 저장', s1.count === 1 && !!s1.record.id && s1.data.properties[0].name === '강남4호점' && s1.data.properties[0].workMode === '작업중', JSON.stringify(s1.record).slice(0, 120));
+  const id1 = s1.record.id;
+
+  const s2 = await api.saveManagedProperty({ buildingKey: '102413230', name: '강남4호점', grade: 'B', workMode: '입점완료', updatedBy: 'kim@fastfive.co.kr' });
+  check('같은 건물 재저장 → 수정(중복 없음)',
+    s2.count === 1 && s2.record.id === id1 && s2.data.properties[0].workMode === '입점완료' && s2.data.properties[0].grade === 'B' && s2.data.properties[0].createdBy === 'kim@fastfive.co.kr',
+    JSON.stringify(s2.data.properties[0]).slice(0, 160));
+
+  mock.conflictNext();
+  const s3 = await api.saveManagedProperty({ buildingKey: '200000001', name: '역삼2호점', address: '서울특별시 강남구 역삼동 2', district: '강남구', workMode: '설계중' });
+  check('저장 중 ETag 충돌(412) → 재시도 후 반영', s3.count === 2 && s3.attempts === 2 && s3.data.properties.some((p) => p.name === '역삼2호점'), JSON.stringify({ count: s3.count, attempts: s3.attempts }));
+
+  const r1 = await api.readManagedProperties();
+  check('물건 목록 다시 읽기', r1.count === 2 && r1.data.properties.length === 2);
+
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5]);
+  const imgBlob = new Blob([png], { type: 'image/png' });
+  Object.defineProperty(imgBlob, 'name', { value: 'test.png' });
+  const up = await api.uploadManagedImage(imgBlob);
+  const imgFolder = Array.from(mock.folders.values()).find((f) => f.name === '이미지');
+  check('이미지 업로드 → 물건관리/이미지 폴더',
+    !!up.fileId && up.name === 'test.png' && up.mimeType === 'image/png' && !!imgFolder &&
+    mock.files.get(up.fileId).parents[0] === imgFolder.id && mock.files.get(up.fileId).mimeType === 'image/png',
+    JSON.stringify({ id: up.fileId, name: up.name, mimeType: up.mimeType }));
+  const blob = await api.fetchFileBlob(up.fileId);
+  const buf = Buffer.from(await blob.arrayBuffer());
+  check('이미지 본문 조회(바이트 일치)', buf.equals(png), buf.length + ' bytes');
+
+  const d1 = await api.deleteManagedProperty(id1);
+  check('물건 삭제', d1.count === 1 && d1.data.properties.every((p) => p.id !== id1) && d1.data.properties[0].name === '역삼2호점', d1.count);
+  let e1 = null;
+  try { await api.saveManagedProperty({ name: 'x' }); } catch (e) { e1 = e; }
+  check('물건 저장 buildingKey 없음 → 오류', !!e1 && /buildingKey/.test(e1.message || ''), e1 && e1.message);
+  let e2 = null;
+  try { await api.deleteManagedProperty(''); } catch (e) { e2 = e; }
+  check('물건 삭제 id 없음 → 오류', !!e2);
+  let e3 = false;
+  try { drive.normalizeManagedData({ foo: 1 }); } catch (e) { e3 = true; }
+  check('normalizeManagedData 배열·빈값·형식 오류',
+    drive.normalizeManagedData([{ id: 'a' }]).properties.length === 1 && drive.normalizeManagedData(null).properties.length === 0 && drive.normalizeManagedData({ properties: [{ id: 'z' }] }).properties.length === 1 && e3);
 }
 
 console.log('\nchecks=' + total + ' fails=' + failed);

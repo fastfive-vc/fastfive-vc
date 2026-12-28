@@ -1370,7 +1370,7 @@
       const [driveOpenId, setDriveOpenId] = useState(null);
       const driveTokenClientRef = useRef(null);
       const drivePendingRef = useRef(null);
-      // ?driveFile=<fileId>&district=<구>&fileName=<파일명> — 건축물대장 물건찾기(leads.html)의 [제안서 열기]로 들어올 때
+      // ?driveFile=<fileId>&district=<구>&fileName=<파일명> — 물건관리(leads.html)의 [제안서 열기]로 들어올 때
       const readDriveFileParam = () => {
         try {
           const params = new URLSearchParams(window.location.search);
@@ -4486,7 +4486,7 @@
                   <React.Fragment>
                     <input type="file" accept=".json" ref={fileInputRef} style={{ display: 'none' }} onChange={handleImportJSON} />
                     <a href="leads.html" className="px-3.5 py-2 bg-fastfive-bg text-fastfive-main text-xs font-bold rounded-lg hover:bg-fastfive-light/20 flex items-center gap-1.5" data-testid="leads-link">
-                      <Icon name="search" size={14} /> 건축물대장 검색
+                      <Icon name="building-2" size={14} /> 물건관리
                     </a>
                     <button onClick={() => fileInputRef.current.click()} className="px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5">
                       <Icon name="upload" size={14} /> Data 열기

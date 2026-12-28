@@ -4,7 +4,9 @@
  * · 활동 기록(통화·미팅·제안서·메모)은 drive.js(FastFiveDrive)로 공유드라이브 '영업활동/활동기록.json' 에 저장한다.
  * · 제안서는 드라이브 저장 프로젝트 목록에서 골라 연결하고, [제안서 열기]는
  *   index.html?driveFile=<fileId>&district=<구>&fileName=<파일명> 으로 대시보드를 연다.
- * · 지도는 leads-map.js 플레이스홀더 — 지금은 영역만 두고 Naver 지도는 나중에 교체한다.
+ * · 화면은 두 탭: '우리 물건'(등록한 물건 카드 + Naver 지도) / '건축물대장 검색·등록'(등록할 건물 찾기).
+ * · 우리 물건은 공유드라이브 '물건관리/물건목록.json' 에 등급·작업모드와 함께 저장하고, 이미지는 '물건관리/이미지' 에 올린다.
+ * · 지도는 Naver Maps v3(leads-map.js) — 건축물대장에 좌표가 없어 주소를 지오코딩(Naver Geocoder → VWorld JSONP)해 마커로 표시한다.
  */
 (function () {
   'use strict';
@@ -21,6 +23,10 @@
   const PAGE_SIZE = 50;
   const DRIVE_CFG_STORE = 'fastfive_drive_cfg';
   const DRIVE_AUTH_STORE = 'fastfive_drive_auth';
+  const GEO_STORE = 'fastfive_leads_geo_v1';
+  const GEO_CONCURRENCY = 2;
+  // 대시보드(app.jsx)에 내장된 VWorld 인증키와 같은 키 — 주소→좌표 변환(Naver Geocoding 불가 시 대체)
+  const VWORLD_KEY = '1E83E16F-1400-4A93-8F73-040BF324E131';
 
   // ── Google Drive 로그인 저장소 (대시보드 app.jsx 와 같은 키) ──
   const readDriveCfg = () => {
@@ -102,11 +108,232 @@
     driveCfg: { clientId: '' },
     loggingIn: false,
     tokenClient: null,
-    picker: { open: false, items: null, loading: false, error: '', query: '' },
+    picker: { open: false, items: null, loading: false, error: '', query: '', target: 'activity' },
     mapApi: null,
     renderTimer: null,
     lastRenderAt: 0,
-    debounceTimer: null
+    debounceTimer: null,
+    tab: 'managed', // 'managed' 우리 물건 | 'search' 건축물대장 검색·등록
+    lastResultTotal: 0,
+    managed: {
+      items: [], loaded: false, loading: false, error: '',
+      query: '', district: 'ALL', grade: '', workMode: '', sort: 'updatedDesc',
+      imageUrls: {}, imagePending: {}, imageFailed: {}, lastKey: ''
+    },
+    manageForm: null,
+    geo: {
+      cache: {}, failed: new Set(), pending: {}, queue: [], active: 0,
+      disabled: false, errors: 0, lastSearchKey: '', fitPending: false
+    }
+  };
+
+  // ── 주소 → 좌표 지오코딩 (Naver Geocoder 서브모듈 → VWorld JSONP) ────
+  const readGeoCache = () => {
+    try {
+      const raw = localStorage.getItem(GEO_STORE);
+      const o = raw ? JSON.parse(raw) : null;
+      return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+    } catch (e) { return {}; }
+  };
+  let geoCacheTimer = null;
+  const writeGeoCacheSoon = () => {
+    if (geoCacheTimer) return;
+    geoCacheTimer = setTimeout(() => {
+      geoCacheTimer = null;
+      try { localStorage.setItem(GEO_STORE, JSON.stringify(state.geo.cache)); } catch (e) {}
+    }, 600);
+  };
+
+  const geocodeNaver = (query) => new Promise((resolve, reject) => {
+    const nv = window.naver;
+    if (!nv || !nv.maps || !nv.maps.Service || typeof nv.maps.Service.geocode !== 'function') { reject({ code: 'UNAVAILABLE' }); return; }
+    let done = false;
+    const finish = (fn, val) => { if (done) return; done = true; clearTimeout(timer); fn(val); };
+    const timer = setTimeout(() => finish(reject, { code: 'TIMEOUT' }), 7000);
+    try {
+      nv.maps.Service.geocode({ query: query }, (status, response) => {
+        const okStatus = (nv.maps.Service.Status && nv.maps.Service.Status.OK != null) ? nv.maps.Service.Status.OK : 200;
+        const addr = response && response.v2 && Array.isArray(response.v2.addresses) ? response.v2.addresses[0] : null;
+        if (status === okStatus && addr) {
+          const lat = Number(addr.y), lng = Number(addr.x);
+          if (isFinite(lat) && isFinite(lng)) { finish(resolve, { lat: lat, lng: lng }); return; }
+        }
+        finish(reject, { code: status === okStatus ? 'NO_RESULT' : 'GEO_ERROR' });
+      });
+    } catch (e) { finish(reject, { code: 'GEO_ERROR' }); }
+  });
+
+  let geoJsonpSeq = 0;
+  const jsonpRequest = (url, timeoutMs) => new Promise((resolve, reject) => {
+    const cbName = '__f5geo' + (++geoJsonpSeq) + '_' + String(Date.now()).slice(-5);
+    const script = document.createElement('script');
+    let settled = false;
+    const cleanup = () => {
+      try { if (script.parentNode) script.parentNode.removeChild(script); } catch (e) {}
+      try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+    };
+    const timer = setTimeout(() => { if (settled) return; settled = true; cleanup(); reject({ code: 'TIMEOUT' }); }, timeoutMs || 8000);
+    window[cbName] = (data) => { if (settled) return; settled = true; clearTimeout(timer); cleanup(); resolve(data); };
+    script.onerror = () => { if (settled) return; settled = true; clearTimeout(timer); cleanup(); reject({ code: 'GEO_ERROR' }); };
+    script.src = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'callback=' + cbName;
+    document.head.appendChild(script);
+  });
+
+  const geocodeVworld = (input) => {
+    const type = input && input.type === 'parcel' ? 'parcel' : 'road';
+    const url = 'https://api.vworld.kr/req/address?service=address&request=getcoord&version=2.0&crs=epsg:4326&type=' + type +
+      '&address=' + encodeURIComponent(input.query) + '&key=' + encodeURIComponent(VWORLD_KEY) + '&format=json';
+    return jsonpRequest(url, 8000).then((data) => {
+      const resp = data && data.response;
+      if (resp && (resp.status === 'OK' || resp.status === 'ok') && resp.result && resp.result.point) {
+        const lat = Number(resp.result.point.y), lng = Number(resp.result.point.x);
+        if (isFinite(lat) && isFinite(lng)) return { lat: lat, lng: lng };
+      }
+      const code = (resp && resp.error && resp.error.code) ? String(resp.error.code) : '';
+      throw { code: code === 'NOT_FOUND' ? 'NO_RESULT' : 'GEO_ERROR' };
+    });
+  };
+
+  const geocodeOne = async (input) => {
+    if (!input || !input.query) throw { code: 'NO_RESULT' };
+    let firstErr = null;
+    try { return await geocodeNaver(input.query); } catch (e) { firstErr = e || {}; }
+    try { return await geocodeVworld(input); } catch (e) {
+      if (firstErr && firstErr.code === 'NO_RESULT' && e && e.code === 'NO_RESULT') throw { code: 'NO_RESULT' };
+      throw { code: 'GEO_ERROR' };
+    }
+  };
+
+  const applyCachedCoordsTo = (b) => {
+    if (!b) return false;
+    const inp = Core.geocodeQueryFor(b);
+    if (!inp) return false;
+    const c = state.geo.cache[inp.query];
+    if (Array.isArray(c) && c.length === 2) {
+      const lat = Number(c[0]), lng = Number(c[1]);
+      if (isFinite(lat) && isFinite(lng)) { b.lat = lat; b.lng = lng; return true; }
+    }
+    return false;
+  };
+
+  const enqueueGeocode = (buildings, scope) => {
+    if (state.geo.disabled) return;
+    (Array.isArray(buildings) ? buildings : []).forEach((b) => {
+      if (!b) return;
+      if (b.lat != null && b.lng != null) return;
+      const inp = Core.geocodeQueryFor(b);
+      if (!inp) return;
+      const key = inp.query;
+      if (state.geo.cache[key]) return;
+      if (state.geo.failed.has(key) || state.geo.pending[key]) return;
+      state.geo.pending[key] = true;
+      state.geo.queue.push({ key: key, input: inp, scope: scope || 'search' });
+    });
+  };
+
+  const cancelGeocodeScope = (scope) => {
+    if (!state.geo.queue.length) return;
+    const keep = [];
+    state.geo.queue.forEach((job) => {
+      if (job.scope === scope) delete state.geo.pending[job.key];
+      else keep.push(job);
+    });
+    state.geo.queue = keep;
+  };
+
+  // 물건관리 기록 → 건축물대장 건물과 같은 모양(상세·활동·지도에서 재사용)
+  const managedToBuilding = (m) => {
+    if (!m) return null;
+    const sn = m.snapshot || {};
+    const b = {
+      key: m.buildingKey || '', name: m.buildingName || m.name || '',
+      road: m.address || '', jibun: m.jibun || '',
+      district: m.district || '', dong: m.dong || '', bldDong: '', use: sn.use || '',
+      totArea: Number(sn.totArea) || 0, platArea: Number(sn.platArea) || 0, archArea: Number(sn.archArea) || 0,
+      floorsAbove: Number(sn.floorsAbove) || 0, floorsBelow: Number(sn.floorsBelow) || 0,
+      approved: sn.approved || '', height: Number(sn.height) || 0, households: Number(sn.households) || 0,
+      _managedId: m.id || ''
+    };
+    b.address = b.road || b.jibun;
+    b.searchText = [m.name, b.name, b.address, b.road, b.jibun, b.dong, m.manager, m.grade, m.workMode, b.key]
+      .filter(Boolean).join(' ').toLowerCase();
+    if (m.lat != null && m.lng != null) { b.lat = Number(m.lat); b.lng = Number(m.lng); }
+    return b;
+  };
+  const managedByKey = (buildingKey) => state.managed.items.find((m) => m && m.buildingKey === buildingKey) || null;
+
+  const applyResolvedCoords = (qkey, coords) => {
+    let changed = false;
+    const matches = (b) => { const inp = Core.geocodeQueryFor(b); return !!(inp && inp.query === qkey); };
+    state.pageItems.forEach((b) => { if (matches(b)) { b.lat = coords.lat; b.lng = coords.lng; changed = true; } });
+    state.managed.items.forEach((m) => {
+      const b = managedToBuilding(m);
+      if (matches(b)) { m.lat = coords.lat; m.lng = coords.lng; changed = true; }
+    });
+    if (state.detail.building && matches(state.detail.building)) { state.detail.building.lat = coords.lat; state.detail.building.lng = coords.lng; }
+    if (changed && state.tab === 'search' && state.mapApi) {
+      state.mapApi.setBuildings(state.pageItems, { totalMatched: state.lastResultTotal || state.pageItems.length });
+    } else if (changed && state.tab === 'managed' && state.mapApi) {
+      state.mapApi.setBuildings(managedMapItems(), { totalMatched: filteredManaged().length });
+    }
+  };
+
+  const renderGeoStatus = () => {
+    if (!state.mapApi || typeof state.mapApi.setGeoStatus !== 'function') return;
+    let kind = 'ok', text = '';
+    if (state.geo.disabled) {
+      kind = 'off';
+      text = '주소→좌표 변환을 사용할 수 없어 마커를 표시하지 못했습니다. 네이버 지도 Application에 Geocoding 서비스를 추가하거나 잠시 후 새로고침해 주세요.';
+    } else if (state.geo.active > 0 || state.geo.queue.length > 0) {
+      kind = 'loading';
+      text = '주소로 위치를 찾는 중… (' + (state.geo.active + state.geo.queue.length) + '건 남음)';
+    } else {
+      const st = (typeof state.mapApi.getState === 'function') ? state.mapApi.getState() : null;
+      if (st && st.buildings > 0 && st.markers === 0) { kind = 'error'; text = '표시할 좌표를 찾지 못했습니다.'; }
+    }
+    state.mapApi.setGeoStatus({ kind: kind, text: text });
+  };
+
+  const maybeFit = () => {
+    if (!state.geo.fitPending) return;
+    if (state.geo.active > 0 || state.geo.queue.length > 0) return;
+    state.geo.fitPending = false;
+    if (!state.mapApi || typeof state.mapApi.fitToMarkers !== 'function') return;
+    const st = (typeof state.mapApi.getState === 'function') ? state.mapApi.getState() : null;
+    if (st && st.markers > 0) state.mapApi.fitToMarkers();
+  };
+
+  const pumpGeoQueue = () => {
+    if (!state.mapApi || state.geo.disabled) { renderGeoStatus(); return; }
+    while (state.geo.active < GEO_CONCURRENCY && state.geo.queue.length) {
+      const job = state.geo.queue.shift();
+      state.geo.active++;
+      geocodeOne(job.input).then((coords) => {
+        state.geo.cache[job.key] = [coords.lat, coords.lng];
+        state.geo.errors = 0;
+        writeGeoCacheSoon();
+        delete state.geo.pending[job.key];
+        applyResolvedCoords(job.key, coords);
+      }).catch((err) => {
+        delete state.geo.pending[job.key];
+        if (err && err.code === 'NO_RESULT') {
+          state.geo.failed.add(job.key);
+        } else {
+          state.geo.errors = (state.geo.errors || 0) + 1;
+          if (state.geo.errors >= 2) {
+            state.geo.disabled = true;
+            state.geo.queue.forEach((j) => { delete state.geo.pending[j.key]; });
+            state.geo.queue = [];
+          }
+        }
+      }).then(() => {
+        state.geo.active = Math.max(0, state.geo.active - 1);
+        renderGeoStatus();
+        maybeFit();
+        pumpGeoQueue();
+      });
+    }
+    renderGeoStatus();
   };
 
   // ── 토스트 ──────────────────────────────────────────────────────
@@ -138,8 +365,18 @@
     state.activitiesByKey = new Map();
     state.activitiesLoaded = false;
     state.activitiesError = '';
-    state.picker = { open: false, items: null, loading: false, error: '', query: '' };
+    state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     state.activitiesVersion++;
+    Object.keys(state.managed.imageUrls).forEach((k) => { try { URL.revokeObjectURL(state.managed.imageUrls[k]); } catch (e) {} });
+    state.managed.items = [];
+    state.managed.loaded = false;
+    state.managed.loading = false;
+    state.managed.error = '';
+    state.managed.imageUrls = {};
+    state.managed.imagePending = {};
+    state.managed.imageFailed = {};
+    state.managed.lastKey = '';
+    state.manageForm = null;
   };
   const handleAuthError = (err) => {
     if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) {
@@ -221,9 +458,10 @@
     };
     writeDriveAuth(auth);
     state.auth = auth;
-    state.picker = { open: false, items: null, loading: false, error: '', query: '' };
+    state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     renderAll();
     await loadActivities();
+    await loadManagedProperties();
   };
   const logout = () => {
     const auth = state.auth;
@@ -231,6 +469,7 @@
       try { window.google.accounts.oauth2.revoke(auth.accessToken); } catch (e) {}
     }
     clearAuth();
+    closeManageForm(true);
     renderAll();
     toast('로그아웃했습니다.');
   };
@@ -254,6 +493,27 @@
     } finally {
       state.activitiesLoading = false;
       renderAll();
+    }
+  };
+
+  const loadManagedProperties = async () => {
+    if (!state.auth || state.managed.loading) return;
+    state.managed.loading = true;
+    state.managed.error = '';
+    renderManaged();
+    try {
+      const res = await driveApi().readManagedProperties();
+      const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : [];
+      state.managed.items = props.map((p) => Object.assign({}, p));
+      state.managed.loaded = true;
+      ensureManagedImagesLoaded(state.managed.items);
+    } catch (err) {
+      if (handleAuthError(err)) return;
+      state.managed.error = '우리 물건 목록을 불러오지 못했습니다: ' + errorText(err);
+    } finally {
+      state.managed.loading = false;
+      renderManaged();
+      renderSummary();
     }
   };
 
@@ -559,12 +819,18 @@
   const rowHtml = (b, idx) => {
     const act = state.activitiesByKey.get(b.key);
     const badges = listBadgesHtml(b, act);
+    const mng = managedByKey(b.key);
+    const mngBadge = mng ? '<span data-testid="row-managed" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + esc(Core.workModeMeta(mng.workMode).badge) + '">' + esc(mng.workMode || '') + '</span>' : '';
+    const mngBtn = mng
+      ? '<button type="button" data-action="edit-managed" data-id="' + esc(mng.id || '') + '" class="px-2 py-1 bg-fastfive-bg text-fastfive-main text-[10.5px] font-extrabold rounded-md hover:bg-fastfive-main/15 whitespace-nowrap">물건 관리</button>'
+      : '<button type="button" data-action="open-manage-key" data-key="' + esc(b.key) + '" class="px-2 py-1 bg-white border border-fastfive-main/40 text-fastfive-main text-[10.5px] font-extrabold rounded-md hover:bg-fastfive-bg whitespace-nowrap">+ 물건 등록</button>';
     return '<div class="px-4 md:px-5 py-3 border-b border-slate-100 hover:bg-slate-50/80 cursor-pointer flex flex-col md:flex-row md:items-center gap-2 md:gap-4" data-action="open-detail" data-idx="' + idx + '" data-key="' + esc(b.key) + '">' +
       '<div class="flex-1 min-w-0">' +
         '<div class="flex flex-wrap items-center gap-1.5">' +
           '<span class="text-[14px] font-extrabold text-slate-900 break-all">' + esc(b.name || '(건물명 없음)') + '</span>' +
-          badges +
+          badges + mngBadge +
           (b.bldDong ? '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-bold">' + esc(b.bldDong) + '</span>' : '') +
+          mngBtn +
         '</div>' +
         '<div class="text-[12px] text-slate-600 mt-0.5 break-words">' + esc(b.road || b.jibun || '-') + '</div>' +
         (b.road && b.jibun ? '<div class="text-[11px] text-slate-400 break-words">지번 ' + esc(b.jibun) + '</div>' : '') +
@@ -604,9 +870,22 @@
     state.page = pageInfo.page;
     state.pageItems = pageInfo.items;
 
-    if (state.mapApi) {
+    state.lastResultTotal = pageInfo.total;
+    if (state.mapApi && state.tab === 'search') {
+      pageInfo.items.forEach((b) => applyCachedCoordsTo(b));
+      state.mapApi.setLegend([{ label: '제안서 발송', color: '#10543D' }, { label: '활동 있음', color: '#2563EB' }, { label: '일반', color: '#1B8C66' }]);
       state.mapApi.setBadges(state.activitiesByKey);
-      state.mapApi.setBuildings(res.items);
+      state.mapApi.setBuildings(pageInfo.items, { totalMatched: pageInfo.total });
+      const geoPageKey = [state.district, state.page, state.sort, pageInfo.total, pageInfo.items.length ? pageInfo.items[0].key : ''].join('|');
+      if (state.geo.lastSearchKey !== geoPageKey) {
+        state.geo.lastSearchKey = geoPageKey;
+        state.geo.fitPending = true;
+        cancelGeocodeScope('search');
+      }
+      enqueueGeocode(pageInfo.items, 'search');
+      pumpGeoQueue();
+      renderGeoStatus();
+      maybeFit();
     }
 
     // 머리말
@@ -633,6 +912,7 @@
       return;
     }
     if (res.idleAll) {
+      if (state.mapApi && state.tab === 'search') { state.mapApi.setBuildings([], { totalMatched: 0 }); renderGeoStatus(); }
       listEl.innerHTML = '<div class="px-5 py-12 text-center">' +
         '<div class="text-[14px] font-extrabold text-slate-800">구를 선택하거나 검색어·조건을 입력해 주세요</div>' +
         '<div class="mt-1.5 text-[12px] text-slate-500 leading-relaxed max-w-xl mx-auto">' +
@@ -690,6 +970,222 @@
     }
   };
 
+  // ── 우리 물건(등록 목록) 렌더 ───────────────────────────────────
+  const filteredManaged = () => {
+    const tokens = String(state.managed.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const list = state.managed.items.filter((m) => {
+      if (!m) return false;
+      if (state.managed.district !== 'ALL' && m.district !== state.managed.district) return false;
+      if (state.managed.grade && m.grade !== state.managed.grade) return false;
+      if (state.managed.workMode && m.workMode !== state.managed.workMode) return false;
+      if (tokens.length) {
+        const b = managedToBuilding(m);
+        const hay = [m.name, b.name, b.address, m.jibun, m.dong, m.manager, m.note, m.grade, m.workMode].filter(Boolean).join(' ').toLowerCase();
+        if (!tokens.every((t) => hay.indexOf(t) >= 0)) return false;
+      }
+      return true;
+    });
+    const sort = state.managed.sort || 'updatedDesc';
+    list.sort((a, b) => {
+      if (sort === 'name') return String(a.name || '').localeCompare(String(b.name || ''), 'ko');
+      if (sort === 'areaDesc') return (Number((b.snapshot || {}).totArea) || 0) - (Number((a.snapshot || {}).totArea) || 0);
+      if (sort === 'mode') {
+        const ia = Core.WORK_MODE_KEYS.indexOf(a.workMode);
+        const ib = Core.WORK_MODE_KEYS.indexOf(b.workMode);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      }
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+    return list;
+  };
+
+  const managedProposalFile = (m) => {
+    if (m && m.proposalFile && m.proposalFile.fileId) return m.proposalFile;
+    const sum = m ? state.activitiesByKey.get(m.buildingKey) : null;
+    const act = sum && sum.latestProposal;
+    return (act && detailProposalFile(act)) ? act.proposalFile : null;
+  };
+
+  const managedMapItems = (list) => {
+    const arr = Array.isArray(list) ? list : filteredManaged();
+    return arr.map((m) => {
+      const b = managedToBuilding(m);
+      const wm = Core.workModeMeta(m.workMode);
+      return {
+        key: b.key, name: m.name || b.name || '', address: b.address || '',
+        road: b.road, jibun: b.jibun, district: b.district,
+        lat: m.lat, lng: m.lng, mapLabel: wm.short, mapColor: wm.color, _managedId: m.id || ''
+      };
+    });
+  };
+
+  const imageThumbHtml = (m, im) => {
+    const url = im && im.fileId ? state.managed.imageUrls[im.fileId] : '';
+    return '<div class="shrink-0 w-20 h-14 rounded-lg overflow-hidden bg-slate-100 border border-slate-200" data-testid="managed-thumb">' +
+      (url ? '<img src="' + esc(url) + '" alt="" class="w-full h-full object-cover" />'
+           : '<div class="w-full h-full flex items-center justify-center text-[9px] text-slate-400">' + (im && im.role === 'highlight' ? '대표' : '이미지') + '</div>') +
+      '</div>';
+  };
+
+  const managedCardHtml = (m) => {
+    const b = managedToBuilding(m);
+    const wm = Core.workModeMeta(m.workMode);
+    const act = state.activitiesByKey.get(m.buildingKey);
+    const pf = managedProposalFile(m);
+    const imgs = Array.isArray(m.images) ? m.images.filter((im) => im && im.fileId) : [];
+    const hi = imgs.find((im) => im.role === 'highlight') || imgs[0] || null;
+    const hiUrl = hi ? (state.managed.imageUrls[hi.fileId] || '') : '';
+    const preview = hiUrl
+      ? '<img src="' + esc(hiUrl) + '" alt="" class="w-full h-full object-cover" data-testid="managed-highlight" />'
+      : '<div class="w-full h-full flex flex-col items-center justify-center gap-1 text-fastfive-main/50">' +
+          '<div class="text-[12px] font-extrabold">' + esc(m.name || '물건') + '</div>' +
+          '<div class="text-[10px] text-slate-400">대표 이미지 없음</div></div>';
+    const gradeBadge = m.grade
+      ? '<span data-testid="managed-grade" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + (Core.GRADE_BADGES[m.grade] || 'bg-slate-100 text-slate-600 border-slate-200') + '">등급 ' + esc(m.grade) + '</span>'
+      : '';
+    const modeBadge = '<span data-testid="managed-mode" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + esc(wm.badge) + '">' + esc(m.workMode || wm.key) + '</span>';
+    const proposalBadge = pf
+      ? '<span data-testid="managed-proposal-badge" class="px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[10px] font-extrabold">제안서</span>'
+      : '';
+    const actBadge = act && act.count ? '<span class="px-1.5 py-0.5 rounded bg-fastfive-bg text-fastfive-main text-[10px] font-extrabold">활동 ' + act.count + '</span>' : '';
+    return '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden cursor-pointer hover:border-fastfive-light/60 hover:shadow-md transition" data-testid="managed-card" data-action="open-managed" data-id="' + esc(m.id || '') + '">' +
+      '<div class="h-36 bg-slate-100 overflow-hidden">' + preview + '</div>' +
+      '<div class="p-3.5 space-y-1.5">' +
+        '<div class="flex flex-wrap items-center gap-1.5">' +
+          '<span class="text-[15px] font-extrabold text-slate-900 break-all" data-testid="managed-name">' + esc(m.name || '(물건명 없음)') + '</span>' +
+          gradeBadge + modeBadge + proposalBadge + actBadge +
+        '</div>' +
+        '<div class="text-[12px] text-slate-600 break-words">' + esc(b.name || '') + (b.name && b.address ? ' · ' : '') + esc(b.address || '') + '</div>' +
+        '<div class="text-[11px] text-slate-400 flex flex-wrap gap-x-2">' +
+          '<span>' + esc(m.district || '') + '</span>' +
+          '<span class="tabular-nums">연면적 ' + esc(Core.formatNumber(b.totArea, 1)) + '㎡ (' + esc(Core.formatNumber(Core.sqmToPyung(b.totArea), 1)) + '평)</span>' +
+          '<span class="tabular-nums">지상 ' + esc(b.floorsAbove) + '층</span>' +
+          (b.approved ? '<span class="tabular-nums">' + esc(b.approved.slice(0, 7)) + '</span>' : '') +
+        '</div>' +
+        (m.manager || m.note ? '<div class="text-[11px] text-slate-500 truncate">' + (m.manager ? '담당 ' + esc(m.manager) : '') + (m.note ? (m.manager ? ' · ' : '') + esc(m.note) : '') + '</div>' : '') +
+        (imgs.length ? '<div class="flex items-center gap-1.5 overflow-x-auto pt-1" data-testid="managed-image-strip">' + imgs.map((im) => imageThumbHtml(m, im)).join('') + '</div>' : '') +
+        '<div class="flex items-center justify-between gap-2 pt-1">' +
+          '<span class="text-[11px] text-slate-400">' + (m.updatedAt ? '수정 ' + esc(dateLabel(m.updatedAt)) : '') + '</span>' +
+          '<div class="flex items-center gap-1.5">' +
+            '<button type="button" data-action="open-managed-detail" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">상세</button>' +
+            '<button type="button" data-action="edit-managed" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">수정</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  };
+
+  const loadManagedImageUrl = (fileId) => {
+    if (!fileId || !state.auth) return;
+    if (state.managed.imageUrls[fileId] || state.managed.imagePending[fileId] || state.managed.imageFailed[fileId]) return;
+    state.managed.imagePending[fileId] = true;
+    driveApi().fetchFileBlob(fileId).then((blob) => {
+      const url = URL.createObjectURL(blob);
+      state.managed.imageUrls[fileId] = url;
+      delete state.managed.imageFailed[fileId];
+      renderManaged();
+      if (state.detail.building) renderDetail();
+    }).catch((err) => {
+      if (err && (err.status === 401 || err.code === 'AUTH_EXPIRED')) { handleAuthError(err); return; }
+      state.managed.imageFailed[fileId] = true;
+    }).then(() => { delete state.managed.imagePending[fileId]; });
+  };
+  const ensureManagedImagesLoaded = (items) => {
+    (Array.isArray(items) ? items : []).forEach((m) => {
+      (m && Array.isArray(m.images) ? m.images : []).forEach((im) => { if (im && im.fileId) loadManagedImageUrl(im.fileId); });
+    });
+  };
+
+  const renderManagedSelects = () => {
+    const dsel = $('m-district');
+    if (dsel && state.index) {
+      const districts = state.index.districts || [];
+      dsel.innerHTML = '<option value="ALL">전체 구</option>' + districts.map((d) => '<option value="' + esc(d.name) + '">' + esc(d.name) + '</option>').join('');
+      dsel.value = state.managed.district || 'ALL';
+    }
+    const gsel = $('m-grade');
+    if (gsel) {
+      gsel.innerHTML = '<option value="">전체 등급</option>' + Core.GRADES.map((g) => '<option value="' + esc(g) + '">' + esc(g) + '</option>').join('');
+      gsel.value = state.managed.grade || '';
+    }
+    const msel = $('m-mode');
+    if (msel) {
+      msel.innerHTML = '<option value="">전체 작업모드</option>' + Core.WORK_MODES.map((w) => '<option value="' + esc(w.key) + '">' + esc(w.key) + '</option>').join('');
+      msel.value = state.managed.workMode || '';
+    }
+  };
+
+  const renderManaged = () => {
+    const listEl = $('managed-list');
+    const summaryEl = $('managed-summary');
+    const countEl = $('managed-count');
+    if (!listEl) return;
+    if (countEl) countEl.textContent = String(state.managed.loaded ? state.managed.items.length : state.managed.items.length || 0);
+    if (!state.auth) {
+      if (summaryEl) summaryEl.textContent = '우리 물건은 Google 드라이브에 저장됩니다.';
+      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-5" data-testid="managed-login">' +
+        '<div class="text-[14px] font-extrabold text-slate-900">우리 물건을 보려면 로그인해 주세요</div>' +
+        '<div class="mt-1 text-[12px] text-slate-500 leading-relaxed">회사 계정(@fastfive.co.kr)으로 Google 로그인하면 공유드라이브에 저장된 우리 물건(등급·작업모드·이미지·활동)을 불러옵니다.</div>' +
+        '<div class="mt-3">' + canLoginBox() + '</div>' +
+        '<button type="button" data-action="set-tab" data-tab="search" class="mt-3 text-[12px] font-bold text-fastfive-main underline">건축물대장 검색·등록 화면으로</button>' +
+        '</div>';
+      if (state.tab === 'managed' && state.mapApi) {
+        state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
+        state.mapApi.setBuildings([], { totalMatched: 0 });
+        renderGeoStatus();
+      }
+      return;
+    }
+    if (!state.managed.loaded && !state.managed.error) {
+      if (summaryEl) summaryEl.textContent = '우리 물건을 불러오는 중…';
+      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center text-[13px] text-slate-400">우리 물건을 불러오는 중…</div>';
+      return;
+    }
+    if (state.managed.error) {
+      if (summaryEl) summaryEl.textContent = '우리 물건을 불러오지 못했습니다.';
+      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 text-center">' +
+        '<div class="text-[13px] font-bold text-rose-600">' + esc(state.managed.error) + '</div>' +
+        '<button type="button" data-action="reload-managed" class="mt-3 px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200">다시 불러오기</button></div>';
+      return;
+    }
+    const list = filteredManaged();
+    if (summaryEl) summaryEl.textContent = '우리 물건 ' + list.length + '개' + (state.managed.items.length !== list.length ? ' / 전체 ' + state.managed.items.length + '개' : '') + ' · Google 드라이브 물건관리/물건목록.json';
+    if (!list.length) {
+      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center">' +
+        '<div class="text-[14px] font-extrabold text-slate-800">' + (state.managed.items.length ? '조건에 맞는 물건이 없습니다' : '아직 등록한 물건이 없습니다') + '</div>' +
+        '<div class="mt-1 text-[12px] text-slate-500">건축물대장에서 건물을 검색해 우리 물건으로 등록해 보세요.</div>' +
+        '<button type="button" data-action="set-tab" data-tab="search" class="mt-3 px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark">건축물대장에서 물건 등록</button></div>';
+      if (state.tab === 'managed' && state.mapApi) {
+        state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
+        state.mapApi.setBadges(state.activitiesByKey);
+        state.mapApi.setBuildings([], { totalMatched: 0 });
+        renderGeoStatus();
+      }
+      return;
+    }
+    listEl.innerHTML = list.map((m) => managedCardHtml(m)).join('');
+    ensureManagedImagesLoaded(list);
+    if (state.tab === 'managed' && state.mapApi) {
+      list.forEach((m) => {
+        const b = managedToBuilding(m);
+        if (applyCachedCoordsTo(b)) { m.lat = b.lat; m.lng = b.lng; }
+      });
+      state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
+      state.mapApi.setBadges(state.activitiesByKey);
+      state.mapApi.setBuildings(managedMapItems(list), { totalMatched: list.length });
+      const key = [state.managed.query, state.managed.district, state.managed.grade, state.managed.workMode].join('|');
+      if (state.managed.lastKey !== key) {
+        state.managed.lastKey = key;
+        state.geo.fitPending = true;
+        cancelGeocodeScope('managed');
+      }
+      enqueueGeocode(list.map(managedToBuilding), 'managed');
+      pumpGeoQueue();
+      renderGeoStatus();
+      maybeFit();
+    }
+  };
+
   const renderSummary = () => {
     const elx = $('summary-bar');
     if (!elx) return;
@@ -697,7 +1193,8 @@
     const idx = state.index;
     const gen = idx.generatedAt ? new Date(idx.generatedAt) : null;
     const genLabel = gen && !isNaN(gen.getTime()) ? (gen.getFullYear() + '-' + String(gen.getMonth() + 1).padStart(2, '0') + '-' + String(gen.getDate()).padStart(2, '0')) : '';
-    elx.innerHTML = '서울 건축물대장 표제부 <b class="text-slate-700 tabular-nums">' + esc((idx.totalCount || 0).toLocaleString('ko-KR')) + '건</b> · ' +
+    const mng = state.managed.loaded ? '우리 물건 <b class="text-slate-700 tabular-nums">' + esc(state.managed.items.length) + '</b>개 · ' : '';
+    elx.innerHTML = mng + '서울 건축물대장 표제부 <b class="text-slate-700 tabular-nums">' + esc((idx.totalCount || 0).toLocaleString('ko-KR')) + '건</b> · ' +
       esc(idx.districtCount || (idx.districts || []).length) + '개 구 · ' + esc(fmtBytes(idx.totalBytes)) +
       (genLabel ? ' · 수집일 ' + esc(genLabel) : '') +
       ' · 출처: 국토교통부 건축물대장(건축HUB) 표제부';
@@ -710,6 +1207,8 @@
     const b = state.detail.building;
     if (!b) { modal.classList.add('hidden'); return; }
     const act = state.activitiesByKey.get(b.key);
+    const managed = managedByKey(b.key) || null;
+    if (managed) ensureManagedImagesLoaded([managed]);
     const f = state.detail.form || { type: 'call', date: Core.todayString(), content: '', proposalFile: null, error: '', busy: false };
     state.detail.form = f;
     const acts = Core.activitiesForBuilding(state.activities, b.key);
@@ -721,7 +1220,12 @@
     html += '<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">' +
       '<div class="min-w-0">' +
         '<div class="flex flex-wrap items-center gap-1.5">' +
-          '<span class="text-lg font-extrabold text-slate-900 break-words" data-testid="detail-name">' + esc(b.name || '(건물명 없음)') + '</span>' +
+          (managed
+            ? '<span class="text-lg font-extrabold text-slate-900 break-words" data-testid="detail-name">' + esc(managed.name || '(물건명 없음)') + '</span>' +
+              (managed.grade ? '<span data-testid="detail-grade" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + (Core.GRADE_BADGES[managed.grade] || 'bg-slate-100 text-slate-600 border-slate-200') + '">등급 ' + esc(managed.grade) + '</span>' : '') +
+              '<span data-testid="detail-mode" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + esc(Core.workModeMeta(managed.workMode).badge) + '">' + esc(managed.workMode || '') + '</span>' +
+              '<span class="text-[12px] font-bold text-slate-500 break-words">' + esc(b.name || '') + '</span>'
+            : '<span class="text-lg font-extrabold text-slate-900 break-words" data-testid="detail-name">' + esc(b.name || '(건물명 없음)') + '</span>') +
           listBadgesHtml(b, act) +
         '</div>' +
         '<div class="text-[13px] text-slate-600 mt-1 break-words">' + esc(b.road || '-') + '</div>' +
@@ -731,6 +1235,26 @@
       '</div>';
 
     html += '<div class="p-5 space-y-5">';
+    if (managed) {
+      const imgs = Array.isArray(managed.images) ? managed.images.filter((im) => im && im.fileId) : [];
+      const pf = managedProposalFile(managed);
+      html += '<div class="rounded-xl border border-fastfive-light/30 bg-fastfive-bg/40 p-3.5 space-y-2.5" data-testid="managed-panel">' +
+        '<div class="flex flex-wrap items-center justify-between gap-2">' +
+          '<div class="flex flex-wrap items-center gap-1.5">' +
+            '<span class="text-[12px] font-extrabold text-fastfive-main">우리 물건</span>' +
+            (managed.manager ? '<span class="text-[11px] text-slate-500">담당 ' + esc(managed.manager) + '</span>' : '') +
+          '</div>' +
+          '<div class="flex items-center gap-1.5">' +
+            (pf ? '<button type="button" data-action="open-proposal-file" data-key="' + esc(b.key) + '" data-actid="' + esc((managed.proposalFile && managed.proposalFile.fileId) ? '' : (state.activitiesByKey.get(b.key) && state.activitiesByKey.get(b.key).latestProposal ? state.activitiesByKey.get(b.key).latestProposal.id : '')) + '" class="px-2.5 py-1.5 bg-fastfive-main text-white text-[11px] font-bold rounded-lg hover:bg-fastfive-dark">제안서 열기 →</button>' : '') +
+            '<button type="button" data-action="edit-managed" data-id="' + esc(managed.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">수정</button>' +
+            '<button type="button" data-action="delete-managed" data-id="' + esc(managed.id || '') + '" class="px-2.5 py-1.5 bg-white border border-rose-200 text-rose-600 text-[11px] font-bold rounded-lg hover:bg-rose-50">삭제</button>' +
+          '</div>' +
+        '</div>' +
+        (managed.note ? '<div class="text-[12px] text-slate-700 whitespace-pre-wrap break-words">' + esc(managed.note) + '</div>' : '') +
+        (imgs.length ? '<div class="flex items-center gap-1.5 overflow-x-auto" data-testid="detail-images">' + imgs.map((im) => imageThumbHtml(managed, im)).join('') + '</div>' : '') +
+        (pf && pf.fileName && !(managed.proposalFile && managed.proposalFile.fileId) ? '<div class="text-[11px] text-slate-400">제안서: ' + esc(pf.fileName) + '</div>' : '') +
+        '</div>';
+    }
     html += '<div class="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-3">' +
       infoCell('구 · 법정동', esc(b.district) + ' · ' + esc(b.dong) + (b.bldDong ? ' · ' + esc(b.bldDong) : '')) +
       infoCell('주용도', esc(b.use || '-')) +
@@ -746,6 +1270,8 @@
 
     html += '<div class="flex flex-wrap items-center gap-2 text-[12px]">' +
       '<a href="index.html" target="_blank" rel="noopener" class="px-3 py-2 bg-slate-100 text-slate-700 font-bold rounded-lg hover:bg-slate-200">사업성검토 대시보드 새 창에서 열기 →</a>' +
+      (!managed && state.auth ? '<button type="button" data-action="open-manage-key" data-key="' + esc(b.key) + '" class="px-3 py-2 bg-fastfive-main text-white font-bold rounded-lg hover:bg-fastfive-dark">+ 우리 물건으로 등록</button>' : '') +
+      (!managed && !state.auth ? '<span class="text-slate-500">물건으로 등록하려면 Google 로그인이 필요합니다.</span>' : '') +
       '<span class="text-slate-400">제안서는 대시보드 [드라이브]에서 저장한 뒤 이 화면에서 연결할 수 있습니다.</span>' +
       '</div>';
 
@@ -905,12 +1431,29 @@
     sel.value = state.purpose;
   };
 
+  const renderTabs = () => {
+    const tab = state.tab === 'search' ? 'search' : 'managed';
+    const tm = $('tab-managed');
+    const ts = $('tab-search');
+    const on = 'px-4 py-2 rounded-lg text-xs font-extrabold bg-fastfive-main text-white';
+    const off = 'px-4 py-2 rounded-lg text-xs font-extrabold text-slate-600 hover:bg-slate-100';
+    if (tm) tm.className = tab === 'managed' ? on : off;
+    if (ts) ts.className = tab === 'search' ? on : off;
+    const mv = $('managed-view');
+    const sv = $('search-view');
+    if (mv) mv.classList.toggle('hidden', tab !== 'managed');
+    if (sv) sv.classList.toggle('hidden', tab !== 'search');
+  };
+
   const renderAll = () => {
     renderAuth();
     renderNotice();
     renderSummary();
+    renderTabs();
+    renderManaged();
     renderResults();
     if (state.detail.building) renderDetail();
+    if (state.manageForm) renderManageForm();
     if (state.picker.open) renderPicker();
   };
 
@@ -941,7 +1484,7 @@
     state.detail.form = null;
     const modal = $('detail-modal');
     if (modal) modal.classList.add('hidden');
-    if (!state.picker.open) document.body.classList.remove('modal-open');
+    if (!state.picker.open && !state.manageForm) document.body.classList.remove('modal-open');
     if (state.mapApi) state.mapApi.focus(null);
   };
 
@@ -962,10 +1505,13 @@
       renderPicker();
     }
   };
-  const openPicker = () => {
+  const openPicker = (target) => {
     if (!state.auth) { toast('제안서 목록을 불러오려면 Google 로그인이 필요합니다.'); return; }
-    if (!state.detail.building) return;
+    const tgt = target === 'managed' ? 'managed' : 'activity';
+    if (tgt === 'activity' && !state.detail.building) return;
+    if (tgt === 'managed' && !state.manageForm) return;
     state.picker.open = true;
+    state.picker.target = tgt;
     state.picker.query = '';
     renderPicker();
     if (!state.picker.items && !state.picker.loading) loadProjects();
@@ -974,18 +1520,29 @@
     state.picker.open = false;
     const modal = $('proposal-modal');
     if (modal) modal.classList.add('hidden');
-    if (!state.detail.building) document.body.classList.remove('modal-open');
+    if (!state.detail.building && !state.manageForm) document.body.classList.remove('modal-open');
   };
   const pickProject = (idx) => {
     const items = state.picker.visibleItems || [];
     const it = items[idx];
-    if (!it || !state.detail.form) return;
-    state.detail.form.proposalFile = {
+    if (!it) return;
+    const pf = {
       fileId: it.fileId || it.id,
       fileName: it.fileName || it.name || '',
       district: it.district || it.folderName || '',
       addressLabel: it.addressLabel || ''
     };
+    if (state.picker.target === 'managed') {
+      if (!state.manageForm) { closePicker(); return; }
+      state.manageForm.proposalFile = pf;
+      state.manageForm.error = '';
+      closePicker();
+      renderManageForm();
+      toast('제안서를 연결했습니다.');
+      return;
+    }
+    if (!state.detail.form) return;
+    state.detail.form.proposalFile = pf;
     state.detail.form.error = '';
     closePicker();
     renderDetail();
@@ -1001,6 +1558,226 @@
     const pf = detailProposalFile(act);
     if (!pf) { toast('연결된 제안서 파일이 없습니다.'); return; }
     window.open(Core.buildDashboardUrl(pf), '_blank', 'noopener');
+  };
+
+  // ── 우리 물건 등록·수정·삭제 ────────────────────────────────────
+  const openManaged = (m) => {
+    if (!m) return;
+    const pf = managedProposalFile(m);
+    if (pf && pf.fileId) { window.open(Core.buildDashboardUrl(pf), '_blank', 'noopener'); return; }
+    openDetail(managedToBuilding(m));
+  };
+  const onMapSelect = (item) => {
+    if (!item) return;
+    if (item._managedId) {
+      const m = state.managed.items.find((x) => x && x.id === item._managedId);
+      if (m) { openManaged(m); return; }
+    }
+    openDetail(item);
+  };
+
+  const openManageForm = (building, existing) => {
+    if (!state.auth) { toast('물건을 등록하려면 Google 로그인 후 다시 시도해 주세요.'); return; }
+    if (!building) return;
+    const m = existing || managedByKey(building.key);
+    const base = m ? managedToBuilding(m) : building;
+    const imgs = (m && Array.isArray(m.images) ? m.images : []).map((im) => ({
+      fileId: im.fileId || '', name: im.name || '',
+      role: im.role === 'highlight' ? 'highlight' : 'extra',
+      url: im.fileId ? (state.managed.imageUrls[im.fileId] || '') : '',
+      _newUrl: false
+    }));
+    state.manageForm = {
+      mode: m ? 'edit' : 'create',
+      recordId: m ? (m.id || '') : '',
+      buildingKey: base.key || '',
+      buildingName: base.name || '',
+      address: base.address || base.road || base.jibun || '',
+      jibun: base.jibun || '',
+      district: base.district || '',
+      dong: base.dong || '',
+      building: base,
+      name: m ? (m.name || '') : '',
+      grade: m ? (m.grade || '') : '',
+      workMode: m ? (m.workMode || '작업중') : '작업중',
+      manager: m ? (m.manager || '') : '',
+      note: m ? (m.note || '') : '',
+      proposalFile: (m && m.proposalFile) ? Object.assign({}, m.proposalFile) : null,
+      images: imgs,
+      existing: m || null,
+      busy: false,
+      error: ''
+    };
+    renderManageForm();
+  };
+
+  const closeManageForm = (saved) => {
+    const f = state.manageForm;
+    if (f && Array.isArray(f.images) && !saved) {
+      f.images.forEach((im) => { if (im && im._newUrl && im.url) { try { URL.revokeObjectURL(im.url); } catch (e) {} } });
+    }
+    state.manageForm = null;
+    const modal = $('manage-modal');
+    if (modal) modal.classList.add('hidden');
+    if (!state.detail.building && !state.picker.open) document.body.classList.remove('modal-open');
+  };
+
+  const renderManageForm = () => {
+    const modal = $('manage-modal');
+    const panel = $('manage-panel');
+    if (!modal || !panel) return;
+    const f = state.manageForm;
+    if (!f) { modal.classList.add('hidden'); return; }
+    const b = f.building || {};
+    const gradeOpts = '<option value="">등급 미지정</option>' + Core.GRADES.map((g) => '<option value="' + esc(g) + '"' + (f.grade === g ? ' selected' : '') + '>' + esc(g) + '</option>').join('');
+    const modeOpts = Core.WORK_MODES.map((w) => '<option value="' + esc(w.key) + '"' + (f.workMode === w.key ? ' selected' : '') + '>' + esc(w.key) + '</option>').join('');
+    const imgsHtml = f.images.map((im, i) => {
+      const url = im.url || (im.fileId ? (state.managed.imageUrls[im.fileId] || '') : '');
+      return '<div class="relative rounded-lg overflow-hidden border ' + (im.role === 'highlight' ? 'border-fastfive-main ring-2 ring-fastfive-main/30' : 'border-slate-200') + ' bg-slate-100 w-24 h-20 shrink-0" data-testid="manage-image">' +
+        (url ? '<img src="' + esc(url) + '" alt="" class="w-full h-full object-cover" />' : '<div class="w-full h-full flex items-center justify-center text-[10px] text-slate-400">이미지</div>') +
+        (im.role === 'highlight' ? '<span class="absolute left-1 top-1 px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[9px] font-extrabold">대표</span>' : '') +
+        '<div class="absolute inset-x-1 bottom-1 flex gap-1 justify-center">' +
+          (im.role !== 'highlight' ? '<button type="button" data-action="manage-set-highlight" data-idx="' + i + '" class="px-1.5 py-0.5 rounded bg-white/90 text-slate-700 text-[9px] font-bold hover:bg-white">대표로</button>' : '') +
+          '<button type="button" data-action="manage-remove-image" data-idx="' + i + '" class="px-1.5 py-0.5 rounded bg-white/90 text-rose-600 text-[9px] font-bold hover:bg-white">삭제</button>' +
+        '</div></div>';
+    }).join('');
+    const pf = f.proposalFile;
+    panel.innerHTML = '<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">' +
+      '<div><div class="text-lg font-extrabold text-slate-900" data-testid="manage-title">' + (f.mode === 'edit' ? '우리 물건 수정' : '우리 물건 등록') + '</div>' +
+      '<div class="text-[12px] text-slate-500 mt-0.5">건축물대장 정보는 자동으로 채워졌습니다. 물건명·등급·작업모드를 정해 저장하세요.</div></div>' +
+      '<button type="button" data-action="close-manage" class="w-8 h-8 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 font-bold" aria-label="닫기">✕</button></div>' +
+      '<div class="p-5 space-y-4">' +
+        '<div class="rounded-xl bg-fastfive-bg/50 border border-fastfive-light/30 p-3 text-[12px] space-y-1">' +
+          '<div class="font-extrabold text-slate-800">' + esc(b.name || '(건물명 없음)') + '</div>' +
+          '<div class="text-slate-600">' + esc(f.address || '-') + (f.jibun ? ' · 지번 ' + esc(f.jibun) : '') + '</div>' +
+          '<div class="text-slate-500 tabular-nums">' + esc(f.district || '') + ' · 연면적 ' + esc(Core.formatNumber(b.totArea, 1)) + '㎡ (' + esc(Core.formatNumber(Core.sqmToPyung(b.totArea), 1)) + '평) · 지상 ' + esc(b.floorsAbove) + '층 · ' + esc(b.use || '-') + ' · 사용승인 ' + esc(b.approved || '-') + '</div>' +
+          '<div class="text-[11px] text-slate-400 font-mono">관리번호 ' + esc(f.buildingKey || '') + '</div>' +
+        '</div>' +
+        '<div class="grid grid-cols-1 md:grid-cols-2 gap-3">' +
+          '<div class="md:col-span-2"><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-name">물건명 * <span class="font-normal text-slate-400">예: 강남4호점</span></label>' +
+            '<input id="mf-name" type="text" data-testid="manage-name" value="' + esc(f.name) + '" placeholder="우리끼리 부르는 물건 이름" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40" /></div>' +
+          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-grade">등급</label>' +
+            '<select id="mf-grade" data-testid="manage-grade" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white">' + gradeOpts + '</select></div>' +
+          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-mode">작업모드</label>' +
+            '<select id="mf-mode" data-testid="manage-mode" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white">' + modeOpts + '</select></div>' +
+          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-manager">담당자</label>' +
+            '<input id="mf-manager" type="text" value="' + esc(f.manager) + '" placeholder="담당자 이름" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white" /></div>' +
+          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1">제안서 JSON</label>' +
+            (pf ? '<div class="flex flex-wrap items-center gap-2 text-[12px]"><span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-fastfive-bg text-fastfive-main font-bold"><span class="px-1 rounded bg-white text-[10px]">' + esc(pf.district || '') + '</span>' + esc(pf.addressLabel || pf.fileName) + '</span>' +
+              '<button type="button" data-action="open-picker" data-target="managed" class="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-bold text-slate-600 hover:bg-slate-100">다른 제안서</button>' +
+              '<button type="button" data-action="manage-clear-proposal" class="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-bold text-slate-500 hover:bg-slate-100">연결 해제</button></div>'
+            : '<button type="button" data-action="open-picker" data-target="managed" class="px-3 py-2 bg-white border border-fastfive-main/40 text-fastfive-main text-xs font-bold rounded-lg hover:bg-fastfive-bg">드라이브에서 제안서 선택</button>') +
+          '</div>' +
+          '<div class="md:col-span-2"><label class="block text-[11px] font-bold text-slate-500 mb-1" for="mf-note">메모</label>' +
+            '<textarea id="mf-note" rows="2" placeholder="메모" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white">' + esc(f.note) + '</textarea></div>' +
+          '<div class="md:col-span-2">' +
+            '<div class="flex flex-wrap items-center justify-between gap-2 mb-1">' +
+              '<label class="text-[11px] font-bold text-slate-500" for="mf-images">이미지 <span class="font-normal text-slate-400">대표(하이라이트) 1장 · 투시도/사진 여러 장 (Google 드라이브 물건관리/이미지)</span></label>' +
+              '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer">' +
+                '<input id="mf-images" type="file" accept="image/*" multiple class="hidden" />+ 이미지 추가</label>' +
+            '</div>' +
+            '<div class="flex flex-wrap gap-2" data-testid="manage-images">' + (imgsHtml || '<div class="text-[11px] text-slate-400 py-2">이미지가 없습니다.</div>') + '</div>' +
+          '</div>' +
+        '</div>' +
+        (f.error ? '<div data-testid="manage-error" class="text-[12px] font-bold text-rose-600">' + esc(f.error) + '</div>' : '') +
+        '<div class="flex flex-wrap items-center justify-between gap-2 pt-1">' +
+          '<div>' + (f.mode === 'edit' ? '<button type="button" data-action="delete-managed" data-id="' + esc(f.recordId) + '" class="px-3 py-2 bg-white border border-rose-200 text-rose-600 text-xs font-bold rounded-lg hover:bg-rose-50">물건 삭제</button>' : '') + '</div>' +
+          '<div class="flex items-center gap-2">' +
+            '<button type="button" data-action="close-manage" class="px-3.5 py-2 bg-slate-100 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-200">취소</button>' +
+            '<button type="button" data-action="save-managed" id="save-managed-btn" data-testid="manage-save" class="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark disabled:opacity-50"' + (f.busy ? ' disabled' : '') + '>' + (f.busy ? '저장 중…' : (f.mode === 'edit' ? '수정 저장' : '물건 등록')) + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    modal.classList.remove('hidden');
+    document.body.classList.add('modal-open');
+  };
+
+  const saveManagedForm = async () => {
+    const f = state.manageForm;
+    if (!f || f.busy) return;
+    if (!state.auth) { f.error = 'Google 로그인이 필요합니다.'; renderManageForm(); return; }
+    const v = Core.validateManagedInput({ name: f.name, workMode: f.workMode, grade: f.grade });
+    if (!v.ok) { f.error = v.message; renderManageForm(); return; }
+    f.busy = true;
+    f.error = '';
+    renderManageForm();
+    try {
+      const api = driveApi();
+      const imagesOut = [];
+      for (let i = 0; i < f.images.length; i++) {
+        const im = f.images[i];
+        if (!im.fileId && im._file) {
+          const up = await api.uploadManagedImage(im._file);
+          im.fileId = up.fileId;
+          im.name = up.name || im.name;
+          delete im._file;
+          if (im.url) { state.managed.imageUrls[up.fileId] = im.url; im._newUrl = false; }
+        }
+        if (im.fileId) imagesOut.push({ fileId: im.fileId, name: im.name || '', role: im.role === 'highlight' ? 'highlight' : 'extra' });
+      }
+      if (imagesOut.length && !imagesOut.some((x) => x.role === 'highlight')) imagesOut[0].role = 'highlight';
+      const b = f.building || {};
+      const record = {
+        id: f.recordId || undefined,
+        buildingKey: f.buildingKey,
+        name: String(f.name || '').trim(),
+        buildingName: f.buildingName || b.name || '',
+        address: f.address || b.address || '',
+        jibun: f.jibun || b.jibun || '',
+        district: f.district || b.district || '',
+        dong: f.dong || b.dong || '',
+        grade: f.grade || '',
+        workMode: f.workMode || '작업중',
+        manager: String(f.manager || '').trim(),
+        note: String(f.note || '').trim(),
+        snapshot: {
+          use: b.use || '', totArea: Number(b.totArea) || 0, platArea: Number(b.platArea) || 0, archArea: Number(b.archArea) || 0,
+          floorsAbove: Number(b.floorsAbove) || 0, floorsBelow: Number(b.floorsBelow) || 0,
+          approved: b.approved || '', height: Number(b.height) || 0, households: Number(b.households) || 0
+        },
+        proposalFile: f.proposalFile || null,
+        images: imagesOut,
+        createdBy: (f.existing && f.existing.createdBy) ? f.existing.createdBy : state.auth.email,
+        updatedBy: state.auth.email
+      };
+      if (b.lat != null && b.lng != null) { record.lat = b.lat; record.lng = b.lng; }
+      const res = await api.saveManagedProperty(record);
+      const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items;
+      state.managed.items = props.map((p) => Object.assign({}, p));
+      state.managed.loaded = true;
+      closeManageForm(true);
+      toast('물건을 저장했습니다.');
+      ensureManagedImagesLoaded(state.managed.items);
+      renderAll();
+      if (state.detail.building && state.detail.building.key === f.buildingKey) renderDetail();
+    } catch (err) {
+      if (handleAuthError(err)) { f.busy = false; return; }
+      f.busy = false;
+      f.error = '저장하지 못했습니다: ' + errorText(err);
+      renderManageForm();
+    }
+  };
+
+  const deleteManagedById = async (id) => {
+    if (!state.auth) return;
+    const m = state.managed.items.find((x) => x && x.id === id);
+    if (!m) return;
+    if (!window.confirm("'" + (m.name || m.buildingName || '물건') + "'을(를) 우리 물건 목록에서 삭제할까요? (활동 기록은 남습니다)")) return;
+    const f = state.manageForm;
+    try {
+      const res = await driveApi().deleteManagedProperty(id);
+      const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items.filter((x) => x.id !== id);
+      state.managed.items = props.map((p) => Object.assign({}, p));
+      if (f && f.recordId === id) closeManageForm(true);
+      toast('물건을 삭제했습니다.');
+      renderAll();
+      if (state.detail.building && state.detail.building.key === m.buildingKey) renderDetail();
+    } catch (err) {
+      if (handleAuthError(err)) return;
+      const msg = '삭제하지 못했습니다: ' + errorText(err);
+      if (state.manageForm && state.manageForm.recordId === id) { state.manageForm.error = msg; state.manageForm.busy = false; renderManageForm(); }
+      else toast(msg);
+    }
   };
 
   // ── 활동 저장 ───────────────────────────────────────────────────
@@ -1145,6 +1922,67 @@
       return;
     }
     if (action === 'reload-activities') { loadActivities(); return; }
+    if (action === 'set-tab') {
+      const tab = target.getAttribute('data-tab') === 'search' ? 'search' : 'managed';
+      if (state.tab !== tab) {
+        state.tab = tab;
+        state.geo.fitPending = true;
+        cancelGeocodeScope(tab === 'managed' ? 'search' : 'managed');
+        renderAll();
+      }
+      return;
+    }
+    if (action === 'reload-managed') { loadManagedProperties(); return; }
+    if (action === 'open-managed') {
+      const id = target.getAttribute('data-id');
+      const m = state.managed.items.find((x) => x && x.id === id);
+      if (m) openManaged(m);
+      return;
+    }
+    if (action === 'open-managed-detail') {
+      const id = target.getAttribute('data-id');
+      const m = state.managed.items.find((x) => x && x.id === id);
+      if (m) openDetail(managedToBuilding(m));
+      return;
+    }
+    if (action === 'edit-managed') {
+      const id = target.getAttribute('data-id');
+      const m = state.managed.items.find((x) => x && x.id === id);
+      if (m) openManageForm(managedToBuilding(m), m);
+      return;
+    }
+    if (action === 'open-manage-key') {
+      const b = findBuildingByKey(target.getAttribute('data-key'));
+      if (b) openManageForm(b);
+      return;
+    }
+    if (action === 'delete-managed') { deleteManagedById(target.getAttribute('data-id')); return; }
+    if (action === 'close-manage') { closeManageForm(false); return; }
+    if (action === 'save-managed') { saveManagedForm(); return; }
+    if (action === 'manage-set-highlight') {
+      const f = state.manageForm;
+      if (!f) return;
+      const idx = Number(target.getAttribute('data-idx'));
+      if (isFinite(idx) && f.images[idx]) { f.images.forEach((im, i) => { im.role = i === idx ? 'highlight' : 'extra'; }); renderManageForm(); }
+      return;
+    }
+    if (action === 'manage-remove-image') {
+      const f = state.manageForm;
+      if (!f) return;
+      const idx = Number(target.getAttribute('data-idx'));
+      if (isFinite(idx) && f.images[idx]) {
+        const rem = f.images[idx];
+        if (rem && rem._newUrl && rem.url) { try { URL.revokeObjectURL(rem.url); } catch (e) {} }
+        f.images.splice(idx, 1);
+        if (f.images.length && !f.images.some((im) => im.role === 'highlight')) f.images[0].role = 'highlight';
+        renderManageForm();
+      }
+      return;
+    }
+    if (action === 'manage-clear-proposal') {
+      if (state.manageForm) { state.manageForm.proposalFile = null; renderManageForm(); }
+      return;
+    }
     if (action === 'open-detail') {
       const idx = Number(target.getAttribute('data-idx'));
       const b = state.pageItems[idx];
@@ -1190,7 +2028,7 @@
       renderDetail();
       return;
     }
-    if (action === 'open-picker') { openPicker(); return; }
+    if (action === 'open-picker') { openPicker(target.getAttribute('data-target')); return; }
     if (action === 'close-picker') { closePicker(); return; }
     if (action === 'reload-projects') { loadProjects(); return; }
     if (action === 'pick-project') {
@@ -1284,9 +2122,50 @@
         }
       });
     }
+    // 우리 물건 필터
+    const mq = $('m-query');
+    if (mq) mq.addEventListener('input', () => { state.managed.query = mq.value || ''; renderManaged(); });
+    ['m-district', 'm-grade', 'm-mode'].forEach((id) => {
+      const elx = $(id);
+      if (elx) elx.addEventListener('change', () => {
+        state.managed.district = ($('m-district') && $('m-district').value) || 'ALL';
+        state.managed.grade = ($('m-grade') && $('m-grade').value) || '';
+        state.managed.workMode = ($('m-mode') && $('m-mode').value) || '';
+        renderManaged();
+      });
+    });
+    // 물건 등록·수정 폼 입력
+    const managePanel = $('manage-panel');
+    if (managePanel) {
+      managePanel.addEventListener('input', (e) => {
+        const f = state.manageForm;
+        if (!f) return;
+        if (e.target.id === 'mf-name') f.name = e.target.value;
+        else if (e.target.id === 'mf-manager') f.manager = e.target.value;
+        else if (e.target.id === 'mf-note') f.note = e.target.value;
+      });
+      managePanel.addEventListener('change', (e) => {
+        const f = state.manageForm;
+        if (!f) return;
+        if (e.target.id === 'mf-grade') f.grade = e.target.value;
+        else if (e.target.id === 'mf-mode') f.workMode = e.target.value;
+        else if (e.target.id === 'mf-images') {
+          const files = Array.prototype.slice.call(e.target.files || []);
+          files.forEach((file) => {
+            if (!file || !/^image\//.test(file.type || '')) return;
+            if (file.size > 15 * 1024 * 1024) { toast('이미지 한 장은 15MB 이하만 올릴 수 있습니다.'); return; }
+            const url = URL.createObjectURL(file);
+            f.images.push({ fileId: '', name: file.name || 'image', role: f.images.length ? 'extra' : 'highlight', url: url, _file: file, _newUrl: true });
+          });
+          e.target.value = '';
+          renderManageForm();
+        }
+      });
+    }
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       if (state.picker.open) closePicker();
+      else if (state.manageForm) closeManageForm(false);
       else if (state.detail.building) closeDetail();
     });
   };
@@ -1306,10 +2185,11 @@
   };
 
   const init = async () => {
+    state.geo.cache = readGeoCache();
     bindEvents();
     initAuth();
     if (MapMod && $('map-root')) {
-      try { state.mapApi = MapMod.create($('map-root'), { onSelect: openDetail }); } catch (e) { state.mapApi = null; }
+      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
     await loadIndex();
@@ -1329,11 +2209,15 @@
     }
     renderDistrictSelect();
     renderPurposeSelect();
+    renderManagedSelects();
     readFiltersFromInputs();
     renderAll();
     if (state.index) applyDistrictPolicy();
     renderAll();
-    if (state.auth && !state.activitiesLoaded && !state.activitiesLoading) loadActivities();
+    if (state.auth) {
+      if (!state.activitiesLoaded && !state.activitiesLoading) loadActivities();
+      if (!state.managed.loaded && !state.managed.loading) loadManagedProperties();
+    }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

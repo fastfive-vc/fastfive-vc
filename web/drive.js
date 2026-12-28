@@ -49,7 +49,11 @@
     LIST_FIELDS: 'id,name,parents,modifiedTime',
     ACTIVITY_FOLDER_NAME: '영업활동',
     ACTIVITY_FILE_NAME: '활동기록.json',
-    ACTIVITY_MAX_ATTEMPTS: 4
+    ACTIVITY_MAX_ATTEMPTS: 4,
+    MANAGED_FOLDER_NAME: '물건관리',
+    MANAGED_FILE_NAME: '물건목록.json',
+    MANAGED_IMAGE_FOLDER_NAME: '이미지',
+    MANAGED_MAX_ATTEMPTS: 4
   };
 
   // 서울특별시 25개 자치구 (주소 문자열에서 우선 탐색)
@@ -360,9 +364,9 @@
       return exact.length ? exact[0] : null;
     };
 
-    // 구 폴더 (없으면 create=true 일 때 folders.create = POST /files + mimeType folder)
-    const ensureDistrictFolder = async (district, create) => {
-      const found = await findChildFolder(rootFolderId, district);
+    // 부모 폴더 아래 이름이 정확히 같은 폴더(없으면 create=true 일 때 folders.create)
+    const ensureChildFolder = async (parentId, name, create) => {
+      const found = await findChildFolder(parentId, name);
       if (found || !create) return found;
       const res = await request(apiUrl(CFG.API_BASE, '/files', {
         supportsAllDrives: 'true',
@@ -370,14 +374,17 @@
       }), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-        body: JSON.stringify({ name: district, mimeType: CFG.FOLDER_MIME, parents: [rootFolderId] })
+        body: JSON.stringify({ name: name, mimeType: CFG.FOLDER_MIME, parents: [parentId] })
       });
       const json = await res.json();
       return {
-        id: json.id, name: json.name || district,
-        parents: json.parents || [rootFolderId], modifiedTime: json.modifiedTime || null
+        id: json.id, name: json.name || name,
+        parents: json.parents || [parentId], modifiedTime: json.modifiedTime || null
       };
     };
+
+    // 구 폴더 (없으면 create=true 일 때 folders.create = POST /files + mimeType folder)
+    const ensureDistrictFolder = async (district, create) => ensureChildFolder(rootFolderId, district, create);
 
     // 구 폴더 안의 버전 파일 목록 (정렬: 최신 날짜·가장 높은 버전 우선)
     const listVersionFiles = async (folderId) => {
@@ -897,13 +904,154 @@
       throw lastErr || new Error('활동 기록을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
     };
 
+    // ── 물건관리(물건목록.json + 이미지) ──────────────────────────
+    const findManagedFile = async (folderId) => {
+      const files = await listFiles("'" + escapeQueryValue(folderId) + "' in parents and name contains '" +
+        escapeQueryValue(CFG.MANAGED_FILE_NAME) + "' and trashed = false");
+      const exact = (files || []).filter((f) => f && f.name === CFG.MANAGED_FILE_NAME);
+      return exact.length ? exact[0] : null;
+    };
+
+    const ensureManagedFile = async () => {
+      const folder = await ensureChildFolder(rootFolderId, CFG.MANAGED_FOLDER_NAME, true);
+      let file = await findManagedFile(folder.id);
+      let created = false;
+      if (!file) {
+        const initial = { version: 1, updatedAt: now().toISOString(), properties: [] };
+        file = await createJsonFile(folder.id, CFG.MANAGED_FILE_NAME, JSON.stringify(initial, null, 2), 'FASTFIVE 물건관리 목록');
+        created = true;
+      }
+      return { folderId: folder.id, folderUrl: driveFolderUrl(folder.id), fileId: file.id, fileName: file.name || CFG.MANAGED_FILE_NAME, created: created };
+    };
+
+    const readManagedRaw = async () => {
+      const ens = await ensureManagedFile();
+      const meta = await getFileMeta(ens.fileId);
+      const text = await readFileText(ens.fileId);
+      let parsed;
+      try { parsed = JSON.parse(text); } catch (err) { throw new Error('물건목록.json 형식이 올바르지 않습니다: ' + err); }
+      return { folderId: ens.folderId, fileId: ens.fileId, fileName: ens.fileName, etag: meta.etag || '', modifiedTime: meta.modifiedTime || null, data: normalizeManagedData(parsed) };
+    };
+
+    const readManagedProperties = async () => {
+      const cur = await readManagedRaw();
+      return {
+        ok: true, action: 'managed-properties',
+        folderId: cur.folderId, fileId: cur.fileId, fileName: cur.fileName,
+        modifiedTime: cur.modifiedTime, count: cur.data.properties.length, data: cur.data
+      };
+    };
+
+    // 물건 등록·수정(upsert) — buildingKey(또는 id) 같은 기록이 있으면 갱신, 없으면 새로 추가. ETag 재시도.
+    const saveManagedProperty = async (record) => {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('물건 정보가 올바르지 않습니다.');
+      const rec = Object.assign({}, record);
+      if (!rec.buildingKey && !rec.id) throw new Error('물건 기록에는 건물 관리번호(buildingKey)가 필요합니다.');
+      if (!rec.id) rec.id = 'prp_' + now().getTime().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      if (!rec.createdAt) rec.createdAt = now().toISOString();
+      rec.updatedAt = now().toISOString();
+      let lastErr = null;
+      for (let attempt = 1; attempt <= CFG.MANAGED_MAX_ATTEMPTS; attempt++) {
+        const cur = await readManagedRaw();
+        const properties = cur.data.properties.slice();
+        const idx = properties.findIndex((p) => p && ((p.id && p.id === rec.id) || (rec.buildingKey && p.buildingKey === rec.buildingKey)));
+        if (idx >= 0) {
+          const prev = properties[idx];
+          rec.id = prev.id || rec.id;
+          if (!rec.createdAt) rec.createdAt = prev.createdAt || rec.createdAt;
+          if (!rec.createdBy) rec.createdBy = prev.createdBy || '';
+          properties[idx] = Object.assign({}, prev, rec);
+        } else {
+          properties.push(rec);
+        }
+        const nextData = { version: 1, updatedAt: now().toISOString(), properties: properties };
+        try {
+          const saved = await updateFileText(cur.fileId, JSON.stringify(nextData, null, 2), { etag: cur.etag });
+          return {
+            ok: true, action: 'managed-save', record: rec,
+            folderId: cur.folderId, fileId: cur.fileId, modifiedTime: saved.modifiedTime || null,
+            count: properties.length, attempts: attempt, data: nextData
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'CONFLICT') continue;
+          throw err;
+        }
+      }
+      throw lastErr || new Error('물건 정보를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    };
+
+    const deleteManagedProperty = async (id) => {
+      const targetId = String(id || '').trim();
+      if (!targetId) throw new Error('삭제할 물건 ID가 없습니다.');
+      let lastErr = null;
+      for (let attempt = 1; attempt <= CFG.MANAGED_MAX_ATTEMPTS; attempt++) {
+        const cur = await readManagedRaw();
+        const properties = cur.data.properties.filter((p) => p && p.id !== targetId);
+        const nextData = { version: 1, updatedAt: now().toISOString(), properties: properties };
+        try {
+          const saved = await updateFileText(cur.fileId, JSON.stringify(nextData, null, 2), { etag: cur.etag });
+          return {
+            ok: true, action: 'managed-delete', deletedId: targetId,
+            fileId: cur.fileId, modifiedTime: saved.modifiedTime || null,
+            count: properties.length, attempts: attempt, data: nextData
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'CONFLICT') continue;
+          throw err;
+        }
+      }
+      throw lastErr || new Error('물건 정보를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    };
+
+    // '물건관리/이미지' 폴더(없으면 생성)
+    const ensureManagedImageFolder = async () => {
+      const managed = await ensureChildFolder(rootFolderId, CFG.MANAGED_FOLDER_NAME, true);
+      return await ensureChildFolder(managed.id, CFG.MANAGED_IMAGE_FOLDER_NAME, true);
+    };
+
+    // 이미지 업로드 — multipart/related(metadata + binary)
+    const uploadManagedImage = async (file) => {
+      if (!file) throw new Error('업로드할 이미지가 없습니다.');
+      const folder = await ensureManagedImageFolder();
+      const name = String(file.name || ('image_' + Date.now())).replace(/[\\/:*?"<>|]/g, '_');
+      const mimeType = String(file.type || 'application/octet-stream');
+      const boundary = 'fastfive_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      const metadata = { name: name, mimeType: mimeType, parents: [folder.id], description: 'FASTFIVE 물건관리 이미지' };
+      const head = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(metadata) +
+        '\r\n--' + boundary + '\r\nContent-Type: ' + mimeType + '\r\n\r\n';
+      const tail = '\r\n--' + boundary + '--';
+      const body = new Blob([head, file, tail], { type: 'multipart/related; boundary=' + boundary });
+      const res = await request(apiUrl(CFG.UPLOAD_BASE, '/files', {
+        uploadType: 'multipart', supportsAllDrives: 'true', fields: CFG.LIST_FIELDS
+      }), { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body: body });
+      const json = await res.json();
+      return {
+        fileId: json.id, name: json.name || name, mimeType: mimeType,
+        size: Number(file.size) || 0, modifiedTime: json.modifiedTime || null, fileUrl: driveFileUrl(json.id)
+      };
+    };
+
+    // 이미지 본문(Blob) 조회 — 페이지에서 URL.createObjectURL 로 표시한다
+    const fetchFileBlob = async (fileId) => {
+      const id = String(fileId || '').trim();
+      if (!id) throw new Error('파일 ID가 없습니다.');
+      const res = await request(apiUrl(CFG.API_BASE, '/files/' + encodeURIComponent(id), { alt: 'media', supportsAllDrives: 'true' }), { method: 'GET' });
+      if (typeof res.blob === 'function') return await res.blob();
+      if (typeof res.arrayBuffer === 'function') return new Blob([await res.arrayBuffer()]);
+      return await res.text();
+    };
+
     return {
       accessToken, rootFolderId, sharedDriveId, now,
-      listFiles, findChildFolder, ensureDistrictFolder, listVersionFiles, mapLimit,
+      listFiles, findChildFolder, ensureDistrictFolder, ensureChildFolder, listVersionFiles, mapLimit,
       resolveInFolder, resolveAcrossDistricts, listSavedProjects, readFileText,
       listDistrictFolders, listFolderProjects, searchSavedProjects,
       loadSavedProject, load, save,
-      ensureActivityFile, readActivities, addActivity
+      ensureActivityFile, readActivities, addActivity,
+      ensureManagedFile, readManagedProperties, saveManagedProperty, deleteManagedProperty,
+      uploadManagedImage, fetchFileBlob
     };
   };
 
@@ -921,9 +1069,24 @@
     };
   };
 
+  // 물건목록.json 내용 정리 — { version, updatedAt, properties: [] } 형태로 맞춘다
+  const normalizeManagedData = (raw) => {
+    if (raw === undefined || raw === null || raw === '') return { version: 1, updatedAt: '', properties: [] };
+    if (Array.isArray(raw)) return { version: 1, updatedAt: '', properties: raw.slice() };
+    if (typeof raw !== 'object') throw new Error('물건목록.json 형식이 올바르지 않습니다.');
+    const properties = Array.isArray(raw.properties) ? raw.properties.slice() : null;
+    if (!properties) throw new Error('물건목록.json 형식이 올바르지 않습니다. (properties 배열이 없습니다)');
+    return {
+      version: Number(raw.version) || 1,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      properties: properties
+    };
+  };
+
   const api = {
     CFG, SEOUL_GU,
     normalizeActivitiesData: normalizeActivitiesData,
+    normalizeManagedData: normalizeManagedData,
     districtOf, cleanDistrictParam, isDistrictFolderName, sanitizeSlug, slugOfData, slugOfAddress,
     dateStamp, versionFileName, parseVersionFile, sortVersionFiles, sortSavedItemsByName, nextVersion,
     slugToAddressLabel, versionDateLabel, filterSavedProjects,

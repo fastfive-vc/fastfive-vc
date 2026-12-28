@@ -299,5 +299,21 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   }
 }
 
+// ── 7. 우리 물건 관리(등급·작업모드·주소 지오코딩 검색어) ──
+{
+  check('작업모드 6종 순서', core.WORK_MODES.map((w) => w.key).join(',') === '작업중,설계중,건축중,보류,건축완료,입점완료', core.WORK_MODES.map((w) => w.key).join(','));
+  check('작업모드 short·color', core.workModeMeta('설계중').short === '설계' && core.workModeMeta('입점완료').short === '입점' && core.workModeMeta('없는모드').key === '작업중');
+  check('등급 목록 A·B·C·N·FF·D', core.GRADES.join(',') === 'A,B,C,N,FF,D');
+  check('등급 색·배지', core.gradeColor('A') === '#EF4444' && core.gradeColor('FF') === '#2563EB' && core.GRADE_BADGES.FF.indexOf('blue') >= 0);
+  check('물건 입력 검증: 물건명 필수', core.validateManagedInput({ name: '' }).ok === false && core.validateManagedInput({ name: '  ' }).message === '물건명을 입력해 주세요.');
+  check('물건 입력 검증: 작업모드·등급', core.validateManagedInput({ name: '강남4호점', workMode: '설계중', grade: 'A' }).ok === true && core.validateManagedInput({ name: 'x', workMode: '이상한모드' }).ok === false && core.validateManagedInput({ name: 'x', grade: 'Z' }).ok === false);
+
+  const g1 = core.geocodeQueryFor({ road: '서울특별시 강남구 개포로109길 69 (개포동)', jibun: '서울특별시 강남구 개포동 12-2번지' });
+  check('지오코딩 검색어: 도로명 우선 + 괄호 동 제거', g1 && g1.type === 'road' && g1.query === '서울특별시 강남구 개포로109길 69', JSON.stringify(g1));
+  const g2 = core.geocodeQueryFor({ road: '', jibun: '서울특별시 강남구 개포동 12-2번지' });
+  check('지오코딩 검색어: 도로명 없으면 지번(parcel)·번지 제거', g2 && g2.type === 'parcel' && g2.query === '서울특별시 강남구 개포동 12-2', JSON.stringify(g2));
+  check('지오코딩 검색어: 주소 없음 → null', core.geocodeQueryFor({}) === null && core.geocodeQueryFor(null) === null);
+}
+
 console.log('\nchecks=' + total + ' fails=' + failed);
 process.exitCode = failed > 0 ? 1 : 0;

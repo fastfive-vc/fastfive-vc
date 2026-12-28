@@ -1705,7 +1705,7 @@ function App() {
   const [driveOpenId, setDriveOpenId] = useState(null);
   const driveTokenClientRef = useRef(null);
   const drivePendingRef = useRef(null);
-  // ?driveFile=<fileId>&district=<구>&fileName=<파일명> — 건축물대장 물건찾기(leads.html)의 [제안서 열기]로 들어올 때
+  // ?driveFile=<fileId>&district=<구>&fileName=<파일명> — 물건관리(leads.html)의 [제안서 열기]로 들어올 때
   const readDriveFileParam = () => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -8310,9 +8310,9 @@ function App() {
     className: "px-3.5 py-2 bg-fastfive-bg text-fastfive-main text-xs font-bold rounded-lg hover:bg-fastfive-light/20 flex items-center gap-1.5",
     "data-testid": "leads-link"
   }, /*#__PURE__*/React.createElement(Icon, {
-    name: "search",
+    name: "building-2",
     size: 14
-  }), " \uAC74\uCD95\uBB3C\uB300\uC7A5 \uAC80\uC0C9"), /*#__PURE__*/React.createElement("button", {
+  }), " \uBB3C\uAC74\uAD00\uB9AC"), /*#__PURE__*/React.createElement("button", {
     onClick: () => fileInputRef.current.click(),
     className: "px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
   }, /*#__PURE__*/React.createElement(Icon, {

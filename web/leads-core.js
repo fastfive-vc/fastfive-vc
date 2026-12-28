@@ -30,6 +30,38 @@
   ];
   const ACTIVITY_TYPE_KEYS = ACTIVITY_TYPES.map((t) => t.key);
 
+  // 우리가 관리하는 물건의 작업모드 — 진행 단계
+  const WORK_MODES = [
+    { key: '작업중', short: '작업', color: '#2563EB', badge: 'bg-blue-50 text-blue-700 border-blue-200' },
+    { key: '설계중', short: '설계', color: '#7C3AED', badge: 'bg-violet-50 text-violet-700 border-violet-200' },
+    { key: '건축중', short: '건축', color: '#D97706', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
+    { key: '보류', short: '보류', color: '#64748B', badge: 'bg-slate-100 text-slate-600 border-slate-200' },
+    { key: '건축완료', short: '완료', color: '#0E9F6E', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    { key: '입점완료', short: '입점', color: '#10543D', badge: 'bg-fastfive-main text-white border-fastfive-main' }
+  ];
+  const WORK_MODE_KEYS = WORK_MODES.map((m) => m.key);
+  const workModeMeta = (mode) => WORK_MODES.find((m) => m.key === mode) || WORK_MODES[0];
+
+  // 등급 (PBF Admin 과 같은 구분: A·B·C·N·FF·D, 미지정 허용)
+  const GRADES = ['A', 'B', 'C', 'N', 'FF', 'D'];
+  const GRADE_COLORS = { A: '#EF4444', B: '#F59E0B', C: '#0F172A', N: '#0F172A', FF: '#2563EB', D: '#94A3B8' };
+  const GRADE_BADGES = {
+    A: 'bg-rose-50 text-rose-700 border-rose-200', B: 'bg-amber-50 text-amber-700 border-amber-200',
+    C: 'bg-slate-900 text-white border-slate-900', N: 'bg-slate-800 text-white border-slate-800',
+    FF: 'bg-blue-50 text-blue-700 border-blue-200', D: 'bg-slate-100 text-slate-600 border-slate-200'
+  };
+  const gradeColor = (g) => GRADE_COLORS[g] || '#94A3B8';
+
+  const validateManagedInput = (input) => {
+    const name = toStr(input && input.name).trim();
+    if (!name) return { ok: false, message: '물건명을 입력해 주세요.' };
+    const mode = toStr(input && input.workMode).trim();
+    if (mode && WORK_MODE_KEYS.indexOf(mode) < 0) return { ok: false, message: '작업모드가 올바르지 않습니다.' };
+    const grade = toStr(input && input.grade).trim();
+    if (grade && GRADES.indexOf(grade) < 0) return { ok: false, message: '등급이 올바르지 않습니다.' };
+    return { ok: true, message: '' };
+  };
+
   const SORT_OPTIONS = [
     { key: 'areaDesc', label: '연면적 큰 순' },
     { key: 'areaAsc', label: '연면적 작은 순' },
@@ -395,12 +427,32 @@
   // 데이터 파일 URL (index.json 기준)
   const districtFileUrl = (basePath, file) => toStr(basePath).replace(/\/+$/, '') + '/' + encodeURIComponent(toStr(file));
 
+  // 주소 지오코딩용 검색어 — 도로명주소가 있으면 도로명(road), 없으면 지번(parcel).
+  // 끝의 ' (동)' 표기와 '번지' 접미사는 제거해 지오코더가 알아듣기 쉬운 형태로 만든다.
+  const geocodeQueryFor = (building) => {
+    const b = building || {};
+    const useRoad = !!(b.road && toStr(b.road).trim());
+    const clean = (v) => toStr(v).replace(/\s*\([^)]*\)\s*$/, '').replace(/번지\s*$/, '').trim();
+    let query = clean(useRoad ? b.road : (b.jibun || b.address || ''));
+    if (!query) query = clean(b.address || '');
+    if (!query) return null;
+    return { query: query, type: useRoad ? 'road' : 'parcel' };
+  };
+
   return {
     COLUMNS: COLUMNS,
     SQM_TO_PYUNG: SQM_TO_PYUNG,
     PYUNG_TO_SQM: PYUNG_TO_SQM,
     ACTIVITY_TYPES: ACTIVITY_TYPES,
     ACTIVITY_TYPE_KEYS: ACTIVITY_TYPE_KEYS,
+    WORK_MODES: WORK_MODES,
+    WORK_MODE_KEYS: WORK_MODE_KEYS,
+    workModeMeta: workModeMeta,
+    GRADES: GRADES,
+    GRADE_COLORS: GRADE_COLORS,
+    GRADE_BADGES: GRADE_BADGES,
+    gradeColor: gradeColor,
+    validateManagedInput: validateManagedInput,
     SORT_OPTIONS: SORT_OPTIONS,
     sqmToPyung: sqmToPyung,
     pyungToSqm: pyungToSqm,
@@ -425,6 +477,7 @@
     buildActivityRecord: buildActivityRecord,
     buildDashboardUrl: buildDashboardUrl,
     detectDistrictFromQuery: detectDistrictFromQuery,
-    districtFileUrl: districtFileUrl
+    districtFileUrl: districtFileUrl,
+    geocodeQueryFor: geocodeQueryFor
   };
 });
