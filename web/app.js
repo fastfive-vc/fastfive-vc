@@ -2431,7 +2431,11 @@ function App() {
     if (!force && siteMapManualRef.current) return '';
     if (!/(특별시|광역시|구|동|로|길|번지)/.test(raw)) return '';
     const norm = siteMapAddrNorm(raw);
-    if (!force && siteMapImg && siteMapAddrRef.current === norm) return siteMapImg;
+    if (!force && siteMapImg && siteMapAddrRef.current === norm) {
+      // 제안서 위치도 칸은 정사각형 — 예전에 가로로(1200×560) 만든 자동 위치도는 정사각형으로 다시 만든다
+      const dims = await loadImageNaturalSize(siteMapImg);
+      if (dims && dims.w > 0 && dims.h > 0 && Math.abs(dims.w - dims.h) <= Math.max(dims.w, dims.h) * 0.03) return siteMapImg;
+    }
     siteMapBusyRef.current = true;
     setSiteMapMsg({
       type: 'info',
@@ -2440,7 +2444,8 @@ function App() {
     try {
       const key = apiKeys && apiKeys.vworld || EMBEDDED_SITE_API_KEYS.vworld;
       const pt = await geocodeAddressVworld(raw, key);
-      const url = await captureNaverMap(pt.lat, pt.lng, 16, 1200, 560);
+      // 제안서·매각자료의 위치도 슬롯(정사각형)에 꽉 차게 정사각형으로 캡처한다
+      const url = await captureNaverMap(pt.lat, pt.lng, 16, 1000, 1000);
       applySiteMap(url, 'NAVER', norm, false);
       setSiteMapMsg({
         type: 'ok',
