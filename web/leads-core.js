@@ -267,8 +267,34 @@
   // ── 활동 요약 ──────────────────────────────────────────────────
   const isProposalActivity = (a) => !!a && (a.type === 'proposal' || !!a.proposalFile);
 
+  const pad2 = (n) => String(n).padStart(2, '0');
+  // 현재 시각의 HH:MM (브라우저/실행 환경의 지역 시각)
+  const nowTimeString = (date) => {
+    const d = date instanceof Date ? date : new Date(date === undefined ? Date.now() : date);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  };
+  const isValidTimeString = (s) => /^([01]\d|2[0-3]):[0-5]\d$/.test(toStr(s));
+
+  // 활동 시각(HH:MM) — 기록에 time 이 있으면 그것, 없으면(기존 기록) createdAt 의 지역 시각
+  const activityTime = (a) => {
+    if (!a) return '';
+    if (isValidTimeString(a.time)) return toStr(a.time);
+    const c = toStr(a.createdAt);
+    if (!c) return '';
+    const d = new Date(c);
+    if (isNaN(d.getTime())) return '';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  };
+
+  // 타임라인 표시용 날짜+시간 라벨 'YYYY-MM-DD HH:MM'
+  const activityDateTimeLabel = (a) => {
+    const d = toStr(a && a.date);
+    const t = activityTime(a);
+    return d + (t ? ' ' + t : '');
+  };
+
   const activitySort = (a, b) => {
-    const da = toStr(a && a.date), db = toStr(b && b.date);
+    const da = activityDateTimeLabel(a), db = activityDateTimeLabel(b);
     if (da !== db) return da < db ? 1 : -1;
     const ca = toStr(a && a.createdAt), cb = toStr(b && b.createdAt);
     if (ca !== cb) return ca < cb ? 1 : -1;
@@ -328,6 +354,7 @@
     const i = input || {};
     if (ACTIVITY_TYPE_KEYS.indexOf(i.type) < 0) return { ok: false, message: '활동 종류를 선택해 주세요.' };
     if (!toStr(i.date) || !isValidDateString(i.date)) return { ok: false, message: '날짜를 YYYY-MM-DD 형식으로 입력해 주세요.' };
+    if (toStr(i.time) && !isValidTimeString(i.time)) return { ok: false, message: '시간을 HH:MM 형식으로 입력해 주세요.' };
     const hasProposalFile = !!(i.proposalFile && i.proposalFile.fileId);
     if (i.type === 'proposal' && !hasProposalFile) {
       return { ok: false, message: '제안서는 구글 드라이브에 저장된 제안서 JSON을 골라 연결해 주세요.' };
@@ -358,6 +385,7 @@
       type: toStr(i.type),
       content: toStr(i.content).trim(),
       date: toStr(i.date) || todayString(now),
+      time: isValidTimeString(i.time) ? toStr(i.time) : nowTimeString(now),
       userEmail: toStr(i.userEmail),
       userName: toStr(i.userName),
       createdAt: toStr(i.createdAt) || now.toISOString()
@@ -472,7 +500,11 @@
     activitiesForBuilding: activitiesForBuilding,
     activityTypeLabel: activityTypeLabel,
     todayString: todayString,
+    nowTimeString: nowTimeString,
     isValidDateString: isValidDateString,
+    isValidTimeString: isValidTimeString,
+    activityTime: activityTime,
+    activityDateTimeLabel: activityDateTimeLabel,
     validateActivityInput: validateActivityInput,
     buildActivityRecord: buildActivityRecord,
     buildDashboardUrl: buildDashboardUrl,

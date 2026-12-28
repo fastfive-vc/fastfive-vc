@@ -1209,7 +1209,7 @@
     const act = state.activitiesByKey.get(b.key);
     const managed = managedByKey(b.key) || null;
     if (managed) ensureManagedImagesLoaded([managed]);
-    const f = state.detail.form || { type: 'call', date: Core.todayString(), content: '', proposalFile: null, error: '', busy: false };
+    const f = state.detail.form || { type: 'call', date: Core.todayString(), time: Core.nowTimeString(), content: '', proposalFile: null, error: '', busy: false };
     state.detail.form = f;
     const acts = Core.activitiesForBuilding(state.activities, b.key);
 
@@ -1295,8 +1295,10 @@
       html += '<div class="mt-3 rounded-xl border border-slate-200 p-3.5 space-y-2.5 bg-slate-50/50">' +
         '<div class="flex flex-wrap gap-1.5">' + typesHtml + '</div>' +
         '<div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">' +
-          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="act-date">날짜</label>' +
+          '<div class="grid grid-cols-2 gap-2"><div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="act-date">날짜</label>' +
           '<input id="act-date" type="date" value="' + esc(f.date) + '" class="w-full px-2.5 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40" /></div>' +
+          '<div><label class="block text-[11px] font-bold text-slate-500 mb-1" for="act-time">시간</label>' +
+          '<input id="act-time" type="time" value="' + esc(f.time || '') + '" class="w-full px-2.5 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40" /></div></div>' +
           (f.type === 'proposal' ? '<div class="md:col-span-2"><div class="text-[11px] font-bold text-slate-500 mb-1">연결할 제안서 JSON (드라이브 저장 프로젝트)</div>' +
             (f.proposalFile
               ? '<div class="flex flex-wrap items-center gap-2 text-[12px]"><span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-fastfive-bg text-fastfive-main font-bold"><span class="px-1 rounded bg-white text-[10px]">' + esc(f.proposalFile.district || '') + '</span>' + esc(f.proposalFile.addressLabel || f.proposalFile.fileName) + '</span>' +
@@ -1327,7 +1329,7 @@
           const pf = detailProposalFile(a);
           return '<div class="rounded-xl border border-slate-200 p-3" data-activity-id="' + esc(a.id) + '" data-activity-date="' + esc(a.date) + '">' +
             '<div class="flex flex-wrap items-center gap-2">' +
-              '<span class="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-extrabold tabular-nums" data-testid="timeline-date">' + esc(a.date) + '</span>' +
+              '<span class="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-extrabold tabular-nums" data-testid="timeline-date">' + esc(Core.activityDateTimeLabel(a)) + '</span>' +
               '<span class="px-2 py-0.5 rounded-md text-[11px] font-bold ' + typeBadgeClass(a.type) + '">' + esc(Core.activityTypeLabel(a.type)) + '</span>' +
               '<span class="text-[11px] text-slate-400">' + esc(a.userName || a.userEmail || '') + (a.createdAt ? ' · ' + esc(dateLabel(a.createdAt)) : '') + '</span>' +
             '</div>' +
@@ -1475,7 +1477,7 @@
   const openDetail = (building) => {
     if (!building) return;
     state.detail.building = building;
-    state.detail.form = { type: 'call', date: Core.todayString(), content: '', proposalFile: null, error: '', busy: false };
+    state.detail.form = { type: 'call', date: Core.todayString(), time: Core.nowTimeString(), content: '', proposalFile: null, error: '', busy: false };
     renderDetail();
     if (state.mapApi) state.mapApi.focus(building);
   };
@@ -1794,6 +1796,7 @@
       type: f.type,
       content: f.content,
       date: f.date,
+      time: f.time,
       userEmail: state.auth.email,
       userName: String(state.auth.email || '').split('@')[0],
       proposalFile: f.type === 'proposal' ? f.proposalFile : null
@@ -1817,6 +1820,7 @@
       f.proposalFile = null;
       f.error = '';
       f.date = Core.todayString();
+      f.time = Core.nowTimeString();
       toast('활동을 저장했습니다.');
       renderAll();
     } catch (err) {
@@ -2110,6 +2114,7 @@
         if (!state.detail.form) return;
         if (e.target.id === 'act-content') state.detail.form.content = e.target.value;
         else if (e.target.id === 'act-date') state.detail.form.date = e.target.value;
+        else if (e.target.id === 'act-time') state.detail.form.time = e.target.value;
       });
     }
     // 제안서 검색 입력

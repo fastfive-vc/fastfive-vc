@@ -135,6 +135,20 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   const recNoProp = core.buildActivityRecord({ buildingKey: '1', type: 'note', content: '메모' }, { now: new Date(2026, 11, 24) });
   check('buildActivityRecord: 날짜 기본=오늘, proposalFile 없음', recNoProp.date === '2026-12-24' && recNoProp.proposalFile === undefined && recNoProp.id !== rec.id);
 
+  // 활동 날짜+시간
+  check('validateActivityInput: 시간 있으면 OK', core.validateActivityInput({ type: 'call', content: 'x', date: '2026-12-24', time: '09:30' }).ok === true);
+  check('validateActivityInput: 시간 형식 잘못 → 오류', core.validateActivityInput({ type: 'call', content: 'x', date: '2026-12-24', time: '25:99' }).ok === false && core.validateActivityInput({ type: 'call', content: 'x', date: '2026-12-24', time: '9시' }).ok === false);
+  const recTime = core.buildActivityRecord({ buildingKey: '1', type: 'call', content: '통화', date: '2026-12-24', time: '14:05' }, { now: new Date('2026-12-24T05:00:00Z') });
+  check('buildActivityRecord: 지정한 time 보존', recTime.time === '14:05', recTime.time);
+  check('buildActivityRecord: time 없으면 현재 시각 HH:MM 기본값', /^([01]\d|2[0-3]):[0-5]\d$/.test(recNoProp.time || ''), recNoProp.time);
+  check('activityTime·activityDateTimeLabel: time 필드 우선', core.activityTime({ date: '2026-12-24', time: '08:15' }) === '08:15' && core.activityDateTimeLabel({ date: '2026-12-24', time: '08:15' }) === '2026-12-24 08:15');
+  check('activityTime: 기존 기록(time 없음) → createdAt 시각 HH:MM', /^([01]\d|2[0-3]):[0-5]\d$/.test(core.activityTime({ date: '2026-12-24', createdAt: '2026-12-24T05:00:00.000Z' }) || ''));
+  const sameDay = [
+    { id: 'm', buildingKey: 'k1', date: '2026-12-24', time: '09:00', createdAt: '2026-12-24T00:10:00Z' },
+    { id: 'n', buildingKey: 'k1', date: '2026-12-24', time: '15:30', createdAt: '2026-12-24T00:05:00Z' }
+  ];
+  check('활동 정렬: 같은 날은 시간 내림차순', core.activitiesForBuilding(sameDay, 'k1').map((a) => a.id).join(',') === 'n,m');
+
   const url = core.buildDashboardUrl({ fileId: 'f1', district: '강남구', fileName: '서울시_강남구_역삼동_1_261224_v1.json' });
   const u = new URL('https://x/' + url);
   check('buildDashboardUrl: driveFile·district·fileName 파라미터', url.indexOf('index.html?') === 0 && u.searchParams.get('driveFile') === 'f1' && u.searchParams.get('district') === '강남구' && u.searchParams.get('fileName') === '서울시_강남구_역삼동_1_261224_v1.json', url);
