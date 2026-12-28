@@ -514,6 +514,27 @@
     return { query: query, type: useRoad ? 'road' : 'parcel' };
   };
 
+  // FF지점 주소 정규화 — 괄호(층·빌딩명) 제거, '서울특별시특별시'·'서울특별시시'·'서울 구' 오타 보정,
+  // 도로명/지번 핵심 주소만 남겨 지오코딩 검색어로 만든다. (예: '도산150', '송파대로 423' 같은 지명형 주소도 처리)
+  const normalizeBranchAddress = (raw) => {
+    let s = toStr(raw).trim();
+    if (!s) return null;
+    s = s.replace(/서울특별시특별시/g, '서울특별시').replace(/서울특별시시/g, '서울특별시');
+    s = s.replace(/^서울\s+/, '서울특별시 ');
+    let prev;
+    do { prev = s; s = s.replace(/\([^()]*\)/g, ' '); } while (s !== prev);
+    const parts = s.split(',').map((x) => x.trim()).filter(Boolean);
+    let main = (parts[0] || s).replace(/\s+/g, ' ').trim();
+    let m = main.match(/^(.+?(?:로|길)\s*\d+(?:-\d+)?(?:\s*[가-힣]?길\s*\d+(?:-\d+)?)?)/);
+    if (m) {
+      main = m[1].replace(/([가-힣]+구)\s+[가-힣0-9]+동\s+(?=[가-힣0-9]+(?:로|길))/, '$1 ');
+      return { query: main.trim(), type: 'road' };
+    }
+    m = main.match(/^(.+?(?:동(?:\s*\d+가)?|가|리)\s+\d+(?:-\d+)?)/);
+    if (m) return { query: m[1].trim(), type: 'parcel' };
+    return { query: main.trim(), type: 'road' };
+  };
+
   return {
     COLUMNS: COLUMNS,
     SQM_TO_PYUNG: SQM_TO_PYUNG,
@@ -562,6 +583,7 @@
     buildDashboardUrl: buildDashboardUrl,
     detectDistrictFromQuery: detectDistrictFromQuery,
     districtFileUrl: districtFileUrl,
-    geocodeQueryFor: geocodeQueryFor
+    geocodeQueryFor: geocodeQueryFor,
+    normalizeBranchAddress: normalizeBranchAddress
   };
 });

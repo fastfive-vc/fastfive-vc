@@ -4,8 +4,9 @@
  * · 활동 기록(통화·미팅·제안서·메모)은 drive.js(FastFiveDrive)로 공유드라이브 '영업활동/활동기록.json' 에 저장한다.
  * · 제안서는 드라이브 저장 프로젝트 목록에서 골라 연결하고, [제안서 열기]는
  *   index.html?driveFile=<fileId>&district=<구>&fileName=<파일명> 으로 대시보드를 연다.
- * · 화면은 두 탭: '우리 물건'(등록한 물건 카드 + Naver 지도) / '건축물대장 검색·등록'(등록할 건물 찾기).
- * · 우리 물건은 공유드라이브 '물건관리/물건목록.json' 에 등급·작업모드와 함께 저장하고, 이미지는 '물건관리/이미지' 에 올린다.
+ * · 화면은 두 탭: 'VC매물'(등록 물건 카드 + Naver 지도, FF지점 카테고리·작업모드 칩 필터) / '건축물대장 검색·등록'(등록할 건물 찾기).
+ * · VC매물은 공유드라이브 '물건관리/물건목록.json' 에 등급·작업모드와 함께 저장하고, 이미지는 '물건관리/이미지' 에 올린다.
+ * · FF지점(패스트파이브 공유오피스 지점)은 leads/ff-branches.json 에서 읽고, 좌표가 없는 지점은 브라우저에서 VWorld JSONP 로 지오코딩해 localStorage 에 캐시한다.
  * · 지도는 Naver Maps v3(leads-map.js) — 건축물대장에 좌표가 없어 주소를 지오코딩(Naver Geocoder → VWorld JSONP)해 마커로 표시한다.
  */
 (function () {
@@ -24,6 +25,8 @@
   const DRIVE_CFG_STORE = 'fastfive_drive_cfg';
   const DRIVE_AUTH_STORE = 'fastfive_drive_auth';
   const GEO_STORE = 'fastfive_leads_geo_v1';
+  const FF_GEO_STORE = 'fastfive_ff_geo_v1';
+  const FF_BRANCH_COLOR = '#E11D48';
   const GEO_CONCURRENCY = 2;
   // 대시보드(app.jsx)에 내장된 VWorld 인증키와 같은 키 — 주소→좌표 변환(Naver Geocoding 불가 시 대체)
   const VWORLD_KEY = '1E83E16F-1400-4A93-8F73-040BF324E131';
@@ -113,12 +116,17 @@
     renderTimer: null,
     lastRenderAt: 0,
     debounceTimer: null,
-    tab: 'managed', // 'managed' 우리 물건 | 'search' 건축물대장 검색·등록
+    tab: 'managed', // 'managed' VC매물(+FF지점) | 'search' 건축물대장 검색·등록
     lastResultTotal: 0,
     managed: {
       items: [], loaded: false, loading: false, error: '',
       query: '', district: 'ALL', grade: '', workMode: '', sort: 'updatedDesc',
-      imageUrls: {}, imagePending: {}, imageFailed: {}, lastKey: ''
+      imageUrls: {}, imagePending: {}, imageFailed: {}, lastKey: '',
+      selectedId: '', selectedBranchId: '', mapSig: '', ffOnly: false
+    },
+    ff: {
+      branches: [], loaded: false, error: '', cache: {},
+      pending: {}, failed: {}, queue: [], active: 0, disabled: false, errors: 0
     },
     manageForm: null,
     geo: {
@@ -141,6 +149,22 @@
     geoCacheTimer = setTimeout(() => {
       geoCacheTimer = null;
       try { localStorage.setItem(GEO_STORE, JSON.stringify(state.geo.cache)); } catch (e) {}
+    }, 600);
+  };
+
+  const readFfGeoCache = () => {
+    try {
+      const raw = localStorage.getItem(FF_GEO_STORE);
+      const o = raw ? JSON.parse(raw) : null;
+      return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+    } catch (e) { return {}; }
+  };
+  let ffGeoCacheTimer = null;
+  const writeFfGeoCacheSoon = () => {
+    if (ffGeoCacheTimer) return;
+    ffGeoCacheTimer = setTimeout(() => {
+      ffGeoCacheTimer = null;
+      try { localStorage.setItem(FF_GEO_STORE, JSON.stringify(state.ff.cache)); } catch (e) {}
     }, 600);
   };
 
@@ -261,6 +285,14 @@
     return b;
   };
   const managedByKey = (buildingKey) => state.managed.items.find((m) => m && m.buildingKey === buildingKey) || null;
+  const managedById = (id) => state.managed.items.find((m) => m && m.id === id) || null;
+  const managedForBuilding = (building) => {
+    if (!building) return null;
+    const byKey = managedByKey(building.key);
+    if (byKey) return byKey;
+    if (building._managedId) return managedById(building._managedId);
+    return null;
+  };
 
   const applyResolvedCoords = (qkey, coords) => {
     let changed = false;
@@ -274,19 +306,23 @@
     if (changed && state.tab === 'search' && state.mapApi) {
       state.mapApi.setBuildings(state.pageItems, { totalMatched: state.lastResultTotal || state.pageItems.length });
     } else if (changed && state.tab === 'managed' && state.mapApi) {
-      state.mapApi.setBuildings(managedMapItems(), { totalMatched: filteredManaged().length });
+      state.mapApi.setBuildings(managedMapItems(state.managed.items), { totalMatched: state.managed.items.length, entityLabel: '물건' });
     }
   };
 
   const renderGeoStatus = () => {
     if (!state.mapApi || typeof state.mapApi.setGeoStatus !== 'function') return;
     let kind = 'ok', text = '';
+    const missingFf = state.ff.branches.filter((b) => b && b.lat == null).length;
     if (state.geo.disabled) {
       kind = 'off';
       text = '주소→좌표 변환을 사용할 수 없어 마커를 표시하지 못했습니다. 네이버 지도 Application에 Geocoding 서비스를 추가하거나 잠시 후 새로고침해 주세요.';
-    } else if (state.geo.active > 0 || state.geo.queue.length > 0) {
+    } else if (state.ff.disabled && missingFf > 0) {
+      kind = 'off';
+      text = 'FF지점 ' + missingFf + '곳은 주소→좌표 변환을 사용할 수 없어 지도를 표시하지 못했습니다. 잠시 후 새로고침해 주세요.';
+    } else if (state.geo.active > 0 || state.geo.queue.length > 0 || state.ff.active > 0 || state.ff.queue.length > 0) {
       kind = 'loading';
-      text = '주소로 위치를 찾는 중… (' + (state.geo.active + state.geo.queue.length) + '건 남음)';
+      text = '주소로 위치를 찾는 중… (' + (state.geo.active + state.geo.queue.length + state.ff.active + state.ff.queue.length) + '건 남음)';
     } else {
       const st = (typeof state.mapApi.getState === 'function') ? state.mapApi.getState() : null;
       if (st && st.buildings > 0 && st.markers === 0) { kind = 'error'; text = '표시할 좌표를 찾지 못했습니다.'; }
@@ -297,6 +333,7 @@
   const maybeFit = () => {
     if (!state.geo.fitPending) return;
     if (state.geo.active > 0 || state.geo.queue.length > 0) return;
+    if (state.ff && (state.ff.active > 0 || state.ff.queue.length > 0)) return;
     state.geo.fitPending = false;
     if (!state.mapApi || typeof state.mapApi.fitToMarkers !== 'function') return;
     const st = (typeof state.mapApi.getState === 'function') ? state.mapApi.getState() : null;
@@ -376,6 +413,10 @@
     state.managed.imagePending = {};
     state.managed.imageFailed = {};
     state.managed.lastKey = '';
+    state.managed.selectedId = '';
+    state.managed.selectedBranchId = '';
+    state.managed.mapSig = '';
+    state.managed.ffOnly = false;
     state.manageForm = null;
   };
   const handleAuthError = (err) => {
@@ -508,7 +549,7 @@
       ensureManagedImagesLoaded(state.managed.items);
     } catch (err) {
       if (handleAuthError(err)) return;
-      state.managed.error = '우리 물건 목록을 불러오지 못했습니다: ' + errorText(err);
+      state.managed.error = 'VC매물 목록을 불러오지 못했습니다: ' + errorText(err);
     } finally {
       state.managed.loading = false;
       renderManaged();
@@ -695,7 +736,7 @@
         progress = { done: state.allDone, total: state.allTotal };
         loadingLabel = '서울 25개 구 데이터를 불러오는 중… ' + state.allDone + ' / ' + state.allTotal + ' 구';
       }
-      if (!criteriaActive() && !state.allLoading && !state.allMerged) {
+      if (!criteriaActive() && !state.allLoading && !(state.allMerged && state.allMerged.length)) {
         idleAll = true;
       }
       const loadedCount = state.index.districts.filter((d) => {
@@ -823,7 +864,7 @@
     const mngBtn = mng
       ? '<button type="button" data-action="edit-managed" data-id="' + esc(mng.id || '') + '" class="px-2 py-1 bg-fastfive-bg text-fastfive-main text-[10.5px] font-extrabold rounded-md hover:bg-fastfive-main/15 whitespace-nowrap">물건 관리</button>'
       : '<button type="button" data-action="open-manage-key" data-key="' + esc(b.key) + '" class="px-2 py-1 bg-white border border-fastfive-main/40 text-fastfive-main text-[10.5px] font-extrabold rounded-md hover:bg-fastfive-bg whitespace-nowrap">+ 물건 등록</button>';
-    return '<div class="px-4 md:px-5 py-3 border-b border-slate-100 hover:bg-slate-50/80 cursor-pointer flex flex-col md:flex-row md:items-center gap-2 md:gap-4" data-action="open-detail" data-idx="' + idx + '" data-key="' + esc(b.key) + '">' +
+    return '<div class="px-3 py-2.5 border-b border-slate-100 hover:bg-slate-50/80 cursor-pointer flex flex-col gap-2" data-action="open-detail" data-idx="' + idx + '" data-key="' + esc(b.key) + '">' +
       '<div class="flex-1 min-w-0">' +
         '<div class="flex flex-wrap items-center gap-1.5">' +
           '<span class="text-[14px] font-extrabold text-slate-900 break-all">' + esc(b.name || '(건물명 없음)') + '</span>' +
@@ -835,7 +876,7 @@
         (b.road && b.jibun ? '<div class="text-[11px] text-slate-400 break-words">지번 ' + esc(b.jibun) + '</div>' : '') +
         '<div class="text-[11px] text-slate-400 mt-0.5">' + esc(b.district) + ' · ' + esc(b.dong) + (b.use ? ' · ' + esc(b.use) : '') + '</div>' +
       '</div>' +
-      '<div class="grid grid-cols-3 gap-3 md:gap-5 shrink-0 w-full md:w-auto md:text-right">' +
+      '<div class="grid grid-cols-3 gap-2 shrink-0 w-full">' +
         '<div><div class="text-[10px] text-slate-400 font-bold">연면적</div>' +
           '<div class="text-[13px] font-extrabold text-fastfive-main tabular-nums">' + esc(Core.formatNumber(b.totArea, 1)) + '㎡</div>' +
           '<div class="text-[10px] text-slate-400 tabular-nums">' + esc(Core.formatNumber(Core.sqmToPyung(b.totArea), 1)) + '평</div></div>' +
@@ -969,7 +1010,7 @@
     }
   };
 
-  // ── 우리 물건(등록 목록) 렌더 ───────────────────────────────────
+  // ── VC매물(등록 목록) 렌더 ───────────────────────────────────
   const filteredManaged = () => {
     const tokens = String(state.managed.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     const list = state.managed.items.filter((m) => {
@@ -1005,17 +1046,141 @@
     return (act && detailProposalFile(act)) ? act.proposalFile : null;
   };
 
+  const managedMapItem = (m) => {
+    if (!m) return null;
+    const b = managedToBuilding(m);
+    const wm = Core.workModeMeta(m.workMode);
+    return {
+      key: b.key, name: m.name || b.name || '', address: b.address || '',
+      road: b.road, jibun: b.jibun, district: b.district,
+      lat: m.lat, lng: m.lng, mapLabel: wm.short, mapColor: wm.color, _managedId: m.id || ''
+    };
+  };
   const managedMapItems = (list) => {
-    const arr = Array.isArray(list) ? list : filteredManaged();
-    return arr.map((m) => {
+    const arr = Array.isArray(list) ? list : state.managed.items;
+    return arr.map((m) => managedMapItem(m)).filter(Boolean);
+  };
+  // 캐시된 좌표를 모든 등록 물건에 적용 (지도는 필터와 무관하게 등록 물건 전부를 표시)
+  const applyCachedCoordsToManaged = () => {
+    state.managed.items.forEach((m) => {
+      if (!m || (m.lat != null && m.lng != null)) return;
       const b = managedToBuilding(m);
-      const wm = Core.workModeMeta(m.workMode);
-      return {
-        key: b.key, name: m.name || b.name || '', address: b.address || '',
-        road: b.road, jibun: b.jibun, district: b.district,
-        lat: m.lat, lng: m.lng, mapLabel: wm.short, mapColor: wm.color, _managedId: m.id || ''
-      };
+      if (applyCachedCoordsTo(b)) { m.lat = b.lat; m.lng = b.lng; }
     });
+  };
+
+  // ── FF지점(패스트파이브 지점) 카테고리 ──────────────────────────
+  const branchQuery = (b) => {
+    if (!b || !b.address) return null;
+    try { return Core.normalizeBranchAddress(b.address); } catch (e) { return null; }
+  };
+  const branchDistrict = (b) => {
+    const m = String((b && b.address) || '').match(/([가-힣]+[구군])/);
+    return m ? m[1] : '';
+  };
+  const loadFfBranches = async () => {
+    try {
+      const res = await fetch(LEADS_BASE + '/ff-branches.json', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      const list = Array.isArray(json) ? json : (Array.isArray(json && json.branches) ? json.branches : []);
+      state.ff.branches = list.filter((b) => b && b.name).map((b, i) => {
+        const q = branchQuery(b);
+        const cached = q ? state.ff.cache[q.query] : null;
+        let lat = Number(b.lat), lng = Number(b.lng);
+        if (!(isFinite(lat) && isFinite(lng) && lat && lng)) {
+          if (Array.isArray(cached) && cached.length === 2) { lat = Number(cached[0]); lng = Number(cached[1]); }
+          else { lat = null; lng = null; }
+        }
+        return {
+          id: 'ff_' + i, name: String(b.name), address: String(b.address || ''),
+          lat: lat, lng: lng, _idx: i
+        };
+      });
+      state.ff.loaded = true;
+      state.ff.error = '';
+    } catch (err) {
+      state.ff.loaded = true;
+      state.ff.error = 'FF지점 목록을 불러오지 못했습니다: ' + errorText(err);
+      state.ff.branches = [];
+    }
+    if (state.tab === 'managed') renderManaged();
+  };
+  const filteredBranches = () => {
+    const tokens = String(state.managed.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return state.ff.branches.filter((b) => {
+      if (!b) return false;
+      if (state.managed.district !== 'ALL' && state.managed.district && branchDistrict(b) !== state.managed.district) return false;
+      if (tokens.length) {
+        const hay = [b.name, b.address].filter(Boolean).join(' ').toLowerCase();
+        if (!tokens.every((t) => hay.indexOf(t) >= 0)) return false;
+      }
+      return true;
+    });
+  };
+  const branchMapItem = (b) => {
+    if (!b) return null;
+    return {
+      key: b.id, name: b.name, address: b.address, road: '', jibun: '', district: branchDistrict(b),
+      lat: b.lat, lng: b.lng, mapLabel: 'FF', mapColor: FF_BRANCH_COLOR, mapKind: 'branch', _ffId: b.id
+    };
+  };
+  const branchMapItems = (list) => (Array.isArray(list) ? list : filteredBranches()).map((b) => branchMapItem(b)).filter(Boolean);
+  const enqueueFfGeocode = () => {
+    if (state.ff.disabled) return;
+    state.ff.branches.forEach((b) => {
+      if (!b || (b.lat != null && b.lng != null)) return;
+      if (state.ff.pending[b.id] || state.ff.failed[b.id]) return;
+      const inp = branchQuery(b);
+      if (!inp) { state.ff.failed[b.id] = true; return; }
+      if (state.ff.cache[inp.query]) {
+        const c = state.ff.cache[inp.query];
+        if (Array.isArray(c) && c.length === 2) { b.lat = Number(c[0]); b.lng = Number(c[1]); return; }
+      }
+      state.ff.pending[b.id] = true;
+      state.ff.queue.push({ id: b.id, input: inp });
+    });
+  };
+  const pumpFfGeoQueue = () => {
+    if (state.ff.disabled) { renderGeoStatus(); return; }
+    while (state.ff.active < GEO_CONCURRENCY && state.ff.queue.length) {
+      const job = state.ff.queue.shift();
+      state.ff.active++;
+      let resolved = false;
+      geocodeOne(job.input).then((coords) => {
+        state.ff.cache[job.input.query] = [coords.lat, coords.lng];
+        state.ff.errors = 0;
+        writeFfGeoCacheSoon();
+        const b = state.ff.branches.find((x) => x && x.id === job.id);
+        if (b) { b.lat = coords.lat; b.lng = coords.lng; }
+        delete state.ff.pending[job.id];
+        delete state.ff.failed[job.id];
+        resolved = true;
+      }).catch(() => {
+        delete state.ff.pending[job.id];
+        state.ff.failed[job.id] = true;
+        state.ff.errors = (state.ff.errors || 0) + 1;
+        if (state.ff.errors >= 2) {
+          state.ff.disabled = true;
+          state.ff.queue.forEach((j) => { delete state.ff.pending[j.id]; state.ff.failed[j.id] = true; });
+          state.ff.queue = [];
+        }
+      }).then(() => {
+        state.ff.active = Math.max(0, state.ff.active - 1);
+        renderGeoStatus();
+        if (resolved && state.tab === 'managed') renderManaged();
+        pumpFfGeoQueue();
+      });
+    }
+    renderGeoStatus();
+  };
+  const managedLegend = () => {
+    const items = [{ key: 'ALL', label: '전체', color: '#0F172A', active: !state.managed.workMode && !state.managed.ffOnly, clickable: true }];
+    Core.WORK_MODES.forEach((w) => {
+      items.push({ key: w.key, label: w.key, color: w.color, active: !state.managed.ffOnly && state.managed.workMode === w.key, clickable: true });
+    });
+    items.push({ key: 'FF', label: 'FF지점', color: FF_BRANCH_COLOR, active: !!state.managed.ffOnly, clickable: true });
+    return items;
   };
 
   const imageThumbHtml = (m, im) => {
@@ -1038,11 +1203,12 @@
     const imgs = Array.isArray(m.images) ? m.images.filter((im) => im && im.fileId) : [];
     const hi = imgs.find((im) => im.isCover || im.role === 'highlight') || imgs[0] || null;
     const hiUrl = hi ? (state.managed.imageUrls[hi.fileId] || '') : '';
+    const selected = !!(state.managed.selectedId && state.managed.selectedId === (m.id || ''));
     const preview = hiUrl
       ? '<img src="' + esc(hiUrl) + '" alt="" class="w-full h-full object-cover" data-testid="managed-highlight" />'
-      : '<div class="w-full h-full flex flex-col items-center justify-center gap-1 text-fastfive-main/50">' +
-          '<div class="text-[12px] font-extrabold">' + esc(m.name || '물건') + '</div>' +
-          '<div class="text-[10px] text-slate-400">대표 이미지 없음</div></div>';
+      : '<div class="w-full h-full flex flex-col items-center justify-center gap-0.5 px-1 text-center">' +
+          '<div class="text-[11px] font-extrabold text-fastfive-main/60 line-clamp-2">' + esc(m.name || '물건') + '</div>' +
+          '<div class="text-[9px] text-slate-400">대표 이미지 없음</div></div>';
     const gradeBadge = m.grade
       ? '<span data-testid="managed-grade" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + (Core.GRADE_BADGES[m.grade] || 'bg-slate-100 text-slate-600 border-slate-200') + '">등급 ' + esc(m.grade) + '</span>'
       : '';
@@ -1051,28 +1217,34 @@
       ? '<span data-testid="managed-proposal-badge" class="px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[10px] font-extrabold">제안서</span>'
       : '';
     const actBadge = act && act.count ? '<span class="px-1.5 py-0.5 rounded bg-fastfive-bg text-fastfive-main text-[10px] font-extrabold">활동 ' + act.count + '</span>' : '';
-    return '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden cursor-pointer hover:border-fastfive-light/60 hover:shadow-md transition" data-testid="managed-card" data-action="open-managed" data-id="' + esc(m.id || '') + '">' +
-      '<div class="h-36 bg-slate-100 overflow-hidden">' + preview + '</div>' +
-      '<div class="p-3.5 space-y-1.5">' +
-        '<div class="flex flex-wrap items-center gap-1.5">' +
-          '<span class="text-[15px] font-extrabold text-slate-900 break-all" data-testid="managed-name">' + esc(m.name || '(물건명 없음)') + '</span>' +
-          gradeBadge + modeBadge + proposalBadge + actBadge +
-        '</div>' +
-        '<div class="text-[12px] text-slate-600 break-words">' + esc(b.name || '') + (b.name && b.address ? ' · ' : '') + esc(b.address || '') + '</div>' +
-        '<div class="text-[11px] text-slate-400 flex flex-wrap gap-x-2">' +
-          '<span>' + esc(m.district || '') + '</span>' +
-          '<span class="tabular-nums">연면적 ' + esc(Core.formatNumber(b.totArea, 1)) + '㎡ (' + esc(Core.formatNumber(Core.sqmToPyung(b.totArea), 1)) + '평)</span>' +
-          '<span class="tabular-nums">지상 ' + esc(b.floorsAbove) + '층</span>' +
-          (b.approved ? '<span class="tabular-nums">' + esc(b.approved.slice(0, 7)) + '</span>' : '') +
-        '</div>' +
-        (m.manager || m.note ? '<div class="text-[11px] text-slate-500 truncate">' + (m.manager ? '담당 ' + esc(m.manager) : '') + (m.note ? (m.manager ? ' · ' : '') + esc(m.note) : '') + '</div>' : '') +
-        (imgs.length ? '<div class="flex items-center gap-1.5 overflow-x-auto pt-1" data-testid="managed-image-strip">' + imgs.map((im) => imageThumbHtml(m, im)).join('') + '</div>' : '') +
-        '<div class="flex items-center justify-between gap-2 pt-1">' +
-          '<span class="text-[11px] text-slate-400">' + (m.updatedAt ? '수정 ' + esc(dateLabel(m.updatedAt)) : '') + '</span>' +
-          '<div class="flex items-center gap-1.5">' +
-            '<button type="button" data-action="open-managed-detail" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">상세</button>' +
-            '<button type="button" data-action="edit-managed" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">수정</button>' +
+    const proposalBtn = pf
+      ? '<button type="button" data-action="open-managed-proposal" data-id="' + esc(m.id || '') + '" data-testid="managed-proposal-btn" class="px-2.5 py-1.5 bg-fastfive-main text-white text-[11px] font-bold rounded-lg hover:bg-fastfive-dark whitespace-nowrap">사업성검토</button>'
+      : '<button type="button" data-action="open-managed-proposal" data-id="' + esc(m.id || '') + '" data-testid="managed-proposal-btn" data-disabled="true" aria-disabled="true" title="연결된 제안서가 없습니다" class="px-2.5 py-1.5 bg-slate-100 border border-slate-200 text-slate-400 text-[11px] font-bold rounded-lg cursor-not-allowed whitespace-nowrap">사업성검토</button>';
+    return '<div class="bg-white rounded-2xl border ' + (selected ? 'border-fastfive-main ring-2 ring-fastfive-main/40 ' : 'border-slate-200 ') + 'shadow-sm overflow-hidden cursor-pointer hover:border-fastfive-light/60 hover:shadow-md transition" data-testid="managed-card" data-action="open-managed" data-id="' + esc(m.id || '') + '" data-selected="' + (selected ? 'true' : 'false') + '">' +
+      '<div class="p-3 flex gap-3">' +
+        '<div class="w-24 h-24 shrink-0 rounded-xl bg-slate-100 overflow-hidden border border-slate-100">' + preview + '</div>' +
+        '<div class="min-w-0 flex-1 space-y-1">' +
+          '<div class="flex flex-wrap items-center gap-1.5">' +
+            '<span class="text-[14px] font-extrabold text-slate-900 break-all" data-testid="managed-name">' + esc(m.name || '(물건명 없음)') + '</span>' +
+            gradeBadge + modeBadge + proposalBadge + actBadge +
           '</div>' +
+          '<div class="text-[11.5px] text-slate-600 break-words line-clamp-2">' + esc(b.name || '') + (b.name && b.address ? ' · ' : '') + esc(b.address || '') + '</div>' +
+          '<div class="text-[10.5px] text-slate-400 flex flex-wrap gap-x-2">' +
+            (m.district ? '<span>' + esc(m.district) + '</span>' : '') +
+            '<span class="tabular-nums">연면적 ' + esc(Core.formatNumber(b.totArea, 1)) + '㎡ (' + esc(Core.formatNumber(Core.sqmToPyung(b.totArea), 1)) + '평)</span>' +
+            '<span class="tabular-nums">지상 ' + esc(b.floorsAbove) + '층</span>' +
+            (b.approved ? '<span class="tabular-nums">' + esc(b.approved.slice(0, 7)) + '</span>' : '') +
+          '</div>' +
+          (m.manager || m.note ? '<div class="text-[10.5px] text-slate-500 truncate">' + (m.manager ? '담당 ' + esc(m.manager) : '') + (m.note ? (m.manager ? ' · ' : '') + esc(m.note) : '') + '</div>' : '') +
+        '</div>' +
+      '</div>' +
+      (imgs.length ? '<div class="px-3 pb-2"><div class="flex items-center gap-1.5 overflow-x-auto pt-0.5" data-testid="managed-image-strip">' + imgs.map((im) => imageThumbHtml(m, im)).join('') + '</div></div>' : '') +
+      '<div class="px-3 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">' +
+        '<span class="text-[10.5px] text-slate-400">' + (m.updatedAt ? '수정 ' + esc(dateLabel(m.updatedAt)) : '') + '</span>' +
+        '<div class="flex items-center gap-1.5">' +
+          '<button type="button" data-action="open-managed-detail" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">상세</button>' +
+          proposalBtn +
+          '<button type="button" data-action="edit-managed" data-id="' + esc(m.id || '') + '" class="px-2.5 py-1.5 bg-white border border-slate-200 text-slate-600 text-[11px] font-bold rounded-lg hover:bg-slate-100">수정</button>' +
         '</div>' +
       '</div>' +
     '</div>';
@@ -1118,75 +1290,126 @@
     }
   };
 
+  const branchCardHtml = (b) => {
+    const selected = !!(state.managed.selectedBranchId && state.managed.selectedBranchId === b.id);
+    const hasCoords = b.lat != null && b.lng != null;
+    return '<div class="bg-white rounded-2xl border ' + (selected ? 'border-fastfive-main ring-2 ring-fastfive-main/40 ' : 'border-slate-200 ') +
+      'shadow-sm overflow-hidden cursor-pointer hover:border-fastfive-light/60 hover:shadow-md transition" data-testid="ff-branch-card" data-action="select-ff-branch" data-ff-id="' + esc(b.id) + '" data-selected="' + (selected ? 'true' : 'false') + '">' +
+      '<div class="p-3 flex items-start gap-2">' +
+        '<span class="px-1.5 py-0.5 rounded-md text-white text-[10px] font-black shrink-0" style="background:' + FF_BRANCH_COLOR + '">FF</span>' +
+        '<div class="min-w-0 flex-1">' +
+          '<div class="text-[13px] font-extrabold text-slate-900 break-all" data-testid="ff-branch-name">' + esc(b.name) + '</div>' +
+          '<div class="text-[11.5px] text-slate-600 break-words mt-0.5">' + esc(b.address) + '</div>' +
+          '<div class="text-[10px] text-slate-400 mt-0.5" data-testid="ff-branch-coord">' + (hasCoords ? '지도에 표시됨' : (state.ff.disabled ? '좌표를 찾지 못했습니다' : '좌표를 찾는 중…')) + '</div>' +
+        '</div>' +
+        (hasCoords ? '<button type="button" data-action="select-ff-branch" data-ff-id="' + esc(b.id) + '" class="px-2 py-1 bg-slate-100 text-slate-600 text-[10.5px] font-bold rounded-md hover:bg-slate-200 whitespace-nowrap">지도에서 보기</button>' : '') +
+      '</div>' +
+    '</div>';
+  };
+
+  const syncManagedMap = () => {
+    if (state.tab !== 'managed' || !state.mapApi) return;
+    const all = state.managed.items;
+    applyCachedCoordsToManaged();
+    const ffOnly = !!state.managed.ffOnly;
+    const mode = state.managed.workMode || '';
+    const branchList = filteredBranches();
+    let items = [];
+    let parts = [];
+    if (ffOnly) {
+      // 'FF지점' 카테고리: FF지점만 지도·목록에 표시
+      items = branchMapItems(branchList);
+      parts = [{ label: 'FF지점', count: branchList.length, unit: '곳' }];
+    } else if (mode) {
+      // 작업모드 칩: 그 작업모드로 등록된 VC매물만 지도·목록에 표시
+      const modeList = all.filter((m) => m && m.workMode === mode);
+      items = managedMapItems(modeList);
+      parts = [{ label: 'VC매물', count: modeList.length, unit: '건' }];
+    } else {
+      // 전체: 등록 VC매물(좌표 있는 것) 전부 + FF지점 전부
+      items = managedMapItems(all).concat(branchMapItems(state.ff.branches));
+      parts = [{ label: 'VC매물', count: all.length, unit: '건' }];
+      if (state.ff.branches.length || state.ff.error) parts.push({ label: 'FF지점', count: state.ff.branches.length, unit: '곳' });
+    }
+    state.mapApi.setLegend(managedLegend());
+    state.mapApi.setBadges(state.activitiesByKey);
+    state.mapApi.setBuildings(items, { totalMatched: items.length, entityLabel: 'VC매물', countParts: parts });
+    const sig = items.map((i) => i.key + ':' + ((i.lat != null && i.lng != null) ? '1' : '0')).join(',');
+    if (state.managed.mapSig !== sig) {
+      state.managed.mapSig = sig;
+      state.geo.fitPending = true;
+      cancelGeocodeScope('managed');
+    }
+    enqueueGeocode(all.map(managedToBuilding), 'managed');
+    pumpGeoQueue();
+    enqueueFfGeocode();
+    pumpFfGeoQueue();
+    renderGeoStatus();
+    maybeFit();
+  };
+
   const renderManaged = () => {
     const listEl = $('managed-list');
     const summaryEl = $('managed-summary');
     const countEl = $('managed-count');
     if (!listEl) return;
     if (countEl) countEl.textContent = String(state.managed.loaded ? state.managed.items.length : state.managed.items.length || 0);
+    if (state.managed.selectedId && !managedById(state.managed.selectedId)) state.managed.selectedId = '';
+    // 'FF지점' 카테고리 필터: FF지점 목록만 표시 (로그인 없이도 표시)
+    if (state.managed.ffOnly) {
+      const blist = filteredBranches();
+      if (state.managed.selectedBranchId && !state.ff.branches.some((b) => b && b.id === state.managed.selectedBranchId)) state.managed.selectedBranchId = '';
+      if (summaryEl) {
+        summaryEl.textContent = 'FF지점 ' + blist.length + '곳' + (state.ff.branches.length !== blist.length ? ' / 전체 ' + state.ff.branches.length + '곳' : '') +
+          (state.ff.error ? ' · ' + state.ff.error : '') + ' · 패스트파이브 공유오피스 지점';
+      }
+      if (!blist.length) {
+        listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center">' +
+          '<div class="text-[14px] font-extrabold text-slate-800">' + (!state.ff.loaded ? 'FF지점 목록을 불러오는 중…' : (state.ff.error ? 'FF지점 목록을 불러오지 못했습니다' : (state.ff.branches.length ? '조건에 맞는 FF지점이 없습니다' : 'FF지점이 없습니다'))) + '</div>' +
+          '<button type="button" data-action="map-category" data-category="ALL" class="mt-3 px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark">전체 보기</button></div>';
+        syncManagedMap();
+        return;
+      }
+      listEl.innerHTML = blist.map((b) => branchCardHtml(b)).join('');
+      syncManagedMap();
+      return;
+    }
     if (!state.auth) {
-      if (summaryEl) summaryEl.textContent = '우리 물건은 Google 드라이브에 저장됩니다.';
-      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-5" data-testid="managed-login">' +
-        '<div class="text-[14px] font-extrabold text-slate-900">우리 물건을 보려면 로그인해 주세요</div>' +
-        '<div class="mt-1 text-[12px] text-slate-500 leading-relaxed">회사 계정(@fastfive.co.kr)으로 Google 로그인하면 공유드라이브에 저장된 우리 물건(등급·작업모드·이미지·활동)을 불러옵니다.</div>' +
+      if (summaryEl) summaryEl.textContent = 'VC매물은 Google 드라이브에 저장됩니다.';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4" data-testid="managed-login">' +
+        '<div class="text-[13.5px] font-extrabold text-slate-900">VC매물을 보려면 로그인해 주세요</div>' +
+        '<div class="mt-1 text-[12px] text-slate-500 leading-relaxed">회사 계정(@fastfive.co.kr)으로 Google 로그인하면 공유드라이브에 저장된 VC매물(등급·작업모드·이미지·활동)을 불러옵니다.</div>' +
         '<div class="mt-3">' + canLoginBox() + '</div>' +
         '<button type="button" data-action="set-tab" data-tab="search" class="mt-3 text-[12px] font-bold text-fastfive-main underline">건축물대장 검색·등록 화면으로</button>' +
         '</div>';
-      if (state.tab === 'managed' && state.mapApi) {
-        state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
-        state.mapApi.setBuildings([], { totalMatched: 0 });
-        renderGeoStatus();
-      }
+      syncManagedMap();
       return;
     }
     if (!state.managed.loaded && !state.managed.error) {
-      if (summaryEl) summaryEl.textContent = '우리 물건을 불러오는 중…';
-      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center text-[13px] text-slate-400">우리 물건을 불러오는 중…</div>';
+      if (summaryEl) summaryEl.textContent = 'VC매물을 불러오는 중…';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center text-[13px] text-slate-400">VC매물을 불러오는 중…</div>';
       return;
     }
     if (state.managed.error) {
-      if (summaryEl) summaryEl.textContent = '우리 물건을 불러오지 못했습니다.';
-      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 text-center">' +
+      if (summaryEl) summaryEl.textContent = 'VC매물을 불러오지 못했습니다.';
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-center">' +
         '<div class="text-[13px] font-bold text-rose-600">' + esc(state.managed.error) + '</div>' +
         '<button type="button" data-action="reload-managed" class="mt-3 px-3.5 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-lg hover:bg-slate-200">다시 불러오기</button></div>';
       return;
     }
     const list = filteredManaged();
-    if (summaryEl) summaryEl.textContent = '우리 물건 ' + list.length + '개' + (state.managed.items.length !== list.length ? ' / 전체 ' + state.managed.items.length + '개' : '') + ' · Google 드라이브 물건관리/물건목록.json';
+    if (summaryEl) summaryEl.textContent = 'VC매물 ' + list.length + '개' + (state.managed.items.length !== list.length ? ' / 전체 ' + state.managed.items.length + '개' : '') + ' · Google 드라이브 물건관리/물건목록.json';
     if (!list.length) {
-      listEl.innerHTML = '<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center">' +
+      listEl.innerHTML = '<div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 text-center">' +
         '<div class="text-[14px] font-extrabold text-slate-800">' + (state.managed.items.length ? '조건에 맞는 물건이 없습니다' : '아직 등록한 물건이 없습니다') + '</div>' +
-        '<div class="mt-1 text-[12px] text-slate-500">건축물대장에서 건물을 검색해 우리 물건으로 등록해 보세요.</div>' +
-        '<button type="button" data-action="set-tab" data-tab="search" class="mt-3 px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark">건축물대장에서 물건 등록</button></div>';
-      if (state.tab === 'managed' && state.mapApi) {
-        state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
-        state.mapApi.setBadges(state.activitiesByKey);
-        state.mapApi.setBuildings([], { totalMatched: 0 });
-        renderGeoStatus();
-      }
+        '<div class="mt-1 text-[12px] text-slate-500">건축물대장에서 건물을 검색해 VC매물로 등록해 보세요.</div>' +
+        '<button type="button" data-action="set-tab" data-tab="search" class="mt-3 px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark">건축물대장에서 VC매물 등록</button></div>';
+      syncManagedMap();
       return;
     }
     listEl.innerHTML = list.map((m) => managedCardHtml(m)).join('');
     ensureManagedImagesLoaded(list);
-    if (state.tab === 'managed' && state.mapApi) {
-      list.forEach((m) => {
-        const b = managedToBuilding(m);
-        if (applyCachedCoordsTo(b)) { m.lat = b.lat; m.lng = b.lng; }
-      });
-      state.mapApi.setLegend(Core.WORK_MODES.map((w) => ({ label: w.key, color: w.color })));
-      state.mapApi.setBadges(state.activitiesByKey);
-      state.mapApi.setBuildings(managedMapItems(list), { totalMatched: list.length });
-      const key = [state.managed.query, state.managed.district, state.managed.grade, state.managed.workMode].join('|');
-      if (state.managed.lastKey !== key) {
-        state.managed.lastKey = key;
-        state.geo.fitPending = true;
-        cancelGeocodeScope('managed');
-      }
-      enqueueGeocode(list.map(managedToBuilding), 'managed');
-      pumpGeoQueue();
-      renderGeoStatus();
-      maybeFit();
-    }
+    syncManagedMap();
   };
 
   const renderSummary = () => {
@@ -1196,7 +1419,7 @@
     const idx = state.index;
     const gen = idx.generatedAt ? new Date(idx.generatedAt) : null;
     const genLabel = gen && !isNaN(gen.getTime()) ? (gen.getFullYear() + '-' + String(gen.getMonth() + 1).padStart(2, '0') + '-' + String(gen.getDate()).padStart(2, '0')) : '';
-    const mng = state.managed.loaded ? '우리 물건 <b class="text-slate-700 tabular-nums">' + esc(state.managed.items.length) + '</b>개 · ' : '';
+    const mng = state.managed.loaded ? 'VC매물 <b class="text-slate-700 tabular-nums">' + esc(state.managed.items.length) + '</b>개 · ' : '';
     elx.innerHTML = mng + '서울 건축물대장 표제부 <b class="text-slate-700 tabular-nums">' + esc((idx.totalCount || 0).toLocaleString('ko-KR')) + '건</b> · ' +
       esc(idx.districtCount || (idx.districts || []).length) + '개 구 · ' + esc(fmtBytes(idx.totalBytes)) +
       (genLabel ? ' · 수집일 ' + esc(genLabel) : '') +
@@ -1244,7 +1467,7 @@
       html += '<div class="rounded-xl border border-fastfive-light/30 bg-fastfive-bg/40 p-3.5 space-y-2.5" data-testid="managed-panel">' +
         '<div class="flex flex-wrap items-center justify-between gap-2">' +
           '<div class="flex flex-wrap items-center gap-1.5">' +
-            '<span class="text-[12px] font-extrabold text-fastfive-main">우리 물건</span>' +
+            '<span class="text-[12px] font-extrabold text-fastfive-main">VC매물</span>' +
             (managed.manager ? '<span class="text-[11px] text-slate-500">담당 ' + esc(managed.manager) + '</span>' : '') +
           '</div>' +
           '<div class="flex items-center gap-1.5">' +
@@ -1273,7 +1496,7 @@
 
     html += '<div class="flex flex-wrap items-center gap-2 text-[12px]">' +
       '<a href="index.html" target="_blank" rel="noopener" class="px-3 py-2 bg-slate-100 text-slate-700 font-bold rounded-lg hover:bg-slate-200">사업성검토 대시보드 새 창에서 열기 →</a>' +
-      (!managed && state.auth ? '<button type="button" data-action="open-manage-key" data-key="' + esc(b.key) + '" class="px-3 py-2 bg-fastfive-main text-white font-bold rounded-lg hover:bg-fastfive-dark">+ 우리 물건으로 등록</button>' : '') +
+      (!managed && state.auth ? '<button type="button" data-action="open-manage-key" data-key="' + esc(b.key) + '" class="px-3 py-2 bg-fastfive-main text-white font-bold rounded-lg hover:bg-fastfive-dark">+ VC매물로 등록</button>' : '') +
       (!managed && !state.auth ? '<span class="text-slate-500">물건으로 등록하려면 Google 로그인이 필요합니다.</span>' : '') +
       '<span class="text-slate-400">제안서는 대시보드 [드라이브]에서 저장한 뒤 이 화면에서 연결할 수 있습니다.</span>' +
       '</div>';
@@ -1477,12 +1700,62 @@
     return null;
   };
 
+  // 선택한 VC매물 카드 강조 (+ 목록으로 스크롤)
+  const setManagedSelected = (id) => {
+    state.managed.selectedId = id || '';
+    const listEl = $('managed-list');
+    if (!listEl) return;
+    let target = null;
+    listEl.querySelectorAll('[data-testid="managed-card"]').forEach((card) => {
+      const on = !!id && card.getAttribute('data-id') === id;
+      card.classList.toggle('ring-2', on);
+      card.classList.toggle('ring-fastfive-main/40', on);
+      card.classList.toggle('border-fastfive-main', on);
+      card.classList.toggle('border-slate-200', !on);
+      card.setAttribute('data-selected', on ? 'true' : 'false');
+      if (on) target = card;
+    });
+    if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
+
+  const setBranchSelected = (id) => {
+    state.managed.selectedBranchId = id || '';
+    const listEl = $('managed-list');
+    if (!listEl) return;
+    let target = null;
+    listEl.querySelectorAll('[data-testid="ff-branch-card"]').forEach((card) => {
+      const on = !!id && card.getAttribute('data-ff-id') === id;
+      card.classList.toggle('ring-2', on);
+      card.classList.toggle('ring-fastfive-main/40', on);
+      card.classList.toggle('border-fastfive-main', on);
+      card.classList.toggle('border-slate-200', !on);
+      card.setAttribute('data-selected', on ? 'true' : 'false');
+      if (on) target = card;
+    });
+    if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
+
+  const focusBranch = (b) => {
+    if (!b) return;
+    setManagedSelected('');
+    setBranchSelected(b.id);
+    if (b.lat == null || b.lng == null) {
+      toast('아직 좌표를 찾지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      return;
+    }
+    if (state.mapApi) state.mapApi.focus(branchMapItem(b));
+    toast(b.name + ' · ' + b.address);
+  };
+
   const openDetail = (building) => {
     if (!building) return;
+    const m = managedForBuilding(building);
+    setBranchSelected('');
+    if (m) setManagedSelected(m.id || '');
     state.detail.building = building;
     state.detail.form = { type: 'call', date: Core.todayString(), time: Core.nowTimeString(), content: '', proposalFile: null, error: '', busy: false };
     renderDetail();
-    if (state.mapApi) state.mapApi.focus(building);
+    if (state.mapApi) state.mapApi.focus(m ? managedMapItem(m) : building);
   };
   const closeDetail = () => {
     state.detail.building = null;
@@ -1490,6 +1763,8 @@
     const modal = $('detail-modal');
     if (modal) modal.classList.add('hidden');
     if (!state.picker.open && !state.manageForm) document.body.classList.remove('modal-open');
+    setManagedSelected('');
+    setBranchSelected('');
     if (state.mapApi) state.mapApi.focus(null);
   };
 
@@ -1565,20 +1840,44 @@
     window.open(Core.buildDashboardUrl(pf), '_blank', 'noopener');
   };
 
-  // ── 우리 물건 등록·수정·삭제 ────────────────────────────────────
-  const openManaged = (m) => {
+  // ── VC매물 등록·수정·삭제 ────────────────────────────────────
+  // 사업성검토: 연결된 제안서가 있으면 대시보드(새 창), 없으면 안내만
+  const openManagedProposal = (m) => {
     if (!m) return;
     const pf = managedProposalFile(m);
     if (pf && pf.fileId) { window.open(Core.buildDashboardUrl(pf), '_blank', 'noopener'); return; }
-    openDetail(managedToBuilding(m));
+    toast('연결된 제안서가 없습니다. [수정]에서 제안서를 연결해 주세요.');
   };
   const onMapSelect = (item) => {
     if (!item) return;
+    if (item._ffId) {
+      const b = state.ff.branches.find((x) => x && x.id === item._ffId);
+      if (b) { focusBranch(b); return; }
+    }
     if (item._managedId) {
-      const m = state.managed.items.find((x) => x && x.id === item._managedId);
-      if (m) { openManaged(m); return; }
+      const m = managedById(item._managedId) || managedByKey(item.key);
+      if (m) { openDetail(managedToBuilding(m)); return; }
     }
     openDetail(item);
+  };
+
+  // 지도 범례·카테고리 칩 클릭 — '전체' / 작업모드 6종 / 'FF지점' (다시 누르면 해제)
+  const onCategoryClick = (key) => {
+    if (state.tab !== 'managed') return;
+    if (key === 'ALL') {
+      state.managed.ffOnly = false;
+      state.managed.workMode = '';
+    } else if (key === 'FF') {
+      state.managed.ffOnly = !state.managed.ffOnly;
+      if (state.managed.ffOnly) state.managed.workMode = '';
+    } else {
+      const was = !state.managed.ffOnly && state.managed.workMode === key;
+      state.managed.ffOnly = false;
+      state.managed.workMode = was ? '' : key;
+    }
+    const msel = $('m-mode');
+    if (msel) msel.value = state.managed.workMode || '';
+    renderManaged();
   };
 
   const openManageForm = (building, existing) => {
@@ -1741,7 +2040,7 @@
     ) : '';
     const pf = f.proposalFile;
     panel.innerHTML = '<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">' +
-      '<div><div class="text-lg font-extrabold text-slate-900" data-testid="manage-title">' + (f.mode === 'edit' ? '우리 물건 수정' : '우리 물건 등록') + '</div>' +
+      '<div><div class="text-lg font-extrabold text-slate-900" data-testid="manage-title">' + (f.mode === 'edit' ? 'VC매물 수정' : 'VC매물 등록') + '</div>' +
       '<div class="text-[12px] text-slate-500 mt-0.5">건축물대장 정보는 자동으로 채워졌습니다. 물건명·등급·작업모드를 정해 저장하세요.</div></div>' +
       '<button type="button" data-action="close-manage" class="w-8 h-8 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 font-bold" aria-label="닫기">✕</button></div>' +
       '<div class="p-5 space-y-4">' +
@@ -1865,7 +2164,7 @@
     if (!state.auth) return;
     const m = state.managed.items.find((x) => x && x.id === id);
     if (!m) return;
-    if (!window.confirm("'" + (m.name || m.buildingName || '물건') + "'을(를) 우리 물건 목록에서 삭제할까요? (활동 기록은 남습니다)")) return;
+    if (!window.confirm("'" + (m.name || m.buildingName || '물건') + "'을(를) VC매물 목록에서 삭제할까요? (활동 기록은 남습니다)")) return;
     const f = state.manageForm;
     try {
       const res = await driveApi().deleteManagedProperty(id);
@@ -2038,16 +2337,28 @@
       return;
     }
     if (action === 'reload-managed') { loadManagedProperties(); return; }
+    if (action === 'map-category') { onCategoryClick(target.getAttribute('data-category') || 'ALL'); return; }
+    if (action === 'select-ff-branch') {
+      const b = state.ff.branches.find((x) => x && x.id === target.getAttribute('data-ff-id'));
+      if (b) focusBranch(b);
+      return;
+    }
     if (action === 'open-managed') {
       const id = target.getAttribute('data-id');
-      const m = state.managed.items.find((x) => x && x.id === id);
-      if (m) openManaged(m);
+      const m = managedById(id);
+      if (m) openDetail(managedToBuilding(m));
       return;
     }
     if (action === 'open-managed-detail') {
       const id = target.getAttribute('data-id');
-      const m = state.managed.items.find((x) => x && x.id === id);
+      const m = managedById(id);
       if (m) openDetail(managedToBuilding(m));
+      return;
+    }
+    if (action === 'open-managed-proposal') {
+      const id = target.getAttribute('data-id');
+      const m = managedById(id);
+      if (m) openManagedProposal(m);
       return;
     }
     if (action === 'edit-managed') {
@@ -2288,7 +2599,7 @@
         }
       });
     }
-    // 우리 물건 필터
+    // VC매물 필터
     const mq = $('m-query');
     if (mq) mq.addEventListener('input', () => { state.managed.query = mq.value || ''; renderManaged(); });
     ['m-district', 'm-grade', 'm-mode'].forEach((id) => {
@@ -2297,6 +2608,7 @@
         state.managed.district = ($('m-district') && $('m-district').value) || 'ALL';
         state.managed.grade = ($('m-grade') && $('m-grade').value) || '';
         state.managed.workMode = ($('m-mode') && $('m-mode').value) || '';
+        if (id === 'm-mode') state.managed.ffOnly = false;
         renderManaged();
       });
     });
@@ -2467,13 +2779,14 @@
 
   const init = async () => {
     state.geo.cache = readGeoCache();
+    state.ff.cache = readFfGeoCache();
     bindEvents();
     initAuth();
     if (MapMod && $('map-root')) {
-      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect }); } catch (e) { state.mapApi = null; }
+      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
-    await loadIndex();
+    await Promise.all([loadIndex(), loadFfBranches()]);
     if (state.index) {
       // URL 파라미터(?district=강남구&q=역삼동)로 바로 열기 지원
       try {

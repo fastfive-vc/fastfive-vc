@@ -346,6 +346,23 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   const g2 = core.geocodeQueryFor({ road: '', jibun: '서울특별시 강남구 개포동 12-2번지' });
   check('지오코딩 검색어: 도로명 없으면 지번(parcel)·번지 제거', g2 && g2.type === 'parcel' && g2.query === '서울특별시 강남구 개포동 12-2', JSON.stringify(g2));
   check('지오코딩 검색어: 주소 없음 → null', core.geocodeQueryFor({}) === null && core.geocodeQueryFor(null) === null);
+
+  // FF지점 주소 정규화(오타 보정 · 괄호/층 제거 · 도로명/지번 추출)
+  const n1 = core.normalizeBranchAddress('서울특별시특별시 강서구 공항대로 337, 지상1층~4층 (태현빌딩)');
+  check('FF주소: 서울특별시특별시 보정 + 도로명', n1 && n1.type === 'road' && n1.query === '서울특별시 강서구 공항대로 337', JSON.stringify(n1));
+  const n2 = core.normalizeBranchAddress('서울특별시시 중구 삼일대로 343, 11층 (대신파이낸스센터)');
+  check('FF주소: 서울특별시시 보정', n2 && n2.query === '서울특별시 중구 삼일대로 343', JSON.stringify(n2));
+  const n3 = core.normalizeBranchAddress('서울 성북구 동소문로 284, 길음 서희스타힐스');
+  check('FF주소: 서울 구 보정', n3 && n3.query === '서울특별시 성북구 동소문로 284', JSON.stringify(n3));
+  const n4 = core.normalizeBranchAddress('서울특별시 강남구 논현동 6-10, 6-6 및 6-2번지, 5~8층');
+  check('FF주소: 지번 주소(parcel)', n4 && n4.type === 'parcel' && n4.query === '서울특별시 강남구 논현동 6-10', JSON.stringify(n4));
+  const n5 = core.normalizeBranchAddress('서울특별시 강남구 삼성동 테헤란로 87길 36, 24층 (삼성동, 공항타워)');
+  check('FF주소: 동 끼인 도로명 정리 + 길', n5 && n5.query === '서울특별시 강남구 테헤란로 87길 36', JSON.stringify(n5));
+  const n6 = core.normalizeBranchAddress('서울특별시 마포구 홍익로5안길 28, 4층~6층 (서교동, 스퀘어빌)');
+  check('FF주소: 안길·가길 도로명', n6 && n6.query === '서울특별시 마포구 홍익로5안길 28', JSON.stringify(n6));
+  const n7 = core.normalizeBranchAddress('서울특별시 성동구 뚝섬로17가길 49, 지하1층~2층 (성수동, 베이스성수)');
+  check('FF주소: 가길 도로명', n7 && n7.query === '서울특별시 성동구 뚝섬로17가길 49', JSON.stringify(n7));
+  check('FF주소: 빈 주소 → null', core.normalizeBranchAddress('') === null && core.normalizeBranchAddress(null) === null);
 }
 
 console.log('\nchecks=' + total + ' fails=' + failed);

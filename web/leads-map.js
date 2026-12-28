@@ -23,7 +23,7 @@
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
   const SEOUL_CENTER = { lat: 37.5665, lng: 126.9780 };
-  const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B' };
+  const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B', branch: '#E11D48' };
 
   const hasNaver = () => !!(root.naver && root.naver.maps && typeof root.naver.maps.Map === 'function');
 
@@ -36,6 +36,17 @@
 
   const iconFor = (b, kind, selected) => {
     const maps = root.naver.maps;
+    // FF지점 — VC매물과 구분되는 사각형 'FF' 배지 마커
+    if (b && b.mapKind === 'branch') {
+      const color = (b && b.mapColor) || COLORS.branch;
+      const w = 30, h = 22;
+      const html = '<div data-map-marker="1" data-marker-kind="branch" data-marker-label="FF" ' +
+        'style="display:flex;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
+        'border-radius:7px;background:' + esc(color) + ';color:#fff;font-size:10px;font-weight:900;letter-spacing:0.02em;' +
+        'border:' + (selected ? 3 : 2) + 'px solid ' + (selected ? COLORS.selected : '#ffffff') + ';' +
+        'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer">FF</div>';
+      return { content: html, size: new maps.Size(w, h), anchor: new maps.Point(w / 2, h / 2) };
+    }
     const label = b && b.mapLabel ? String(b.mapLabel) : '';
     if (label) {
       const color = (b && b.mapColor) || COLORS.default;
@@ -65,6 +76,8 @@
       reason: '',
       buildings: [],
       totalMatched: 0,
+      entityLabel: '건물',
+      countParts: null,
       badges: null,
       legend: [],
       selected: null,
@@ -112,6 +125,12 @@
 
     overlay = document.createElement('div');
     overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:10;';
+    overlay.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('[data-map-legend-chip]') : null;
+      if (!btn) return;
+      const key = btn.getAttribute('data-map-legend-chip');
+      if (key && typeof opts.onCategoryClick === 'function') opts.onCategoryClick(key);
+    });
     container.appendChild(overlay);
     if (state.mode === 'fallback') container.setAttribute('data-map-provider', 'fallback');
 
@@ -132,7 +151,7 @@
         if (!c) return;
         seen.add(b.key);
         const act = badgeOf(b.key);
-        const kind = b.mapLabel ? 'managed' : (act && act.proposalCount > 0 ? 'proposal' : (act && act.count > 0 ? 'activity' : 'default'));
+        const kind = b.mapKind === 'branch' ? 'branch' : (b.mapLabel ? 'managed' : (act && act.proposalCount > 0 ? 'proposal' : (act && act.count > 0 ? 'activity' : 'default')));
         const selected = !!(state.selected && String(state.selected.key) === String(b.key));
         const sig = markerSig(b, kind, selected);
         let rec = state.markers.get(b.key);
@@ -161,7 +180,7 @@
             rec.sig = sig;
           }
         }
-        const z = selected ? 100 : (kind === 'proposal' ? 30 : (b.mapLabel ? 25 : (kind === 'activity' ? 20 : 10)));
+        const z = selected ? 100 : (kind === 'proposal' ? 30 : (kind === 'branch' ? 22 : (b.mapLabel ? 25 : (kind === 'activity' ? 20 : 10))));
         if (typeof rec.marker.setZIndex === 'function') rec.marker.setZIndex(z);
       });
       state.markers.forEach((rec, key) => {
@@ -190,12 +209,22 @@
         return;
       }
 
-      // 범례 (왼쪽 위)
+      // 범례·카테고리 칩 (왼쪽 위) — clickable 이면 클릭해 필터
       const legend = Array.isArray(state.legend) ? state.legend : [];
       if (legend.length) {
-        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[80%]">' +
-          legend.map((it) => '<span class="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/95 border border-slate-200 text-[10.5px] font-bold text-slate-700 shadow-sm">' +
-            '<span style="width:8px;height:8px;border-radius:9999px;background:' + esc(it.color || COLORS.default) + ';display:inline-block"></span>' + esc(it.label) + '</span>').join('') +
+        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' +
+          legend.map((it) => {
+            const active = !!it.active;
+            const clickable = !!it.clickable;
+            const cls = 'inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-bold shadow-sm ' +
+              (active ? 'bg-fastfive-main text-white border-fastfive-main' : 'bg-white/95 text-slate-700 border-slate-200 hover:bg-slate-50');
+            const dot = '<span style="width:8px;height:8px;border-radius:9999px;background:' + esc(it.color || COLORS.default) + ';display:inline-block;border:1px solid ' + (active ? 'rgba(255,255,255,.8)' : 'transparent') + '"></span>';
+            const label = esc(it.label || it.key || '');
+            if (clickable) {
+              return '<button type="button" data-map-legend-chip="' + esc(it.key || '') + '" data-active="' + (active ? 'true' : 'false') + '" class="' + cls + '" style="pointer-events:auto;cursor:pointer">' + dot + label + '</button>';
+            }
+            return '<span class="' + cls + '">' + dot + label + '</span>';
+          }).join('') +
           '</div>';
       }
 
@@ -212,8 +241,15 @@
           : 'bg-white/95 border-slate-200 text-slate-600';
         bottom += '<div data-map-geo="' + esc(kind) + '" class="self-start inline-flex px-2.5 py-1.5 rounded-lg border shadow-sm text-[11px] font-semibold max-w-full">' + esc(state.geo.text) + '</div>';
       }
+      let countHtml = '';
+      if (Array.isArray(state.countParts) && state.countParts.length) {
+        countHtml = state.countParts.map((p) => esc(p.label || '') + ' <b class="tabular-nums text-slate-700">' +
+          esc((Number(p.count) || 0).toLocaleString('ko-KR')) + esc(p.unit || '건') + '</b>').join(' · ');
+      } else {
+        countHtml = esc(state.entityLabel || '건물') + ' <b class="tabular-nums text-slate-700">' + esc(total.toLocaleString('ko-KR')) + '건</b>';
+      }
       bottom += '<div data-map-status="' + esc(state.mode) + '" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 border border-slate-200 text-[10.5px] text-slate-500 shadow-sm">' +
-        '건물 <b class="tabular-nums text-slate-700">' + esc(total.toLocaleString('ko-KR')) + '건</b> · 마커 <b class="tabular-nums text-slate-700">' + esc(state.markers.size.toLocaleString('ko-KR')) + '개</b>' +
+        countHtml + ' · 마커 <b class="tabular-nums text-slate-700">' + esc(state.markers.size.toLocaleString('ko-KR')) + '개</b>' +
         (withCoords && withCoords !== total ? ' · 좌표 보유 ' + esc(withCoords.toLocaleString('ko-KR')) + '건' : '') +
         '</div>';
       html += '<div class="absolute left-2 right-2 bottom-2 flex flex-col gap-1 items-start">' + bottom + '</div>';
@@ -227,6 +263,8 @@
         state.buildings = Array.isArray(list) ? list : [];
         if (meta && meta.totalMatched !== undefined) state.totalMatched = Number(meta.totalMatched) || 0;
         else state.totalMatched = state.buildings.length;
+        if (meta && meta.entityLabel) state.entityLabel = String(meta.entityLabel);
+        state.countParts = (meta && Array.isArray(meta.countParts)) ? meta.countParts : null;
         if (state.selected && !state.buildings.some((b) => b && String(b.key) === String(state.selected.key))) state.selected = null;
         syncMarkers();
         renderOverlay();
@@ -281,7 +319,8 @@
           selectedKey: state.selected ? state.selected.key : null,
           hasCoords: state.markers.size > 0,
           totalMatched: state.totalMatched,
-          geo: state.geo && state.geo.kind ? state.geo.kind : 'ok'
+          geo: state.geo && state.geo.kind ? state.geo.kind : 'ok',
+          entityLabel: state.entityLabel
         };
       },
       destroy() {
