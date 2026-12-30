@@ -443,7 +443,7 @@ https://apis.data.go.kr/1613000/RTMSDataSvcNrgTrade/getRTMSDataSvcNrgTrade
   묶음은 두 단계 확대해 분할하고, 개별 거래는 하단 상세 카드(평당가·금액·면적·지번·건물명·용도·층·거래유형·날짜·도로명·위치 정밀도)를 연다.
 - 레이어 on/off: 범례 오른쪽 **`실거래 ON/OFF`** 스위치(`data-map-nrg-toggle`), 기본 ON, 설정은 `localStorage.fastfive_nrg_hidden`.
   기존 VC매물·FF지점 마커/칩/FF지점 스위치와 독립적으로 함께 표시된다(모든 탭 공통).
-- 하단 상태: `상업 실거래 N건 · 2026.01~2026.12 · 평균 X만원/평 · 묶음 M개` (`data-map-nrg-status`).
+- 하단 상태: `상업 실거래 N건 · 2026.01~2026.12 · 평균 X만원/평 · 묶음 M개` (`data-map-nrg-status`). 지도 영역이 일부만 보이면 `보이는 평균`으로 표시(보이는 거래의 면적 가중 평균).
 - 주의: 실거래 레이어 마커는 `data-marker-kind="nrg"` 이며 기존 하단 `마커 N개` 에는 포함되지 않는다.
 
 ### 7.5 테스트

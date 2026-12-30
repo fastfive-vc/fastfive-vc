@@ -476,10 +476,11 @@
         const months = (nrg.meta && Array.isArray(nrg.meta.months)) ? nrg.meta.months : [];
         const monLbl = (m) => { const t = String(m || ''); return /^\d{6}$/.test(t) ? t.slice(0, 4) + '.' + t.slice(4, 6) : t; };
         const range = months.length ? (monLbl(months[0]) + '~' + monLbl(months[months.length - 1])) : '';
-        bottom += '<div data-map-nrg-status="' + esc(nrg.total) + '" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-50/95 border border-cyan-200 text-[10.5px] text-cyan-900 shadow-sm">' +
+        const partial = Number(nrg.total || 0) < nrg.deals.length;
+        bottom += '<div data-map-nrg-status="' + esc(nrg.total) + '" title="평균 평당가 = 보이는 거래의 거래금액 합계 ÷ 면적 합계 (면적 가중)" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-50/95 border border-cyan-200 text-[10.5px] text-cyan-900 shadow-sm">' +
           '상업 실거래 <b class="tabular-nums">' + esc((nrg.deals.length).toLocaleString('ko-KR')) + '건</b>' +
           (range ? ' · ' + esc(range) : '') +
-          ' · 평균 <b class="tabular-nums">' + esc(fmtPrice(nrg.avg, true)) + '</b>' +
+          (partial ? ' · 보이는 평균 ' : ' · 평균 ') + '<b class="tabular-nums">' + esc(fmtPrice(nrg.avg, true)) + '</b>' +
           ' · 묶음 <b class="tabular-nums">' + esc((nrg.clusters ? nrg.clusters.length : 0).toLocaleString('ko-KR')) + '개</b>' +
           '</div>';
       }
