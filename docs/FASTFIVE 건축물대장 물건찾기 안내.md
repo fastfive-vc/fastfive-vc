@@ -52,7 +52,7 @@ https://apis.data.go.kr/1613000/BldRgstHubService/getBrTitleInfo
 - 인증키 우선순위: `--key <키>` → 환경변수 `BLDG_API_KEY` → `web/src/app.jsx` 의 `EMBEDDED_SITE_API_KEYS.bldg` 내장 키.
   키 값은 이 문서·저장소 신규 파일·채팅에 남기지 않는다.
 - 표제부 항목 중 최소 필드만 저장한다: 관리번호, 건물명, 도로명/지번 주소, 구/법정동, 건물 동명, 주용도,
-  연면적(`totArea`), 대지면적(`platArea`), 건축면적(`archArea`), 지상/지하 층수, 사용승인일(`useAprDay`), 높이(`heit`), 가구수(`hhldCnt`).
+  연면적(`totArea`), 대지면적(`platArea`), 건축면적(`archArea`), 지상/지하 층수, 사용승인일(`useAprDay`), 높이(`heit`). (가구수는 2026-12-30 화면에서 제거)
 - **좌표는 이 API 에 없다.** 이번 버전에는 좌표 필드를 두지 않았고, 나중에 지오코딩/좌표 소스를 붙일 수 있게만 해 두었다(§4 지도 교체).
 
 ### 2.2 법정동 코드 확보 방법
@@ -330,6 +330,7 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 
 - 이미지 파일은 같은 공유드라이브의 **`물건관리/이미지/`** 폴더에 multipart/related 로 업로드하고(`uploadManagedImage`), 표시할 때는
   `files/{id}?alt=media` 로 Blob 을 받아 `URL.createObjectURL` 로 그린다(`fetchFileBlob`). 물건 삭제 시 이미지 파일은 지우지 않는다.
+- **가상 조감도**(2026-12-30): 표지사진이 없는 VC매물(제안서 자동 등록 6건)에 제안서의 건축규모(층수·면적·용도·대지면적)를 바탕으로 AI 생성한 실사형 조감도를 대표사진으로 붙인다. 이미지는 `물건관리/이미지/`에 `가상조감도_*.png` 로 업로드했고, `web/leads/virtual-covers.json`(buildingKey→fileId 매핑)을 `loadVirtualCovers` 가 읽어 `applyVirtualCovers` 로 화면 목록에만 합쳐 보여준다(물건목록.json 은 변경하지 않음 — 물건을 수정·저장하면 images 에 함께 저장됨).
 - 제안서 JSON 연결은 `proposalFile`(물건) 또는 최신 `proposal` 활동의 `proposalFile` 중 하나라도 있으면 카드 클릭 시 대시보드로 열린다.
 - 등급·작업모드 목록·색은 `web/leads-core.js` 의 `GRADES`/`WORK_MODES` 에서 바꿀 수 있다.
 

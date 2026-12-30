@@ -136,6 +136,8 @@
       branches: [], loaded: false, error: '', cache: {},
       pending: {}, failed: {}, queue: [], active: 0, disabled: false, errors: 0
     },
+    // 가상 조감도(제안서 건축규모 기반 AI 생성) — 표지사진이 없는 VC매물에 기본 이미지로 붙인다 (leads/virtual-covers.json)
+    virtualCovers: [],
     // 상업용건물 매매 실거래 레이어 (leads/nrg-deals.json) — 지도 줌별 묶음 평균 평당가
     nrg: {
       deals: [], meta: null, loaded: false, loading: false, error: '',
@@ -632,6 +634,34 @@
     }
   };
 
+  // 가상 조감도 파일: 표지사진이 없는 VC매물에 붙일 대표 이미지(물건관리/이미지) 목록.
+  // 물건목록.json 을 건드리지 않고 화면에서만 합쳐 보여 준다 — 물건을 수정·저장하면 images 에 함께 저장된다.
+  const loadVirtualCovers = async () => {
+    try {
+      const res = await fetch(LEADS_BASE + '/virtual-covers.json', { cache: 'force-cache' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      state.virtualCovers = Array.isArray(json) ? json.filter((c) => c && c.buildingKey && c.fileId) : [];
+    } catch (err) {
+      state.virtualCovers = [];
+    }
+  };
+  const applyVirtualCovers = (p) => {
+    if (!p || !Array.isArray(state.virtualCovers) || !state.virtualCovers.length) return p;
+    const hits = state.virtualCovers.filter((c) => c.buildingKey === p.buildingKey);
+    if (!hits.length) return p;
+    const existing = Array.isArray(p.images) ? p.images.slice() : [];
+    hits.forEach((c) => {
+      if (existing.some((im) => im && im.fileId === c.fileId)) return;
+      existing.push({ fileId: c.fileId, name: c.name || '가상 조감도', category: c.category || '조감도', isCover: !!c.isCover });
+    });
+    if (!existing.length) return p;
+    if (!existing.some((im) => im.isCover)) existing[0].isCover = true;
+    const cats = Array.isArray(p.imageCategories) && p.imageCategories.length ? p.imageCategories.slice() : [];
+    existing.forEach((im) => { if (im.category && cats.indexOf(im.category) < 0) cats.push(im.category); });
+    return Object.assign({}, p, { images: existing, imageCategories: cats });
+  };
+
   const loadManagedProperties = async () => {
     if (!state.auth || state.managed.loading) return;
     state.managed.loading = true;
@@ -641,7 +671,7 @@
       const res = await driveApi().readManagedProperties();
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : [];
       // 기존 물건의 담당자(이름)를 명단의 이메일과 매칭해 manager·managerEmail 을 함께 보정한다
-      state.managed.items = props.map((p) => Core.reconcileManagedManager(Object.assign({}, p)));
+      state.managed.items = props.map((p) => applyVirtualCovers(Core.reconcileManagedManager(Object.assign({}, p))));
       state.managed.loaded = true;
       // 내 담당으로 지정된 물건이 하나도 없으면 전체 보기로 시작한다
       if (state.managed.scope === 'mine' && state.managed.items.length && !state.managed.items.some(isMyManaged)) {
@@ -1876,7 +1906,6 @@
       infoCell('건축면적', '<span class="tabular-nums">' + esc(Core.formatNumber(b.archArea, 1)) + '㎡</span> <span class="text-slate-400 font-normal tabular-nums">(' + esc(Core.formatNumber(Core.sqmToPyung(b.archArea), 1)) + '평)</span>') +
       infoCell('층수', '<span class="tabular-nums">지상 ' + esc(b.floorsAbove) + '층' + (b.floorsBelow ? ' / 지하 ' + esc(b.floorsBelow) + '층' : '') + '</span>') +
       infoCell('높이', b.height ? '<span class="tabular-nums">' + esc(b.height) + 'm</span>' : '-') +
-      infoCell('가구수', b.households ? '<span class="tabular-nums">' + esc(b.households) + '가구</span>' : '-') +
       infoCell('관리번호', '<span class="tabular-nums text-[12px] font-mono">' + esc(b.key) + '</span>') +
       '</div>';
 
@@ -3508,7 +3537,7 @@
       try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
-    await Promise.all([loadIndex(), loadFfBranches()]);
+    await Promise.all([loadIndex(), loadFfBranches(), loadVirtualCovers()]);
     if (state.index) {
       // URL 파라미터(?district=강남구&q=역삼동)로 바로 열기 지원
       try {
