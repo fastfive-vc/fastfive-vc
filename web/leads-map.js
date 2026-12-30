@@ -6,15 +6,22 @@
  *   map.setBuildings(list, { totalMatched })  // 현재 목록(좌표가 있는 건물만 마커로)
  *   map.setBadges(byKey)                       // 활동 요약 Map (제안서 발송 등)
  *   map.setLegend(items)                       // [{ label, color }] — 작업모드 범례
+ *   map.setFfToggle({ on })                    // FF지점 표시 on/off 스위치
+ *   map.setDealToggle({ on })                  // 상업용건물 실거래 레이어 on/off 스위치 (null 이면 숨김)
+ *   map.setDeals(deals, { visible, meta })     // 상업용건물 매매 실거래 — 줌별 묶음 평균 평당가 마커
  *   map.setGeoStatus({ kind, text })           // 주소→좌표 변환 상태 표시
  *   map.focus(building)                        // 선택한 건물로 이동·강조
  *   map.fitToMarkers()                         // 현재 마커 전체가 보이도록 맞춤
- *   map.getState()                             // { provider, buildings, markers, selectedKey, hasCoords }
+ *   map.getState()                             // { provider, buildings, markers, selectedKey, hasCoords, nrg… }
+ *   map.getNrgView()                           // { zoom, clusters:[{ key, lat, lng, count, avg }], total, avg }
  *   map.destroy()
  *
  * · Naver Maps JS v3 (maps.js?ncpKeyId=...) 스크립트는 leads.html 에서 먼저 로드한다.
  * · 건축물대장 데이터에는 좌표가 없어서 leads.js 가 주소를 지오코딩해 building.lat/lng 를 채워 준다.
  * · 관리 물건은 building.mapLabel(작업/설계/…), building.mapColor 로 라벨 마커를 그린다.
+ * · 실거래 레이어: 지도 줌에 따라 거래를 격자로 묶어 평균 평당가(만원/평)와 건수를 마커로 그리고,
+ *   줌인하면 잘게 나뉘고 NRG_INDIVIDUAL_ZOOM(17) 이상에서는 거래별 마커 + 클릭 시 상세 카드를 보여 준다.
+ *   (집계는 leads-core.js aggregateNrgDeals — window.FastFiveLeads 가 먼저 로드되어야 한다)
  */
 (function (root) {
   'use strict';
@@ -23,7 +30,7 @@
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
   const SEOUL_CENTER = { lat: 37.5665, lng: 126.9780 };
-  const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B', branch: '#E11D48' };
+  const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B', branch: '#E11D48', nrg: '#0E7490' };
 
   const hasNaver = () => !!(root.naver && root.naver.maps && typeof root.naver.maps.Map === 'function');
 
@@ -74,6 +81,36 @@
     return { content: html, size: new maps.Size(size, size), anchor: new maps.Point(size / 2, size / 2) };
   };
 
+  // 상업용건물 매매 실거래 마커 — 평균 평당가(만원/평)와 건수. 개별 거래(prec 3)는 점선 테두리.
+  const nrgIconFor = (c, selected) => {
+    const maps = root.naver.maps;
+    const Core = root.FastFiveLeads;
+    const fmt = (Core && Core.nrgFormatPrice) ? Core.nrgFormatPrice : ((v) => String(Math.round(Number(v) || 0)));
+    const price = fmt(c.avg);
+    const single = c.count === 1;
+    const approx = single && Number(c.precMin) >= 3;
+    const color = approx ? '#5E8C9A' : COLORS.nrg; // 동 중심 근사는 옅은 청회색
+    if (single) {
+      const w = Math.max(54, price.length * 7 + 16);
+      const h = 22;
+      const html = '<div data-map-marker="1" data-marker-kind="nrg" data-nrg-count="1" data-nrg-avg="' + esc(c.avg) + '" data-nrg-prec="' + esc(c.precMin) + '" ' +
+        'style="display:flex;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
+        'border-radius:9999px;background:' + color + ';color:#fff;font-size:10.5px;font-weight:800;letter-spacing:-0.03em;' +
+        'border:' + (selected ? 3 : 2) + 'px ' + (approx ? 'dashed' : 'solid') + ' ' + (selected ? COLORS.selected : '#ffffff') + ';' +
+        'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer">' + esc(price) + '</div>';
+      return { content: html, size: new maps.Size(w, h), anchor: new maps.Point(w / 2, h / 2) };
+    }
+    const w = Math.max(56, price.length * 7 + 18);
+    const h = 32;
+    const html = '<div data-map-marker="1" data-marker-kind="nrg" data-nrg-count="' + esc(c.count) + '" data-nrg-avg="' + esc(c.avg) + '" data-nrg-prec="' + esc(c.precMin) + '" ' +
+      'style="display:flex;flex-direction:column;align-items:center;justify-content:center;width:' + w + 'px;height:' + h + 'px;box-sizing:border-box;' +
+      'border-radius:10px;background:' + color + ';color:#fff;border:' + (selected ? 3 : 2) + 'px solid ' + (selected ? COLORS.selected : '#ffffff') + ';' +
+      'box-shadow:0 2px 6px rgba(15,23,42,.35);white-space:nowrap;cursor:pointer;line-height:1.08">' +
+      '<span style="font-size:11px;font-weight:900;letter-spacing:-0.03em">' + esc(price) + '</span>' +
+      '<span style="font-size:8.5px;font-weight:700;opacity:.92">' + esc(c.count) + '건</span></div>';
+    return { content: html, size: new maps.Size(w, h), anchor: new maps.Point(w / 2, h / 2) };
+  };
+
   const create = (container, options) => {
     if (!container) throw new Error('지도 컨테이너가 없습니다.');
     const opts = options || {};
@@ -90,7 +127,12 @@
       selected: null,
       geo: { kind: 'ok', text: '' },
       markers: new Map(),
-      map: null
+      map: null,
+      nrg: {
+        deals: [], meta: null, visible: false, toggle: null,
+        clusters: [], markers: new Map(), info: null,
+        grid: 0, total: 0, avg: 0, timer: null, zoom: null
+      }
     };
 
     container.innerHTML = '';
@@ -119,6 +161,12 @@
           mapDataControl: false
         });
         state.map = map;
+        // 줌·이동이 바뀌면 실거래 묶음을 다시 계산한다
+        ['zoom_changed', 'idle', 'bounds_changed'].forEach((evt) => {
+          try {
+            root.naver.maps.Event.addListener(map, evt, () => { scheduleNrgSync(); });
+          } catch (e) {}
+        });
       } catch (err) {
         state.mode = 'fallback';
         state.reason = '네이버 지도를 초기화하지 못했습니다: ' + ((err && err.message) || err);
@@ -133,6 +181,17 @@
     overlay = document.createElement('div');
     overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:10;';
     overlay.addEventListener('click', (ev) => {
+      const nrgBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-toggle]') : null;
+      if (nrgBtn) {
+        if (typeof opts.onDealToggle === 'function') opts.onDealToggle();
+        return;
+      }
+      const nrgClose = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-close]') : null;
+      if (nrgClose) {
+        state.nrg.info = null;
+        renderOverlay();
+        return;
+      }
       const ffBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-ff-toggle]') : null;
       if (ffBtn) {
         if (typeof opts.onFfToggle === 'function') opts.onFfToggle();
@@ -203,6 +262,103 @@
       });
     };
 
+    // ── 상업용건물 매매 실거래 레이어 (줌별 묶음 평균 평당가) ──────────
+    const nrgBounds = () => {
+      try {
+        if (!state.map || typeof state.map.getBounds !== 'function') return null;
+        const b = state.map.getBounds();
+        if (!b) return null;
+        const min = (typeof b.getMin === 'function') ? b.getMin() : (typeof b.getSW === 'function' ? b.getSW() : null);
+        const max = (typeof b.getMax === 'function') ? b.getMax() : (typeof b.getNE === 'function' ? b.getNE() : null);
+        if (!min || !max) return null;
+        const minLat = Number(min.lat()), maxLat = Number(max.lat());
+        const minLng = Number(min.lng()), maxLng = Number(max.lng());
+        if (!isFinite(minLat) || !isFinite(maxLat) || !isFinite(minLng) || !isFinite(maxLng) || maxLat <= minLat || maxLng <= minLng) return null;
+        const padLat = (maxLat - minLat) * 0.12, padLng = (maxLng - minLng) * 0.12;
+        return { minLat: minLat - padLat, maxLat: maxLat + padLat, minLng: minLng - padLng, maxLng: maxLng + padLng };
+      } catch (e) { return null; }
+    };
+
+    const clearNrgMarkers = () => {
+      state.nrg.markers.forEach((rec) => { try { rec.marker.setMap(null); } catch (e) {} });
+      state.nrg.markers.clear();
+    };
+
+    let nrgSyncTimer = null;
+    const scheduleNrgSync = () => {
+      if (!state.nrg.visible) return;
+      if (nrgSyncTimer) clearTimeout(nrgSyncTimer);
+      nrgSyncTimer = setTimeout(() => { nrgSyncTimer = null; syncNrgMarkers(); renderOverlay(); }, 80);
+    };
+
+    const syncNrgMarkers = () => {
+      const n = state.nrg;
+      if (!state.map) return;
+      const Core = root.FastFiveLeads;
+      if (!n.visible || !n.deals.length || !Core || typeof Core.aggregateNrgDeals !== 'function') {
+        clearNrgMarkers();
+        n.clusters = []; n.total = 0; n.avg = 0;
+        return;
+      }
+      const zoom = (typeof state.map.getZoom === 'function') ? (Number(state.map.getZoom()) || 11) : 11;
+      const bounds = nrgBounds();
+      const res = Core.aggregateNrgDeals(n.deals, zoom, bounds ? { bounds: bounds } : undefined);
+      n.clusters = res.clusters; n.grid = res.grid; n.total = res.total; n.avg = res.avg; n.zoom = zoom;
+      if (n.info && !res.clusters.some((c) => c.key === n.info.key)) n.info = null;
+      const seen = new Set();
+      res.clusters.forEach((c) => {
+        seen.add(c.key);
+        const selected = !!(n.info && n.info.key === c.key);
+        const sig = c.count + '|' + c.avg + '|' + c.precMin + '|' + (selected ? '1' : '0') + '|' + c.lat + ',' + c.lng;
+        let rec = n.markers.get(c.key);
+        if (!rec) {
+          const marker = new root.naver.maps.Marker({
+            position: new root.naver.maps.LatLng(c.lat, c.lng),
+            map: state.map,
+            icon: nrgIconFor(c, selected),
+            title: '평당 ' + (Core.nrgFormatPrice ? Core.nrgFormatPrice(c.avg, true) : c.avg) + ' · ' + c.count + '건'
+          });
+          marker.__nrg = c;
+          root.naver.maps.Event.addListener(marker, 'click', () => {
+            const cur = marker.__nrg;
+            if (!cur) return;
+            const z = (typeof state.map.getZoom === 'function') ? (Number(state.map.getZoom()) || 11) : 11;
+            const indZ = Core.NRG_INDIVIDUAL_ZOOM || 17;
+            if (cur.count > 1 && z < indZ) {
+              // 묶음 클릭 → 확대해서 더 잘게 나눈다
+              try {
+                state.map.setCenter(new root.naver.maps.LatLng(cur.lat, cur.lng));
+                state.map.setZoom(Math.min(indZ, z + 2));
+              } catch (e) {}
+              n.info = null;
+              syncNrgMarkers();
+              renderOverlay();
+              return;
+            }
+            n.info = cur;
+            syncNrgMarkers();
+            renderOverlay();
+          });
+          rec = { marker: marker, sig: sig };
+          n.markers.set(c.key, rec);
+        } else {
+          rec.marker.__nrg = c;
+          if (rec.sig !== sig) {
+            try { rec.marker.setPosition(new root.naver.maps.LatLng(c.lat, c.lng)); } catch (e) {}
+            try { rec.marker.setIcon(nrgIconFor(c, selected)); } catch (e) {}
+            rec.sig = sig;
+          }
+        }
+        if (typeof rec.marker.setZIndex === 'function') rec.marker.setZIndex(selected ? 8 : 6);
+      });
+      n.markers.forEach((rec, key) => {
+        if (!seen.has(key)) {
+          try { rec.marker.setMap(null); } catch (e) {}
+          n.markers.delete(key);
+        }
+      });
+    };
+
     const renderOverlay = () => {
       if (!overlay) return;
       const total = state.buildings.length;
@@ -224,7 +380,8 @@
       // 범례·카테고리 칩 (왼쪽 위) — clickable 이면 클릭해 필터
       const legend = Array.isArray(state.legend) ? state.legend : [];
       const ffToggle = state.ffToggle;
-      if (legend.length || ffToggle) {
+      const dealToggle = state.nrg ? state.nrg.toggle : null;
+      if (legend.length || ffToggle || dealToggle) {
         const legendHtml = legend.map((it) => {
           const active = !!it.active;
           const clickable = !!it.clickable;
@@ -248,7 +405,18 @@
             '<span style="width:8px;height:8px;border-radius:9999px;background:#fff;display:inline-block;margin-left:' + (ffOn ? '8px' : '0') + '"></span></span>' +
             'FF지점 ' + (ffOn ? 'ON' : 'OFF') + '</button>'
           : '';
-        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' + legendHtml + ffHtml + '</div>';
+        // 상업용건물 매매 실거래 레이어 on/off 스위치
+        const nrgOn = !!(dealToggle && dealToggle.on);
+        const dealHtml = dealToggle
+          ? '<button type="button" data-map-nrg-toggle="1" data-active="' + (nrgOn ? 'true' : 'false') + '" title="상업용건물 매매 실거래 지도 표시 켜기/끄기" ' +
+            'class="inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-extrabold shadow-sm ' +
+            (nrgOn ? 'bg-white text-cyan-800 border-cyan-300 hover:bg-cyan-50' : 'bg-white/90 text-slate-400 border-slate-200 hover:bg-slate-50') + '" ' +
+            'style="pointer-events:auto;cursor:pointer">' +
+            '<span style="width:18px;height:10px;border-radius:9999px;background:' + (nrgOn ? COLORS.nrg : '#CBD5E1') + ';display:inline-flex;align-items:center;padding:1px;box-sizing:border-box">' +
+            '<span style="width:8px;height:8px;border-radius:9999px;background:#fff;display:inline-block;margin-left:' + (nrgOn ? '8px' : '0') + '"></span></span>' +
+            '실거래 ' + (nrgOn ? 'ON' : 'OFF') + '</button>'
+          : '';
+        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' + legendHtml + ffHtml + dealHtml + '</div>';
       }
 
       // 하단: 선택 정보 + 변환 상태 + 건수
@@ -256,6 +424,33 @@
       if (sel) {
         bottom += '<div data-map-selected="1" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/95 border border-slate-200 shadow-sm text-[11px] font-bold text-slate-800 max-w-full">' +
           '<span class="truncate">' + esc(sel.name || '(건물명 없음)') + ' · ' + esc(sel.address || '') + '</span></div>';
+      }
+      // 실거래 개별 거래 상세 카드 (마커 클릭)
+      const nrg = state.nrg;
+      const CoreNrg = root.FastFiveLeads;
+      if (nrg && nrg.info && Array.isArray(nrg.info.deals) && nrg.info.deals.length) {
+        const d0 = nrg.info.deals[0];
+        const fmtPrice = (CoreNrg && CoreNrg.nrgFormatPrice) ? CoreNrg.nrgFormatPrice : ((v) => String(v || ''));
+        const amount = (CoreNrg && CoreNrg.nrgAmountLabel) ? CoreNrg.nrgAmountLabel(d0.amt) : ((Number(d0.amt) || 0).toLocaleString('ko-KR') + '만원');
+        const dateLbl = (CoreNrg && CoreNrg.nrgDateLabel) ? CoreNrg.nrgDateLabel(d0.date) : '';
+        const py = (Number(d0.ar) * 0.3025).toFixed(1);
+        const dealLbl = ['중개거래', '직거래', '기타'][Number(d0.deal) || 0] || '';
+        const precLbl = (CoreNrg && CoreNrg.NRG_PREC_LABEL && CoreNrg.NRG_PREC_LABEL[d0.prec]) || '위치 근사';
+        const place = [d0.dong, d0.jibun].filter(Boolean).join(' ');
+        const line3 = [
+          amount, '연면적 ' + (Number(d0.ar) || 0).toLocaleString('ko-KR', { maximumFractionDigits: 1 }) + '㎡(' + py + '평)',
+          d0.use || '', (d0.floor !== null && d0.floor !== undefined ? d0.floor + '층' : ''), dealLbl, dateLbl
+        ].filter(Boolean).join(' · ');
+        bottom += '<div data-map-nrg-info="1" class="self-start bg-white/97 border border-cyan-200 rounded-xl shadow-sm px-3 py-2 text-[11px] text-slate-700 max-w-full pointer-events-auto">' +
+          '<div class="flex items-start justify-between gap-2">' +
+            '<div class="font-extrabold text-slate-900 text-[12px]">평당 ' + esc(fmtPrice(nrg.info.avg, true)) +
+              '<span class="ml-1 font-bold text-slate-500">' + esc(amount) + '</span></div>' +
+            '<button type="button" data-map-nrg-close="1" title="닫기" class="shrink-0 px-1.5 -mt-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100" style="pointer-events:auto;cursor:pointer">✕</button>' +
+          '</div>' +
+          '<div class="mt-0.5 font-bold text-slate-800">' + esc(place) + (d0.name ? ' · ' + esc(d0.name) : '') + '</div>' +
+          '<div class="text-slate-600">' + esc(line3) + '</div>' +
+          '<div class="text-[10px] text-slate-400 mt-0.5">' + esc(d0.road || '') + (d0.road ? ' · ' : '') + '위치 ' + esc(precLbl) + '</div>' +
+          '</div>';
       }
       if (state.geo && state.geo.text) {
         const kind = state.geo.kind || 'loading';
@@ -275,6 +470,19 @@
         countHtml + ' · 마커 <b class="tabular-nums text-slate-700">' + esc(state.markers.size.toLocaleString('ko-KR')) + '개</b>' +
         (withCoords && withCoords !== total ? ' · 좌표 보유 ' + esc(withCoords.toLocaleString('ko-KR')) + '건' : '') +
         '</div>';
+      // 실거래 레이어 현황 (켜져 있을 때): 전체 건수 · 기간 · 평균 평당가 · 보이는 묶음 수
+      if (nrg && nrg.visible && nrg.deals && nrg.deals.length) {
+        const fmtPrice = (CoreNrg && CoreNrg.nrgFormatPrice) ? CoreNrg.nrgFormatPrice : ((v) => String(v || ''));
+        const months = (nrg.meta && Array.isArray(nrg.meta.months)) ? nrg.meta.months : [];
+        const monLbl = (m) => { const t = String(m || ''); return /^\d{6}$/.test(t) ? t.slice(0, 4) + '.' + t.slice(4, 6) : t; };
+        const range = months.length ? (monLbl(months[0]) + '~' + monLbl(months[months.length - 1])) : '';
+        bottom += '<div data-map-nrg-status="' + esc(nrg.total) + '" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-50/95 border border-cyan-200 text-[10.5px] text-cyan-900 shadow-sm">' +
+          '상업 실거래 <b class="tabular-nums">' + esc((nrg.deals.length).toLocaleString('ko-KR')) + '건</b>' +
+          (range ? ' · ' + esc(range) : '') +
+          ' · 평균 <b class="tabular-nums">' + esc(fmtPrice(nrg.avg, true)) + '</b>' +
+          ' · 묶음 <b class="tabular-nums">' + esc((nrg.clusters ? nrg.clusters.length : 0).toLocaleString('ko-KR')) + '개</b>' +
+          '</div>';
+      }
       html += '<div class="absolute left-2 right-2 bottom-2 flex flex-col gap-1 items-start">' + bottom + '</div>';
       overlay.innerHTML = html;
     };
@@ -302,6 +510,32 @@
       setFfToggle(info) {
         state.ffToggle = info ? { on: !!info.on } : null;
         renderOverlay();
+      },
+      setDealToggle(info) {
+        state.nrg.toggle = info ? { on: !!info.on } : null;
+        renderOverlay();
+      },
+      // 상업용건물 매매 실거래 — deals(leads-core parseNrgFile 결과)와 표시 여부
+      setDeals(deals, options) {
+        const o = options || {};
+        state.nrg.deals = Array.isArray(deals) ? deals : [];
+        if (o.meta !== undefined) state.nrg.meta = o.meta || null;
+        state.nrg.visible = !!o.visible && state.nrg.deals.length > 0;
+        if (!state.nrg.visible) state.nrg.info = null;
+        syncNrgMarkers();
+        renderOverlay();
+      },
+      getNrgView() {
+        return {
+          visible: !!state.nrg.visible,
+          zoom: state.nrg.zoom,
+          grid: state.nrg.grid,
+          total: state.nrg.total,
+          avg: state.nrg.avg,
+          clusters: (state.nrg.clusters || []).map((c) => ({
+            key: c.key, lat: c.lat, lng: c.lng, count: c.count, avg: c.avg, min: c.min, max: c.max, precMin: c.precMin
+          }))
+        };
       },
       setGeoStatus(info) {
         state.geo = { kind: (info && info.kind) || 'ok', text: (info && info.text) || '' };
@@ -347,12 +581,18 @@
           hasCoords: state.markers.size > 0,
           totalMatched: state.totalMatched,
           geo: state.geo && state.geo.kind ? state.geo.kind : 'ok',
-          entityLabel: state.entityLabel
+          entityLabel: state.entityLabel,
+          nrgDeals: state.nrg.deals.length,
+          nrgVisible: !!state.nrg.visible,
+          nrgMarkers: state.nrg.markers.size,
+          nrgClusters: (state.nrg.clusters || []).length
         };
       },
       destroy() {
         state.markers.forEach((rec) => { try { rec.marker.setMap(null); } catch (e) {} });
         state.markers.clear();
+        clearNrgMarkers();
+        if (nrgSyncTimer) { clearTimeout(nrgSyncTimer); nrgSyncTimer = null; }
         container.innerHTML = '';
         state.map = null;
       }

@@ -865,6 +865,176 @@
     });
   };
 
+  // ── 상업용건물 매매 실거래가 (국토교통부 상업업무용) — 지도 줌별 평균 평당가 레이어 ──
+  // web/leads/nrg-deals.json (tools/fetch-nrg.mjs 생성)을 읽어, 지도 줌에 따라 거래를 묶어
+  // 묶음별 평균 평당가(만원/평)와 건수를 표시한다.
+  const NRG_INDIVIDUAL_ZOOM = 17; // 이 줌 이상은 거래별 개별 마커
+  const NRG_PREC_LABEL = { 1: '도로명주소 일치', 2: '같은 도로 인접 번지(추정)', 3: '동 중심(근사)' };
+
+  // 붙여: 평당 매매가(만원/평) = 거래금액(만원) ÷ (건물면적㎡ × 0.3025)
+  const nrgPricePerPyung = (deal) => {
+    const amt = Number(deal && deal.amt), ar = Number(deal && deal.ar);
+    if (!(amt > 0) || !(ar > 0)) return null;
+    return amt / (ar * SQM_TO_PYUNG);
+  };
+
+  // nrg-deals.json → { meta, deals:[{ lat, lng, prec, amt, ar, land, date, gu, dong, jibun, use, btype, floor, deal, name, road, pp }] }
+  const parseNrgFile = (json) => {
+    if (!json || !Array.isArray(json.items) || !Array.isArray(json.columns)) return { meta: null, deals: [] };
+    const col = {};
+    json.columns.forEach((c, i) => { col[c] = i; });
+    const districts = Array.isArray(json.districts) ? json.districts : [];
+    const dongs = Array.isArray(json.dongs) ? json.dongs : [];
+    const uses = Array.isArray(json.uses) ? json.uses : [];
+    const deals = [];
+    json.items.forEach((row) => {
+      if (!Array.isArray(row)) return;
+      const lat = Number(row[col.lat]), lng = Number(row[col.lng]);
+      if (!isFinite(lat) || !isFinite(lng)) return;
+      const amt = Number(row[col.amt]), ar = Number(row[col.ar]);
+      if (!(amt > 0) || !(ar > 0)) return;
+      const landRaw = row[col.land];
+      const floorRaw = row[col.floor];
+      const guIdx = Number(row[col.gu]), dongIdx = Number(row[col.dong]), useIdx = Number(row[col.use]);
+      const deal = {
+        lat: lat, lng: lng,
+        prec: Number(row[col.prec]) || 3,
+        amt: amt, ar: ar,
+        land: (landRaw === null || landRaw === undefined || landRaw === '') ? null : Number(landRaw),
+        date: Number(row[col.date]) || 0,
+        gu: toStr(districts[guIdx]), dong: toStr(dongs[dongIdx]),
+        jibun: toStr(row[col.jibun]), use: toStr(uses[useIdx]),
+        btype: Number(row[col.btype]) || 0,
+        floor: (floorRaw === null || floorRaw === undefined || floorRaw === '') ? null : Number(floorRaw),
+        deal: Number(row[col.deal]) || 0,
+        name: toStr(row[col.name]), road: toStr(row[col.road])
+      };
+      deal.pp = nrgPricePerPyung(deal);
+      deals.push(deal);
+    });
+    const meta = {
+      generatedAt: toStr(json.generatedAt),
+      source: toStr(json.source),
+      attribution: toStr(json.attribution),
+      months: Array.isArray(json.months) ? json.months.map(toStr) : [],
+      monthCounts: (json.monthCounts && typeof json.monthCounts === 'object') ? json.monthCounts : {},
+      note: toStr(json.note),
+      count: deals.length
+    };
+    return { meta: meta, deals: deals };
+  };
+
+  // 줌 → 묶음 격자 크기(위도·경도 도). 0 이면 개별 거래.
+  // z11≈0.025°(약 2.8km), 한 단계 올라갈 때마다 절반. z17 부터 개별.
+  const nrgGridSizeForZoom = (zoom) => {
+    const z = Number(zoom);
+    if (!isFinite(z)) return 0.025;
+    if (z >= NRG_INDIVIDUAL_ZOOM) return 0;
+    if (z <= 10) return 0.05;
+    return 0.05 / Math.pow(2, z - 10);
+  };
+
+  // 거래 묶음 집계. 평균 평당가는 묶음 내 (거래금액 합계 ÷ 면적 합계) — 면적 가중 평균.
+  // options: { bounds: { minLat, maxLat, minLng, maxLng } } 이면 안쪽 거래만 본다.
+  const aggregateNrgDeals = (deals, zoom, options) => {
+    const list = Array.isArray(deals) ? deals : [];
+    const o = options || {};
+    const bounds = o.bounds || null;
+    const grid = nrgGridSizeForZoom(zoom);
+    const individual = grid <= 0;
+    const groups = new Map();
+    let visible = 0;
+    for (let idx = 0; idx < list.length; idx++) {
+      const d = list[idx];
+      if (!d) continue;
+      const lat = Number(d.lat), lng = Number(d.lng);
+      if (!isFinite(lat) || !isFinite(lng)) continue;
+      if (bounds && (lat < bounds.minLat || lat > bounds.maxLat || lng < bounds.minLng || lng > bounds.maxLng)) continue;
+      visible++;
+      // 0.025 같은 격자 크기는 부동소수 오차로 37.5/0.025 가 1499.999… 가 될 수 있어 아주 작은 값을 더한다
+      const key = individual
+        ? ('i' + idx)
+        : (Math.floor(lat / grid + 1e-9) + ':' + Math.floor(lng / grid + 1e-9));
+      let g = groups.get(key);
+      if (!g) {
+        g = { key: 'nrg:' + key, sumAmt: 0, sumArPy: 0, sumLat: 0, sumLng: 0, count: 0, min: Infinity, max: -Infinity, deals: [], precMin: 3 };
+        groups.set(key, g);
+      }
+      const py = Number(d.ar) * SQM_TO_PYUNG;
+      g.sumAmt += Number(d.amt) || 0;
+      g.sumArPy += py;
+      g.sumLat += lat; g.sumLng += lng; g.count += 1;
+      if (d.pp) {
+        if (d.pp < g.min) g.min = d.pp;
+        if (d.pp > g.max) g.max = d.pp;
+      }
+      const prec = Number(d.prec) || 3;
+      if (prec < g.precMin) g.precMin = prec;
+      if (individual || g.deals.length < 100) g.deals.push(d);
+    }
+    const clusters = [];
+    for (const g of groups.values()) {
+      const avg = g.sumArPy > 0 ? g.sumAmt / g.sumArPy : 0;
+      clusters.push({
+        key: g.key,
+        lat: round(g.sumLat / g.count, 5),
+        lng: round(g.sumLng / g.count, 5),
+        count: g.count,
+        avg: Math.round(avg), // 만원/평
+        sumAmt: g.sumAmt,
+        sumArPy: g.sumArPy,
+        min: isFinite(g.min) ? Math.round(g.min) : null,
+        max: isFinite(g.max) ? Math.round(g.max) : null,
+        precMin: g.precMin,
+        deals: g.deals
+      });
+    }
+    clusters.sort((a, b) => (b.count - a.count) || String(a.key).localeCompare(String(b.key)));
+    let sumAmt = 0, sumArPy = 0;
+    for (const c of clusters) { sumAmt += c.sumAmt; sumArPy += c.sumArPy; }
+    return {
+      clusters: clusters, grid: grid, individual: individual, total: visible,
+      avg: sumArPy > 0 ? Math.round(sumAmt / sumArPy) : 0
+    };
+  };
+
+  // 평당가 표시: 마커에는 짧게('2,450만' / '1.2억'), 상세에는 단위까지('2,450만원/평')
+  const nrgFormatPrice = (wonPerPyung, withUnit) => {
+    const v = Number(wonPerPyung);
+    if (!isFinite(v) || v <= 0) return '-';
+    const suffix = withUnit ? '원/평' : '';
+    if (v >= 10000) {
+      const eok = v / 10000;
+      const txt = eok >= 10 ? String(Math.round(eok).toLocaleString('ko-KR')) : eok.toFixed(1).replace(/\.0$/, '');
+      return txt + '억' + suffix;
+    }
+    return Math.round(v).toLocaleString('ko-KR') + '만' + suffix;
+  };
+
+  // 거래금액 표시: 만원 → 억/만원
+  const nrgAmountLabel = (amtWon) => {
+    const amt = Number(amtWon);
+    if (!isFinite(amt) || amt <= 0) return '-';
+    if (amt >= 10000) {
+      const eok = amt / 10000;
+      const txt = eok >= 100 ? Math.round(eok).toLocaleString('ko-KR') : (Math.round(eok * 10) / 10).toLocaleString('ko-KR', { maximumFractionDigits: 1 });
+      return txt + '억원';
+    }
+    return Math.round(amt).toLocaleString('ko-KR') + '만원';
+  };
+
+  const nrgDateLabel = (dateNum) => {
+    const n = Number(dateNum) || 0;
+    if (n < 10000101) return '';
+    const y = Math.floor(n / 10000), m = Math.floor((n % 10000) / 100), d = n % 100;
+    return y + '.' + String(m).padStart(2, '0') + '.' + String(d).padStart(2, '0');
+  };
+
+  const nrgDealLabel = (deal) => {
+    const d = deal || {};
+    return [d.dong, d.jibun].filter(Boolean).join(' ') || '[지번 없음]';
+  };
+
   return {
     COLUMNS: COLUMNS,
     SQM_TO_PYUNG: SQM_TO_PYUNG,
@@ -941,6 +1111,16 @@
     proposalFileSlugKey: proposalFileSlugKey,
     managedDuplicateMatch: managedDuplicateMatch,
     compareProposalVersion: compareProposalVersion,
-    latestProposalProjects: latestProposalProjects
+    latestProposalProjects: latestProposalProjects,
+    NRG_INDIVIDUAL_ZOOM: NRG_INDIVIDUAL_ZOOM,
+    NRG_PREC_LABEL: NRG_PREC_LABEL,
+    nrgPricePerPyung: nrgPricePerPyung,
+    parseNrgFile: parseNrgFile,
+    nrgGridSizeForZoom: nrgGridSizeForZoom,
+    aggregateNrgDeals: aggregateNrgDeals,
+    nrgFormatPrice: nrgFormatPrice,
+    nrgAmountLabel: nrgAmountLabel,
+    nrgDateLabel: nrgDateLabel,
+    nrgDealLabel: nrgDealLabel
   };
 });

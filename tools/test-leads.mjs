@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as fetchMod from './fetch-bldrgst.mjs';
+import * as nrgMod from './fetch-nrg.mjs';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -488,6 +489,183 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('제안서 최신 버전만 추리기(슬러그별 최신 날짜→major→minor, 가나다순)',
     latest.length === 2 && latest.map((x) => x.fileId).join(',') === 'other,v11', latest.map((x) => x.fileId).join(','));
   check('제안서 목록 빈 배열·null 안전', core.latestProposalProjects([]).length === 0 && core.latestProposalProjects(null).length === 0);
+}
+
+// ── 8. 상업용건물 매매 실거래 (fetch-nrg.mjs · leads-core NRG) ──
+{
+  // XML 파싱
+  const xml = '<?xml version="1.0"?><response><header><resultCode>000</resultCode><resultMsg>OK</resultMsg></header>' +
+    '<body><items><item><sggCd>11680</sggCd><sggNm>강남구</sggNm><umdNm>역삼동</umdNm><jibun>825-2</jibun>' +
+    '<dealAmount>550,000</dealAmount><buildingAr>1234.5</buildingAr><plottageAr>456.7</plottageAr><floor>3</floor>' +
+    '<dealYear>2026</dealYear><dealMonth>11</dealMonth><dealDay>5</dealDay><dealingGbn>중개거래</dealingGbn>' +
+    '<buildingType>일반</buildingType><buildingUse>업무</buildingUse><cdealType> </cdealType><shareDealingType> </shareDealingType>' +
+    '<buildYear>1998</buildYear></item><item><sggCd>11680</sggCd><umdNm>논현동</umdNm><jibun>7*</jibun>' +
+    '<dealAmount>13,000</dealAmount><buildingAr>21.4</buildingAr><buildingType>집합</buildingType><buildingUse>판매</buildingUse>' +
+    '<dealYear>2026</dealYear><dealMonth>12</dealMonth><dealDay>1</dealDay><dealingGbn>직거래</dealingGbn><cdealType>O</cdealType>' +
+    '<plottageAr> </plottageAr></item></items><totalCount>2</totalCount></body></response>';
+  const pxml = nrgMod.parseNrgXml(xml);
+  check('NRG XML 파싱: resultCode 000·totalCount·items 2건', pxml.ok && pxml.resultCode === '000' && pxml.totalCount === 2 && pxml.items.length === 2);
+  check('NRG XML 파싱: 필드 값(쉼표 금액·빈 값 trim)', pxml.items[0].dealAmount === '550,000' && pxml.items[0].buildingUse === '업무' && pxml.items[1].cdealType === 'O');
+  const pxmlErr = nrgMod.parseNrgXml('{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"05"}}}');
+  check('NRG XML 파싱: 오류 봉투 → retryable', !pxmlErr.ok && pxmlErr.retryable === true && /gateway:05/.test(pxmlErr.reason));
+  const pxmlNo = nrgMod.parseNrgXml('<response><header><resultCode>03</resultCode><resultMsg>NO DATA</resultMsg></header><body/></response>');
+  check('NRG XML 파싱: resultCode 03 → 빈 결과 성공', pxmlNo.ok === true && pxmlNo.items.length === 0);
+
+  // 최근 N개월
+  const m12 = nrgMod.recentMonths(12, '202612');
+  check('NRG 최근 12개월: 202601~202612', m12.length === 12 && m12[0] === '202601' && m12[11] === '202612');
+  const m3 = nrgMod.recentMonths(3, '202601');
+  check('NRG 최근 N개월: 연도 넘김(202601 기준 3개월)', m3.join(',') === '202511,202512,202601', m3.join(','));
+
+  // 지번·도로명 정규화
+  const pjExact = nrgMod.parseJibunMask('724');
+  const pjMask = nrgMod.parseJibunMask('7*');
+  const pjSan = nrgMod.parseJibunMask('산12-3');
+  check('지번 파싱: exact·mask·산', pjExact && pjExact.kind === 'exact' && pjExact.bun === '724'
+    && pjMask && pjMask.kind === 'mask' && pjMask.prefix === '7' && pjMask.len === 2
+    && pjSan && pjSan.san === true && pjSan.kind === 'exact' && pjSan.bun === '12' && pjSan.ji === '3');
+  check('지번 파싱: 전체 마스킹·빈 값은 null', nrgMod.parseJibunMask('*') === null && nrgMod.parseJibunMask('') === null);
+  const rk = nrgMod.roadKeyOf('테헤란로 406');
+  check('도로명주소 파싱: 도로명+번호', rk && rk.street === '테헤란로' && rk.num === '406', JSON.stringify(rk));
+  check('도로명 번호 정규화: 035-13 → 35-13', nrgMod.normalizeRoadNumber('035-13') === '35-13');
+
+  // 건축물대장 인덱스 + 마스킹 거래 매칭
+  const regJson = {
+    district: '강남구', dongs: ['역삼동', '논현동'], purposes: ['업무시설', '제2종근린생활시설', '판매시설'],
+    items: [
+      [1, '에이빌딩', '테헤란로 100', '역삼동 724', 1, '', 1, 5000, 900, 800, 15, 2, '1998-01-01', 50, 0],
+      [2, '비빌딩', '테헤란로 102', '역삼동 725', 1, '', 1, 3000, 400, 500, 8, 1, '2005-01-01', 30, 0],
+      [3, '씨상가', '강남대로 10', '논현동 70', 2, '', 2, 800, 300, 250, 5, 1, '2010-01-01', 20, 0],
+      [4, '디상가', '강남대로 12', '논현동 75', 2, '', 2, 1200, 600, 400, 7, 1, '2012-01-01', 25, 0],
+      [5, '이상가', '강남대로 14', '논현동 75', 2, '2동', 3, 1200, 600, 400, 7, 1, '2012-01-01', 25, 0]
+    ]
+  };
+  const regIdx = nrgMod.buildRegisterIndex(regJson);
+  const mExact = nrgMod.matchRegisterRoad({ umdNm: '역삼동', jibun: '724', dealAmount: '1000', buildingAr: '5000', buildingType: '일반', buildingUse: '업무' }, regIdx);
+  check('지번 정확 매칭 → 도로명주소', mExact.road === '테헤란로 100' && mExact.name === '에이빌딩', JSON.stringify(mExact));
+  // 마스킹 '7*' → 논현동 70/75 후보 중 대지면적 0.5㎡ 이내·연면적 일치·연도 일치 후보 선택
+  const mMask = nrgMod.matchRegisterRoad({
+    umdNm: '논현동', jibun: '7*', buildingAr: '800', plottageAr: '300', buildYear: '2010', floor: '3',
+    buildingType: '일반', buildingUse: '제2종근린생활'
+  }, regIdx);
+  check('마스킹 지번 점수 매칭 → 씨상가(강남대로 10)', mMask.road === '강남대로 10' && mMask.name === '씨상가', JSON.stringify(mMask));
+  // 같은 지번(75)에 두 건물이 있고 근거가 모두 같으면 동점 → 단정하지 않는다
+  const mAmbig = nrgMod.matchRegisterRoad({
+    umdNm: '논현동', jibun: '75', buildingAr: '1', plottageAr: '9999', buildYear: '1999',
+    buildingType: '집합', buildingUse: '숙박'
+  }, regIdx);
+  check('같은 지번 복수 건물·근거 부족 → 도로 단정 안 함(동점 허용)', mAmbig.road === '' && /ambig/.test(mAmbig.how), JSON.stringify(mAmbgSafe(mAmbig)));
+  function mAmbgSafe(x) { return x || {}; }
+  // 지상층수를 넘는 층은 후보에서 제외
+  const pickedFloor = nrgMod.pickCandidate({ buildingAr: '800', plottageAr: '300', floor: 6, buildingType: '일반', buildingUse: '제2종근린생활' },
+    [regIdx.byKey.get('논현동|70-0')[0], regIdx.byKey.get('논현동|75-0')[0]]);
+  check('층수 초과 후보 제외(지상 5층 건물에 6층 거래)', pickedFloor && pickedFloor.candidate && pickedFloor.candidate.name === '디상가', JSON.stringify(pickedFloor && pickedFloor.candidate && pickedFloor.candidate.name));
+
+  // OSM 인덱스·좌표 보간
+  const osmEls = [
+    { type: 'node', lat: 37.50000, lon: 127.03000, tags: { 'addr:street': '테헤란로', 'addr:housenumber': '100', 'addr:subdistrict': '역삼동' } },
+    { type: 'way', center: { lat: 37.50200, lon: 127.03200 }, tags: { 'addr:street': '테헤란로', 'addr:housenumber': '110', 'addr:subdistrict': '역삼동' } },
+    { type: 'node', lat: 37.50400, lon: 127.03400, tags: { 'addr:street': '테헤란로', 'addr:housenumber': '120', 'addr:subdistrict': '역삼동' } },
+    { type: 'node', lat: 37.50010, lon: 127.03010, tags: { 'addr:street': '테헤란로', 'addr:housenumber': '100-2' } },
+    { type: 'node', lat: 37.51000, lon: 127.05000, tags: { 'addr:street': '다른로', 'addr:housenumber': '1' } }
+  ];
+  const osmIdx = nrgMod.buildOsmDistrictIndex(osmEls);
+  const pExact = nrgMod.streetPointFor(osmIdx.streets, '테헤란로 110');
+  check('OSM 좌표: 번지 정확 일치(prec 1)', pExact && pExact.prec === 1 && pExact.lat === 37.502 && pExact.lng === 127.032, JSON.stringify(pExact));
+  const pInterp = nrgMod.streetPointFor(osmIdx.streets, '테헤란로 105');
+  check('OSM 좌표: 인접 번지 보간(105 → 100과 110 중간, prec 2)', pInterp && pInterp.prec === 2 && Math.abs(pInterp.lat - 37.501) < 0.00002 && Math.abs(pInterp.lng - 127.031) < 0.00002, JSON.stringify(pInterp));
+  const pSameBase = nrgMod.streetPointFor(osmIdx.streets, '테헤란로 100-9');
+  check('OSM 좌표: 같은 본번 인접(prec 2)', pSameBase && pSameBase.prec === 2 && Math.abs(pSameBase.lat - 37.50005) < 0.0001, JSON.stringify(pSameBase));
+  const pFar = nrgMod.streetPointFor(osmIdx.streets, '테헤란로 120');
+  check('OSM 좌표: 정확 일치(prec 1) 다른 점', pFar && pFar.prec === 1 && pFar.lat === 37.504);
+  check('OSM 좌표: 없는 도로는 null', nrgMod.streetPointFor(osmIdx.streets, '없는로 1') === null);
+  check('OSM 동 중심점 계산(역삼동)', osmIdx.dongCentroids['역삼동'] && Math.abs(osmIdx.dongCentroids['역삼동'][0] - (37.50000 + 37.50200 + 37.50400) / 3) < 0.0001);
+
+  // 좌표 확정: 도로 매칭 → prec 1, 미매칭 → 동 중심 prec 3
+  const resolved = nrgMod.resolveDistrictDeals([
+    { umdNm: '역삼동', jibun: '724', buildingAr: '5000', plottageAr: '900', buildYear: '1998', floor: 3, buildingType: '일반', buildingUse: '업무', dealAmount: 1000, date: 20261105 },
+    { umdNm: '역삼동', jibun: '999-99', buildingAr: '777', plottageAr: '1777', buildingType: '일반', buildingUse: '숙박', dealAmount: 1000, date: 20261106 }
+  ], { regIndex: regIdx, osm: osmIdx });
+  check('좌표 확정: 도로 매칭 거래 prec 1(테헤란로 100)', resolved[0].prec === 1 && resolved[0].road === '테헤란로 100' && Math.abs(resolved[0].lat - 37.50005) < 0.0001, JSON.stringify(resolved[0]));
+  check('좌표 확정: 지번 미매칭 거래 → 동 중심(prec 3)', resolved[1].prec === 3 && resolved[1].lat === osmIdx.dongCentroids['역삼동'][0] && resolved[1].lng === osmIdx.dongCentroids['역삼동'][1], JSON.stringify(resolved[1]));
+
+  // parseDeal: 해제 제외·지분 포함·필드 변환
+  const d1 = nrgMod.parseDeal(pxml.items[0]);
+  const dCancelled = nrgMod.parseDeal({ ...pxml.items[1], sggCd: '11680', umdNm: '논현동', dealAmount: '13000', buildingAr: '21.4', dealYear: '2026', dealMonth: '12', dealDay: '1', cdealType: 'O' });
+  check('parseDeal: 일반 거래 파싱', d1 && d1.dealAmount === 550000 && d1.buildingAr === 1234.5 && d1.date === 20261105 && d1.btype === 0 && d1.deal === 0 && d1.floor === 3, JSON.stringify(d1));
+  check('parseDeal: 계약 해제(cdealType O) 제외', dCancelled === null);
+  const dShare = nrgMod.parseDeal({ ...pxml.items[0], shareDealingType: '지분' });
+  check('parseDeal: 지분 거래는 포함', !!dShare && dShare.dealAmount === 550000);
+
+  // leads-core: 파일 디코딩·평당가·집계
+  const nrgJson = {
+    generatedAt: '2026-12-30T00:00:00Z', source: 'test', months: ['202601', '202612'],
+    districts: ['강남구'], dongs: ['역삼동', '논현동'], uses: ['업무', '판매'],
+    columns: ['lat', 'lng', 'prec', 'amt', 'ar', 'land', 'date', 'gu', 'dong', 'jibun', 'use', 'btype', 'floor', 'deal', 'name', 'road'],
+    items: [
+      [37.5000, 127.0300, 1, 100000, 330.5785, 900, 20261105, 0, 0, '724', 0, 0, 3, 0, '에이빌딩', '테헤란로 100'],   // 100평 → 1000만원/평
+      [37.5001, 127.0301, 1, 300000, 330.5785, 900, 20261106, 0, 0, '725', 0, 0, 3, 1, '비빌딩', '테헤란로 102'],   // 100평 → 3000만원/평
+      [37.5200, 127.0600, 2, 50000, 100, 60, 20261201, 0, 1, '70', 1, 1, 1, 0, '씨상가', '강남대로 10']             // 30.25평 → 1652.9만원/평
+    ]
+  };
+  const parsed = core.parseNrgFile(nrgJson);
+  check('NRG 파일 디코딩: 3건·메타', parsed.deals.length === 3 && parsed.meta.months.length === 2 && parsed.deals[0].gu === '강남구' && parsed.deals[1].dong === '역삼동' && parsed.deals[2].use === '판매' && parsed.deals[2].btype === 1);
+  check('평당가 계산: 100평 1억원 → 1,000만원/평', Math.abs(core.nrgPricePerPyung({ amt: 100000, ar: 330.5785 }) - 1000) < 0.05, core.nrgPricePerPyung({ amt: 100000, ar: 330.5785 }));
+  check('평당가 계산: 금액·면적 없으면 null', core.nrgPricePerPyung({ amt: 0, ar: 100 }) === null && core.nrgPricePerPyung({ amt: 100, ar: 0 }) === null);
+
+  check('줌 격자 크기: z10 0.05 · z11 0.025 · z12 0.0125 · z16 0.00078125 · z17 개별(0)',
+    core.nrgGridSizeForZoom(10) === 0.05 && core.nrgGridSizeForZoom(11) === 0.025 && core.nrgGridSizeForZoom(12) === 0.0125 &&
+    Math.abs(core.nrgGridSizeForZoom(16) - 0.00078125) < 1e-9 && core.nrgGridSizeForZoom(17) === 0 && core.nrgGridSizeForZoom(20) === 0);
+
+  // 줌 경계: z11 에서 두 거래(37.5000, 37.5001)는 같은 격자(0.025°) → 1묶음, z13(0.00625°)에서도 같은 격자? 37.5000/0.00625=6000, 37.5001/0.00625=6000.016 → 같은 격자.
+  // z15(0.0015625): 37.5000/0.0015625=24000, 37.5001/0.0015625=24000.064 → 같은 격자. z16(0.00078125): 48000 vs 48000.128 → 같은 격자.
+  // z16 경계를 만들기 위해 0.001 이격 거래 추가:
+  const deals = parsed.deals;
+  const agg11 = core.aggregateNrgDeals(deals, 11);
+  check('집계 z11: 역삼동 2건 → 1묶음(평균은 면적가중: (100000+300000)/(200평)=2,000만원/평), 논현동 1묶음',
+    agg11.clusters.length === 2 && agg11.total === 3 &&
+    agg11.clusters.some((c) => c.count === 2 && c.avg === 2000 && c.min === 1000 && c.max === 3000),
+    JSON.stringify(agg11.clusters.map((c) => ({ count: c.count, avg: c.avg, min: c.min, max: c.max }))));
+  const agg17 = core.aggregateNrgDeals(deals, 17);
+  check('집계 z17: 개별 거래 3개 마커(각 count 1)', agg17.individual === true && agg17.clusters.length === 3 && agg17.clusters.every((c) => c.count === 1));
+  const aggBounds = core.aggregateNrgDeals(deals, 11, { bounds: { minLat: 37.49, maxLat: 37.51, minLng: 127.02, maxLng: 127.04 } });
+  check('집계 bounds(보이는 영역만): 역삼동 2건만', aggBounds.total === 2 && aggBounds.clusters.length === 1 && aggBounds.clusters[0].count === 2);
+  // 줌이 올라갈수록 묶음이 잘게 나뉜다: 먼 거래를 한 격자에 넣이 않도록 0.002° 이격한 거래 1건 추가
+  const wider = deals.concat([{ ...deals[0], lat: 37.5000, lng: 127.0300, amt: 200000, ar: 330.5785 }]);
+  const splitA = core.aggregateNrgDeals(wider, 13); // 0.00625 → 37.5000/0.00625=6000.x 같은 cell? 127.0300/0.00625=20324.8 vs 127.0600/0.00625=20329.6
+  const splitB = core.aggregateNrgDeals(wider, 17);
+  check('줌인할수록 세분화(z13 묶음 수 ≤ z17 마커 수, z17=4)', splitA.clusters.length >= 2 && splitA.clusters.length < splitB.clusters.length && splitB.clusters.length === 4, splitA.clusters.length + '/' + splitB.clusters.length);
+  check('집계 안전: 빈 배열·null', core.aggregateNrgDeals(null, 12).clusters.length === 0 && core.aggregateNrgDeals([], 12).total === 0);
+
+  check('평당가 표시: 2,540만 / 2,540만원/평 / 1.2억 / 1.2억원/평',
+    core.nrgFormatPrice(2540) === '2,540만' && core.nrgFormatPrice(2540, true) === '2,540만원/평' &&
+    core.nrgFormatPrice(12345) === '1.2억' && core.nrgFormatPrice(12345, true) === '1.2억원/평' &&
+    core.nrgFormatPrice(100000) === '10억', core.nrgFormatPrice(2540, true) + '/' + core.nrgFormatPrice(12345, true));
+  check('거래금액 표시: 12.3억원 / 5,500만원 / 100억원',
+    core.nrgAmountLabel(123000) === '12.3억원' && core.nrgAmountLabel(5500) === '5,500만원' && core.nrgAmountLabel(1000000) === '100억원',
+    core.nrgAmountLabel(123000) + '/' + core.nrgAmountLabel(5500));
+  check('거래일 표시: 20261105 → 2026.11.05', core.nrgDateLabel(20261105) === '2026.11.05' && core.nrgDateLabel(0) === '');
+  check('위치 정밀도 라벨', core.NRG_PREC_LABEL[1] === '도로명주소 일치' && /동 중심/.test(core.NRG_PREC_LABEL[3]));
+
+  // 실제 생성된 web/leads/nrg-deals.json 파일 검증
+  const realPath = path.join(here, '..', 'web', 'leads', 'nrg-deals.json');
+  check('실데이터 nrg-deals.json 존재', existsSync(realPath));
+  if (existsSync(realPath)) {
+    const realParsed = core.parseNrgFile(JSON.parse(readFileSync(realPath, 'utf8')));
+    const rd = realParsed.deals;
+    check('실데이터 12개월·건수 5,000건 이상', realParsed.meta.months.length === 12 && rd.length >= 5000, rd.length + '건');
+    const inSeoul = rd.every((d) => d.lat >= 37.3 && d.lat <= 37.8 && d.lng >= 126.7 && d.lng <= 127.3);
+    const precOk = rd.every((d) => d.prec >= 1 && d.prec <= 3);
+    const ppOk = rd.every((d) => d.pp > 0 && d.pp < 200000);
+    check('실데이터 좌표 서울 범위·정밀도 1~3·평당가 정상', inSeoul && precOk && ppOk);
+    const exactShare = rd.filter((d) => d.prec === 1).length / rd.length;
+    check('실데이터 정밀도 분포(도로명주소 일치 40% 이상)', exactShare >= 0.4, Math.round(exactShare * 1000) / 10 + '%');
+    const realAgg = core.aggregateNrgDeals(rd, 11);
+    check('실데이터 z11 집계: 묶음 20~400개, 전체 평균 평당가 1,000~6,000만원/평', realAgg.clusters.length >= 20 && realAgg.clusters.length <= 400 && realAgg.avg >= 1000 && realAgg.avg <= 6000,
+      '묶음 ' + realAgg.clusters.length + ', 평균 ' + realAgg.avg + '만/평');
+    const realAgg17 = core.aggregateNrgDeals(rd, 17);
+    check('실데이터 z17: 개별 거래 마커 수 = 거래 수', realAgg17.clusters.length === rd.length && realAgg17.individual === true, realAgg17.clusters.length);
+  }
 }
 
 console.log('\nchecks=' + total + ' fails=' + failed);

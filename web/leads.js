@@ -136,6 +136,12 @@
       branches: [], loaded: false, error: '', cache: {},
       pending: {}, failed: {}, queue: [], active: 0, disabled: false, errors: 0
     },
+    // 상업용건물 매매 실거래 레이어 (leads/nrg-deals.json) — 지도 줌별 묶음 평균 평당가
+    nrg: {
+      deals: [], meta: null, loaded: false, loading: false, error: '',
+      // 지도 표시 on/off (기본 표시) — 범례 옆 '실거래' 스위치로 켜고 끈다
+      hidden: (() => { try { return localStorage.getItem('fastfive_nrg_hidden') === '1'; } catch (e) { return false; } })()
+    },
     manageForm: null,
     geo: {
       cache: {}, failed: new Set(), pending: {}, queue: [], active: 0,
@@ -1232,6 +1238,44 @@
     }
     if (state.tab !== 'search') renderManaged();
   };
+  // ── 상업용건물 매매 실거래 레이어 ──────────────────────────────
+  const loadNrgDeals = async () => {
+    if (state.nrg.loading || state.nrg.loaded) return;
+    state.nrg.loading = true;
+    try {
+      const res = await fetch(LEADS_BASE + '/nrg-deals.json', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      const parsed = Core.parseNrgFile(json);
+      if (!parsed.meta || !parsed.deals.length) throw new Error('실거래 데이터 형식이 올바르지 않습니다.');
+      state.nrg.deals = parsed.deals;
+      state.nrg.meta = parsed.meta;
+      state.nrg.loaded = true;
+      state.nrg.error = '';
+    } catch (err) {
+      state.nrg.error = '상업용건물 실거래를 불러오지 못했습니다: ' + errorText(err);
+      state.nrg.deals = [];
+      state.nrg.meta = null;
+    }
+    state.nrg.loading = false;
+    syncNrgLayer();
+  };
+  const syncNrgLayer = () => {
+    if (!state.mapApi) return;
+    const visible = !state.nrg.hidden;
+    if (typeof state.mapApi.setDealToggle === 'function') {
+      state.mapApi.setDealToggle(state.nrg.error ? null : { on: visible });
+    }
+    if (typeof state.mapApi.setDeals === 'function') {
+      state.mapApi.setDeals(state.nrg.deals, { visible: visible, meta: state.nrg.meta });
+    }
+  };
+  const onToggleNrg = () => {
+    state.nrg.hidden = !state.nrg.hidden;
+    try { localStorage.setItem('fastfive_nrg_hidden', state.nrg.hidden ? '1' : '0'); } catch (e) {}
+    syncNrgLayer();
+  };
+
   const filteredBranches = () => {
     const tokens = String(state.managed.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     return state.ff.branches.filter((b) => {
@@ -3426,10 +3470,10 @@
     bindEvents();
     initAuth();
     if (MapMod && $('map-root')) {
-      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf }); } catch (e) { state.mapApi = null; }
+      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
-    await Promise.all([loadIndex(), loadFfBranches()]);
+    await Promise.all([loadIndex(), loadFfBranches(), loadNrgDeals()]);
     if (state.index) {
       // URL 파라미터(?district=강남구&q=역삼동)로 바로 열기 지원
       try {

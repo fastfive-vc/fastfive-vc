@@ -4,7 +4,8 @@
   "scripts": {
     "build": "node tools/build-app.mjs .",
     "test": "node tools/test-drive.mjs && node tools/test-leads.mjs",
-    "fetch:leads": "node tools/fetch-bldrgst.mjs"
+    "fetch:leads": "node tools/fetch-bldrgst.mjs",
+    "fetch:nrg": "node tools/fetch-nrg.mjs"
   },
   "devDependencies": {
     "@babel/core": "^7.26.0",

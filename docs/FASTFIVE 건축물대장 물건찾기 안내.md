@@ -21,12 +21,16 @@ web/
 ├─ leads-map.js                  Naver 지도 모듈 (마커·라벨·범례·선택·fit·상태 표시)
 ├─ leads/
 │  ├─ index.json                 구별 파일 요약 (구 이름·파일·건수·용량·법정동·주용도·수집일)
-│  └─ 서울_<구>.json             구별 표제부 데이터 25개 (압축 행 배열)
+│  ├─ 서울_<구>.json             구별 표제부 데이터 25개 (압축 행 배열)
+│  ├─ nrg-deals.json             상업용건물 매매 실거래가(최근 12개월·서울 25개 구·좌표 포함, §7)
+│  └─ ff-branches.json           FF지점 79곳 (이름·주소·좌표 일부)
 ├─ drive.js                      + 영업활동(활동기록.json) · 물건관리(물건목록.json + 이미지) 읽기·저장·삭제
 └─ src/app.jsx                   + ?driveFile= 제안서 자동 열기, 헤더 [건축물대장 검색] 링크
 tools/
 ├─ fetch-bldrgst.mjs             서울 25개 구·법정동 표제부 수집 스크립트 (Node)
+├─ fetch-nrg.mjs                 상업용건물 매매 실거래 수집·좌표 매핑 (§7)
 ├─ data/seoul-bjdong.json        서울 법정동 코드 표 (25개 구 · 467개 동)
+├─ data/osm-seoul-addr.json      OSM 주소→좌표 인덱스 (Overpass addr:street+housenumber, © OpenStreetMap contributors ODbL)
 ├─ test-leads.mjs                leads-core·수집 스크립트 단위 테스트
 └─ test-drive.mjs                + 활동기록 · 물건관리(물건목록.json·이미지) 테스트
 ```
@@ -391,3 +395,64 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
 - Naver 지도 키·도메인: `web/leads.html` 의 `maps.js?ncpKeyId=7iuyqyvfur` (NCP 콘솔 Maps Application 에 `https://fastfive-vc.github.io` 도메인 등록).
 - 대시보드 자동 열기: `web/src/app.jsx` `readDriveFileParam` / `clearDriveFileParams` / `runDriveOpenFile` / `closeDriveModal` / mount 시 `useEffect`.
 - 배포 캐시: `web/leads.html`·`web/index.html` 의 `?v=` 버전을 함께 올린다.
+
+---
+
+## 7. 상업용건물 매매 실거래 레이어 — `tools/fetch-nrg.mjs`
+
+물건관리 지도에 **국토교통부 상업업무용(근린생활) 매매 실거래가**를 표시한다. 지도 줌 레벨에 따라 거래를 격자로 묶어
+**묶음 평균 평당가(만원/평)와 건수**를 마커로 보여 주고, 줌인할수록 잘게 나뉘며 최대(줌 17)에서는 거래별 마커가 된다.
+
+### 7.1 데이터 수집
+
+```
+https://apis.data.go.kr/1613000/RTMSDataSvcNrgTrade/getRTMSDataSvcNrgTrade
+  ?serviceKey=<인증키>&LAWD_CD=<시군구 5>&DEAL_YMD=<YYYYMM>&numOfRows=1000&pageNo=1
+```
+
+- 실행: `npm run fetch:nrg` (기본: 현재 KST 월 포함 최근 12개월 × 서울 25개 구) 또는 `node tools/fetch-nrg.mjs --to 202612 --months 12`.
+- 인증키: `NRG_API_KEY`/`BLDG_API_KEY` 환경변수 → `--key` → `web/src/app.jsx` 내장 키(건축물대장 키와 같은 공공데이터포털 키).
+- 응답은 XML — `parseNrgXml` 로 `<item>` 을 읽는다. `cdealType=O`(계약 해제)는 평균에서 빼고, `shareDealingType=지분` 거래는 가격·면적이 비례해 보고되므로 함께 쓴다.
+- 마지막 달이 아직 진행 중이면 `note` 에 부분 집계임을 남긴다(예: `2026.12은 월 진행 중 부분 집계(2026.12.30 기준)`).
+
+### 7.2 좌표 매핑 — 실거래 응답에 좌표가 없다
+
+1. **지번 → 도로명주소**: 거래의 `구·동·지번`을 건축물대장 표제부(`web/leads/서울_<구>.json`)와 맞춘다.
+   지번이 `4**` 처럼 **마스킹**된 거래는 같은 동의 후보 건물을 대지면적·연면적·건축면적·주용도·층수·사용승인연도로 점수화해 고르고,
+   근거가 약거나 동점이면 단정하지 않는다(§상업용건물_모니터 bestJibun 로직 계열, `pickCandidate`/`rescueFromDong`).
+2. **도로명주소 → 좌표**: `tools/data/osm-seoul-addr.json` (OpenStreetMap `addr:street`+`addr:housenumber`, Overpass 로 구별 수집)에서
+   도로명+건물번호가 정확히 있으면 그 좌표(`prec=1`), 없으면 같은 도로의 같은 본번 인접·인접 번지 보간(`prec=2`).
+3. **동 중심 폴백**: 도로를 못 찾으면 OSM `addr:subdistrict` 평균 좌표(동 중심)로 둔다(`prec=3`). 그래도 없으면 구 중심.
+
+- 실제 결과(2026-01~2026-12, 10,044건): `prec=1` 52.7% · `prec=2` 35.4% · `prec=3` 11.9%.
+- OSM 인덱스 갱신: `node tools/fetch-nrg.mjs --refresh-osm` → `tools/data/osm-seoul-addr.json` 재생성 (Overpass 미러 3곳 순환, 실패 시 재시도).
+  Overpass 공개 미러는 예전에 `overpass-api.de` 가 406 을 돌려줬으니 `OVERPASS_ENDPOINTS` 순서(현재 `maps.mail.ru` 우선)를 그대로 둔다.
+
+### 7.3 저장 형식 (`web/leads/nrg-deals.json`)
+
+`{ generatedAt, source, attribution, months, monthCounts, note, count, districts, dongs, uses, columns, stats, items }`
+- `columns`: `lat, lng, prec, amt(만원), ar(건물면적㎡), land(대지면적㎡), date(YYYYMMDD), gu(구 idx), dong(동 idx), jibun, use(용도 idx), btype(0 일반/1 집합), floor, deal(0 중개/1 직거래/2 기타), name(건물명), road(매칭 도로명주소)`
+- 현재 파일: **10,044건 · 0.87MB** (2026-01~2026-12, 12월은 월 진행 중 369건).
+
+### 7.4 지도 표시 (`leads-core.js` · `leads-map.js` · `leads.js`)
+
+- 집계(순수 함수, Node 테스트 대상): `nrgGridSizeForZoom(z)` — z11 ≈ 0.025°, 한 단계마다 절반, **z≥17 개별 거래**.
+  `aggregateNrgDeals(deals, zoom, { bounds })` — 격자 묶음별 `count`, **평균 평당가 = Σ거래금액 ÷ Σ(면적×0.3025)**(면적 가중 평균, 만원/평), 최소/최대, 거래 목록.
+  `parseNrgFile(json)`, `nrgPricePerPyung`, `nrgFormatPrice`, `nrgAmountLabel`, `nrgDateLabel`.
+- 마커: 묶음은 청록색(`#0E7490`) 2줄 라벨(`평균가` + `N건`), 개별 거래는 1줄 작은 라벨(동 중심 근사 `prec=3` 은 점선). 클릭하면
+  묶음은 두 단계 확대해 분할하고, 개별 거래는 하단 상세 카드(평당가·금액·면적·지번·건물명·용도·층·거래유형·날짜·도로명·위치 정밀도)를 연다.
+- 레이어 on/off: 범례 오른쪽 **`실거래 ON/OFF`** 스위치(`data-map-nrg-toggle`), 기본 ON, 설정은 `localStorage.fastfive_nrg_hidden`.
+  기존 VC매물·FF지점 마커/칩/FF지점 스위치와 독립적으로 함께 표시된다(모든 탭 공통).
+- 하단 상태: `상업 실거래 N건 · 2026.01~2026.12 · 평균 X만원/평 · 묶음 M개` (`data-map-nrg-status`).
+- 주의: 실거래 레이어 마커는 `data-marker-kind="nrg"` 이며 기존 하단 `마커 N개` 에는 포함되지 않는다.
+
+### 7.5 테스트
+
+- `tools/test-leads.mjs`: XML 파싱·최근 N개월·지번/도로명 파싱·마스킹 점수 매칭·OSM 보간·좌표 확정·집계(줌 경계·면적 가중 평균)·표시 포맷·실데이터 파일 검증 (총 **211 checks**).
+- `~/agent-state/work/test_nrg_map_web.py`: 합성 데이터로 z11→z13→z17 분할·평균·클릭 상세·토글·실데이터 10,044건/102묶음/새로고침 유지 — **24/24 PASS, pageerror 0**.
+
+### 7.6 NOT TESTED
+
+- 실제 Naver 지도 SDK 에서의 마커 렌더링·확대 클릭 동작(목 스텁으로만 검증).
+- 좌표 정밀도: `prec=1` 은 OSM 도로명주소 포인트와 일치하지만, `prec=2`(인접 번지 보간)·`prec=3`(동 중심)은 근사값이다. 실제 VWorld/현장 좌표와의 오차 왕복 검증은 하지 않았다.
+- 상업용건물_모니터(v1.2)와 같은 건축물대장 API 기반 지번 역추정이므로, 마스킹 거래 중 근거가 약한 건은 동 중심으로 남는다.
