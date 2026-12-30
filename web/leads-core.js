@@ -233,59 +233,75 @@
   const formatPyung = (v) => formatNumber(sqmToPyung(v), 1) + '평';
 
   // 도로명이 '서울숲길' 처럼 '서울'로 시작해도 전체 주소가 아니다 — '서울특별시 ' 등으로 시작할 때만 전체 주소로 본다
-  const isFullSeoulAddr = (v) => /^서울(특별시|시)?\s/.test(v);
+  const isFullSeoulAddr = (v) => {
+    const t = String(v);
+    return t.startsWith('서울특별시 ') || t.startsWith('서울시 ') || t.startsWith('서울 ');
+  };
 
-  // 압축 행 → 건물 객체. meta = { district, dongs:[법정동명], purposes:[주용도명] }
-  const decodeRow = (row, meta) => {
+  // 구별 파일 풀기용 공통 상수(구 이름·동/용도 목록·주소 접두어) — 행마다 다시 만들지 않는다
+  const districtDecodeCtx = (meta) => {
     const m = meta || {};
     const district = toStr(m.district);
-    const dongs = Array.isArray(m.dongs) ? m.dongs : [];
-    const purposes = Array.isArray(m.purposes) ? m.purposes : [];
-    const dong = typeof row[4] === 'number'
-      ? (row[4] > 0 ? toStr(dongs[row[4] - 1]) : '')
-      : toStr(row[4]);
-    const use = typeof row[6] === 'number'
-      ? (row[6] > 0 ? toStr(purposes[row[6] - 1]) : '')
-      : toStr(row[6]);
+    return {
+      district: district,
+      dongs: Array.isArray(m.dongs) ? m.dongs : [],
+      purposes: Array.isArray(m.purposes) ? m.purposes : [],
+      prefix: district ? '서울특별시 ' + district + ' ' : '서울특별시 '
+    };
+  };
+
+  // 압축 행 → 건물 객체. ctx: districtDecodeCtx() 결과. withSearchText=false 면 검색문은 처음 검색할 때 만든다(로딩 속도).
+  const decodeRowWithCtx = (row, ctx, withSearchText) => {
+    const r4 = row[4];
+    const dong = typeof r4 === 'number' ? (r4 > 0 ? toStr(ctx.dongs[r4 - 1]) : '') : toStr(r4);
+    const r6 = row[6];
+    const use = typeof r6 === 'number' ? (r6 > 0 ? toStr(ctx.purposes[r6 - 1]) : '') : toStr(r6);
     // 주소 복원: 저장 파일은 '서울특별시 <구> ' 와 ' (<동>)' / '번지' 를 뗀 형태다
-    // (도로명이 '서울숲길' 처럼 '서울'로 시작해도 전체 주소가 아니다 — '서울특별시 ' 등으로 시작할 때만 전체 주소로 본다)
     let road = toStr(row[2]);
     if (road && !isFullSeoulAddr(road)) {
-      road = '서울특별시 ' + [district, road].filter(Boolean).join(' ') + (dong ? ' (' + dong + ')' : '');
+      road = ctx.prefix + road + (dong ? ' (' + dong + ')' : '');
     }
     let jibun = toStr(row[3]);
     if (jibun && !isFullSeoulAddr(jibun)) {
       // 저장 파일의 지번은 '서울특별시 <구> ' 만 뗀 형태다(법정동은 안에 그대로 있다)
-      const suffix = jibun.slice(-2) === '번지' ? jibun : jibun + '번지';
-      jibun = '서울특별시 ' + [district, suffix].filter(Boolean).join(' ');
+      const suffix = jibun.length >= 2 && jibun.slice(-2) === '번지' ? jibun : jibun + '번지';
+      jibun = ctx.prefix + suffix;
     }
+    const key = toStr(row[0]);
+    const name = toStr(row[1]);
+    const bldDong = toStr(row[5]);
+    const approved = toStr(row[12]);
     const b = {
-      key: toStr(row[0]),
-      name: toStr(row[1]),
+      key: key,
+      name: name,
       road: road,
       jibun: jibun,
       dong: dong,
-      bldDong: toStr(row[5]),
+      bldDong: bldDong,
       use: use,
       totArea: toNum(row[7]),
       platArea: toNum(row[8]),
       archArea: toNum(row[9]),
       floorsAbove: toNum(row[10]),
       floorsBelow: toNum(row[11]),
-      approved: toStr(row[12]),
+      approved: approved,
       height: toNum(row[13]),
       households: toNum(row[14]),
-      district: district
+      district: ctx.district
     };
-    b.address = b.road || b.jibun;
-    b.searchText = [
-      b.name, b.road, b.jibun, b.dong, b.bldDong, b.use, b.district, b.key,
-      b.approved, b.approved ? b.approved.slice(0, 4) : ''
-    ].join(' ').toLowerCase();
+    b.address = road || jibun;
+    if (withSearchText) {
+      b.searchText = (name + ' ' + road + ' ' + jibun + ' ' + dong + ' ' + bldDong + ' ' + use + ' ' +
+        ctx.district + ' ' + key + ' ' + approved + ' ' + (approved ? approved.slice(0, 4) : '')).toLowerCase();
+    }
     return b;
   };
 
+  // 압축 행 → 건물 객체. meta = { district, dongs:[법정동명], purposes:[주용도명] }
+  const decodeRow = (row, meta) => decodeRowWithCtx(row, districtDecodeCtx(meta), true);
+
   // 구별 데이터 파일 JSON → { district, items:[건물], purposes, dongs, count }
+  // 성능: 행마다 meta 를 다시 읽지 않고 공통 상수(ctx)를 쓰고, 검색문(searchText)은 첫 검색 때 만든다.
   const parseDistrictFile = (json) => {
     const meta = {
       district: toStr(json && json.district),
@@ -293,9 +309,10 @@
       purposes: Array.isArray(json && json.purposes) ? json.purposes : []
     };
     const rows = Array.isArray(json && json.items) ? json.items : [];
+    const ctx = districtDecodeCtx(meta);
     const items = [];
     for (let i = 0; i < rows.length; i++) {
-      const b = decodeRow(rows[i], meta);
+      const b = decodeRowWithCtx(rows[i], ctx, false);
       if (b.key || b.name || b.address) items.push(b);
     }
     return { district: meta.district, items: items, purposes: meta.purposes, dongs: meta.dongs, count: items.length };
@@ -327,7 +344,8 @@
       const b = src[i];
       if (!b) continue;
       if (tokens.length > 0) {
-        const hay = b.searchText !== undefined ? b.searchText : buildSearchText(b);
+        let hay = b.searchText;
+        if (hay === undefined) { hay = buildSearchText(b); b.searchText = hay; }
         let miss = false;
         for (let t = 0; t < tokens.length; t++) {
           if (hay.indexOf(tokens[t]) < 0) { miss = true; break; }
@@ -357,10 +375,11 @@
     return out;
   };
 
-  const buildSearchText = (b) => [
-    b.name, b.road, b.jibun, b.dong, b.bldDong, b.use, b.district, b.key,
-    b.approved, b.approved ? b.approved.slice(0, 4) : ''
-  ].join(' ').toLowerCase();
+  const buildSearchText = (b) => (
+    (b.name || '') + ' ' + (b.road || '') + ' ' + (b.jibun || '') + ' ' + (b.dong || '') + ' ' +
+    (b.bldDong || '') + ' ' + (b.use || '') + ' ' + (b.district || '') + ' ' + (b.key || '') + ' ' +
+    (b.approved || '') + ' ' + (b.approved ? b.approved.slice(0, 4) : '')
+  ).toLowerCase();
 
   const cmpKo = (a, b) => String(a || '').localeCompare(String(b || ''), 'ko', { numeric: true });
 

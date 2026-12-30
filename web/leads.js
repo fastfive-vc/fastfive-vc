@@ -664,6 +664,28 @@
     return state.index.districts.find((d) => d.name === name) || null;
   };
 
+  // 구 파일을 다 풀면 검색문(searchText)을 유휴 시간에 조금씩 미리 만들어 둔다 —
+  // 첫 검색 때 24,000행 검색문을 한꺼번에 만들지 않도록. (주소·이름 검색 없이 필터만 쓰면 아예 만들지 않는다)
+  const warmDistrictSearchText = (items) => {
+    if (!Array.isArray(items) || !items.length || typeof Core.buildSearchText !== 'function') return;
+    let i = 0;
+    const step = () => {
+      const end = Date.now() + 4;
+      while (i < items.length && Date.now() < end) {
+        const b = items[i++];
+        if (b && b.searchText === undefined) b.searchText = Core.buildSearchText(b);
+      }
+      if (i < items.length) schedule();
+    };
+    const schedule = () => {
+      if (typeof window.requestIdleCallback === 'function') {
+        try { window.requestIdleCallback(step, { timeout: 1000 }); return; } catch (e) {}
+      }
+      setTimeout(step, 30);
+    };
+    schedule();
+  };
+
   const ensureDistrict = (name) => {
     if (!name || name === 'ALL') return Promise.resolve([]);
     const existing = state.loaded.get(name);
@@ -682,6 +704,7 @@
         const parsed = Core.parseDistrictFile(json);
         entry.items = parsed.items;
         entry.loading = false;
+        warmDistrictSearchText(entry.items);
         state.loadEpoch++;
         return entry.items;
       })
