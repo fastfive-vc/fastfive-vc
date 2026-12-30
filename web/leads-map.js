@@ -388,7 +388,15 @@
       }
       const zoom = (typeof state.map.getZoom === 'function') ? (Number(state.map.getZoom()) || 11) : 11;
       const bounds = nrgBounds();
-      const filtered = (typeof Core.filterNrgDeals === 'function') ? Core.filterNrgDeals(n.deals, n.filters) : n.deals;
+      // 필터(기간·용도)가 그대로면 걸러낸 목록을 재사용한다 — 줌·이동마다 21,250건을 다시 훑지 않게
+      const f = n.filters || {};
+      const filterKey = String(f.from || '') + '|' + String(f.to || '') + '|' +
+        (Array.isArray(f.uses) ? f.uses.filter(Boolean).map(String).sort().join(',') : '');
+      if (n._filterKey !== filterKey || !Array.isArray(n._filteredList)) {
+        n._filteredList = (typeof Core.filterNrgDeals === 'function') ? Core.filterNrgDeals(n.deals, n.filters) : n.deals;
+        n._filterKey = filterKey;
+      }
+      const filtered = n._filteredList;
       n.filteredCount = filtered.length;
       const res = Core.aggregateNrgDeals(filtered, zoom, bounds ? { bounds: bounds } : undefined);
       n.clusters = res.clusters; n.grid = res.grid; n.total = res.total; n.avg = res.avg; n.zoom = zoom;
@@ -672,6 +680,8 @@
         if (o.meta !== undefined) state.nrg.meta = o.meta || null;
         state.nrg.visible = !!o.visible && state.nrg.deals.length > 0;
         state.nrg.filteredCount = state.nrg.deals.length;
+        state.nrg._filterKey = null;
+        state.nrg._filteredList = null;
         if (!state.nrg.visible) state.nrg.info = null;
         syncNrgMarkers();
         renderOverlay();

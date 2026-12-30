@@ -232,6 +232,9 @@
   const formatSqm = (v) => formatNumber(v, 1) + '㎡';
   const formatPyung = (v) => formatNumber(sqmToPyung(v), 1) + '평';
 
+  // 도로명이 '서울숲길' 처럼 '서울'로 시작해도 전체 주소가 아니다 — '서울특별시 ' 등으로 시작할 때만 전체 주소로 본다
+  const isFullSeoulAddr = (v) => /^서울(특별시|시)?\s/.test(v);
+
   // 압축 행 → 건물 객체. meta = { district, dongs:[법정동명], purposes:[주용도명] }
   const decodeRow = (row, meta) => {
     const m = meta || {};
@@ -246,7 +249,6 @@
       : toStr(row[6]);
     // 주소 복원: 저장 파일은 '서울특별시 <구> ' 와 ' (<동>)' / '번지' 를 뗀 형태다
     // (도로명이 '서울숲길' 처럼 '서울'로 시작해도 전체 주소가 아니다 — '서울특별시 ' 등으로 시작할 때만 전체 주소로 본다)
-    const isFullSeoulAddr = (v) => /^서울(특별시|시)?\s/.test(v);
     let road = toStr(row[2]);
     if (road && !isFullSeoulAddr(road)) {
       road = '서울특별시 ' + [district, road].filter(Boolean).join(' ') + (dong ? ' (' + dong + ')' : '');

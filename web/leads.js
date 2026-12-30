@@ -1239,11 +1239,23 @@
     if (state.tab !== 'search') renderManaged();
   };
   // ── 상업용건물 매매 실거래 레이어 ──────────────────────────────
+  // 첫 화면(지도·목록·구 목록)이 그려진 뒤 유휴 시간에 실거래 데이터를 따로 불러온다 —
+  // 2.3MB JSON 다운로드·파싱이 초기 표시를 막지 않도록. (HTTP 캐시 사용: GitHub Pages max-age=600)
+  const scheduleNrgLoad = () => {
+    if (state.nrg.loading || state.nrg.loaded) return;
+    const run = () => {
+      if (!state.nrg.loading && !state.nrg.loaded) loadNrgDeals();
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      try { window.requestIdleCallback(run, { timeout: 800 }); return; } catch (e) {}
+    }
+    setTimeout(run, 60);
+  };
   const loadNrgDeals = async () => {
     if (state.nrg.loading || state.nrg.loaded) return;
     state.nrg.loading = true;
     try {
-      const res = await fetch(LEADS_BASE + '/nrg-deals.json', { cache: 'no-store' });
+      const res = await fetch(LEADS_BASE + '/nrg-deals.json');
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       const parsed = Core.parseNrgFile(json);
@@ -3473,7 +3485,7 @@
       try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
-    await Promise.all([loadIndex(), loadFfBranches(), loadNrgDeals()]);
+    await Promise.all([loadIndex(), loadFfBranches()]);
     if (state.index) {
       // URL 파라미터(?district=강남구&q=역삼동)로 바로 열기 지원
       try {
@@ -3499,6 +3511,7 @@
       if (!state.activitiesLoaded && !state.activitiesLoading) loadActivities();
       if (!state.managed.loaded && !state.managed.loading) loadManagedProperties();
     }
+    scheduleNrgLoad();
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
