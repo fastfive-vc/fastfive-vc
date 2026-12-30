@@ -1184,6 +1184,25 @@
     const m = String((b && b.address) || '').match(/([가-힣]+[구군])/);
     return m ? m[1] : '';
   };
+  // 주소 비교 키 — VC매물과 FF지점이 같은 자리(같은 주소)면 지도에서 지점 하나로 합쳐 표시한다
+  const addressKeyOfQuery = (q) => {
+    const inp = q && q.query ? q : null;
+    return inp ? Core.normalizeAddressKey(inp.query) : '';
+  };
+  const managedAddressKey = (m) => {
+    if (!m) return '';
+    try { return addressKeyOfQuery(Core.geocodeQueryFor(managedToBuilding(m))); } catch (e) { return ''; }
+  };
+  // VC매물과 같은 주소인 FF지점 찾기 (없으면 null)
+  const ffBranchForManaged = (m) => {
+    const k = managedAddressKey(m);
+    if (!k) return null;
+    const list = state.ff.branches || [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].addressKey === k) return list[i];
+    }
+    return null;
+  };
   const loadFfBranches = async () => {
     try {
       const res = await fetch(LEADS_BASE + '/ff-branches.json', { cache: 'no-store' });
@@ -1192,6 +1211,7 @@
       const list = Array.isArray(json) ? json : (Array.isArray(json && json.branches) ? json.branches : []);
       state.ff.branches = list.filter((b) => b && b.name).map((b, i) => {
         const q = branchQuery(b);
+        const addressKey = addressKeyOfQuery(q);
         const cached = q ? state.ff.cache[q.query] : null;
         let lat = Number(b.lat), lng = Number(b.lng);
         if (!(isFinite(lat) && isFinite(lng) && lat && lng)) {
@@ -1200,7 +1220,7 @@
         }
         return {
           id: 'ff_' + i, name: String(b.name), address: String(b.address || ''),
-          lat: lat, lng: lng, _idx: i
+          addressKey: addressKey, lat: lat, lng: lng, _idx: i
         };
       });
       state.ff.loaded = true;
@@ -1319,6 +1339,10 @@
     const gradeBadge = m.grade
       ? '<span data-testid="managed-grade" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + (Core.GRADE_BADGES[m.grade] || 'bg-slate-100 text-slate-600 border-slate-200') + '">등급 ' + esc(m.grade) + '</span>'
       : '';
+    const ffBranch = ffBranchForManaged(m);
+    const branchBadge = ffBranch
+      ? '<span data-testid="managed-branch-merged" title="FF지점과 같은 자리 — 지도에는 지점으로 표시됩니다" class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 border border-rose-200 text-[10px] font-extrabold">FF지점</span>'
+      : '';
     const modeBadge = '<span data-testid="managed-mode" class="px-1.5 py-0.5 rounded border text-[10px] font-extrabold ' + esc(wm.badge) + '">' + esc(m.workMode || wm.key) + '</span>';
     const proposalBadge = pf
       ? '<span data-testid="managed-proposal-badge" class="px-1.5 py-0.5 rounded bg-fastfive-main text-white text-[10px] font-extrabold">제안서</span>'
@@ -1336,7 +1360,7 @@
         '<div class="min-w-0 flex-1 space-y-1">' +
           '<div class="flex flex-wrap items-center gap-1.5">' +
             '<span class="text-[14px] font-extrabold text-slate-900 break-all" data-testid="managed-name">' + esc(m.name || '(물건명 없음)') + '</span>' +
-            gradeBadge + modeBadge + proposalBadge + proposalSentBadge + actBadge +
+            gradeBadge + modeBadge + branchBadge + proposalBadge + proposalSentBadge + actBadge +
           '</div>' +
           '<div class="text-[11.5px] text-slate-600 break-words line-clamp-2">' + esc(b.name || '') + (b.name && b.address ? ' · ' : '') + esc(b.address || '') + '</div>' +
           '<div class="text-[10.5px] text-slate-400 flex flex-wrap gap-x-2">' +
@@ -1437,14 +1461,21 @@
       const modeList = all.filter((m) => m && m.workMode === mode);
       items = managedMapItems(modeList);
       parts = [{ label: 'VC매물', count: modeList.length, unit: '건' }];
-    } else {
-      // 전체: 등록 VC매물(좌표 있는 것) 전부 + (FF지점 표시가 켜져 있으면) FF지점 전부
-      items = managedMapItems(all);
-      parts = [{ label: 'VC매물', count: all.length, unit: '건' }];
-      if (ffShown && (state.ff.branches.length || state.ff.error)) {
+    } else if (ffShown) {
+      // 전체(FF지점 표시 켜짐): FF지점과 같은 주소(지번·도로명)인 VC매물은 지점 마커 하나로 합쳐 표시
+      const merged = all.filter((m) => !!ffBranchForManaged(m));
+      const shownManaged = merged.length ? all.filter((m) => merged.indexOf(m) < 0) : all;
+      items = managedMapItems(shownManaged);
+      parts = [{ label: 'VC매물', count: shownManaged.length, unit: '건' }];
+      if (state.ff.branches.length || state.ff.error) {
         items = items.concat(branchMapItems(state.ff.branches));
         parts.push({ label: 'FF지점', count: state.ff.branches.length, unit: '곳' });
       }
+      if (merged.length) parts.push({ label: '지점 합침', count: merged.length, unit: '건' });
+    } else {
+      // 전체(FF지점 숨김): 등록 VC매물(좌표 있는 것) 전부
+      items = managedMapItems(all);
+      parts = [{ label: 'VC매물', count: all.length, unit: '건' }];
     }
     state.mapApi.setLegend(managedLegend());
     if (typeof state.mapApi.setFfToggle === 'function') state.mapApi.setFfToggle({ on: ffShown });
