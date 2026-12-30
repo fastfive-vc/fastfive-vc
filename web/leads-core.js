@@ -868,7 +868,7 @@
   // ── 상업용건물 매매 실거래가 (국토교통부 상업업무용) — 지도 줌별 평균 평당가 레이어 ──
   // web/leads/nrg-deals.json (tools/fetch-nrg.mjs 생성)을 읽어, 지도 줌에 따라 거래를 묶어
   // 묶음별 평균 평당가(만원/평)와 건수를 표시한다.
-  const NRG_INDIVIDUAL_ZOOM = 17; // 이 줌 이상은 거래별 개별 마커
+  const NRG_INDIVIDUAL_ZOOM = 18; // 이 줌 이상은 거래별 개별 마커 (그 아래는 묶어서 평균)
   const NRG_PREC_LABEL = { 1: '도로명주소 일치', 2: '같은 도로 인접 번지(추정)', 3: '동 중심(근사)' };
 
   // 붙여: 평당 매매가(만원/평) = 거래금액(만원) ÷ (건물면적㎡ × 0.3025)
@@ -925,13 +925,38 @@
   };
 
   // 줌 → 묶음 격자 크기(위도·경도 도). 0 이면 개별 거래.
-  // z11≈0.025°(약 2.8km), 한 단계 올라갈 때마다 절반. z17 부터 개별.
+  // z11≈0.05°(약 5.5km), 한 단계 올라갈 때마다 절반. z18 부터 개별.
+  // (2026-12-30 한 단계 더 묶음: 지도에 더 큰 묶음으로 평균 평당가를 보여 달라는 요청)
   const nrgGridSizeForZoom = (zoom) => {
     const z = Number(zoom);
-    if (!isFinite(z)) return 0.025;
+    if (!isFinite(z)) return 0.05;
     if (z >= NRG_INDIVIDUAL_ZOOM) return 0;
-    if (z <= 10) return 0.05;
-    return 0.05 / Math.pow(2, z - 10);
+    if (z <= 9) return 0.2;
+    return 0.05 * Math.pow(2, 11 - z);
+  };
+
+  // 기간·용도 필터. filters: { from: 'YYYYMM', to: 'YYYYMM', uses: ['업무', ...] } — 비면 전체
+  const filterNrgDeals = (deals, filters) => {
+    const list = Array.isArray(deals) ? deals : [];
+    const f = filters || {};
+    const from = /^\d{6}$/.test(String(f.from || '')) ? Number(f.from) : 0;
+    const to = /^\d{6}$/.test(String(f.to || '')) ? Number(f.to) : 0;
+    const uses = Array.isArray(f.uses) ? f.uses.filter(Boolean) : [];
+    const useSet = uses.length ? new Set(uses.map(String)) : null;
+    if (!from && !to && !useSet) return list.slice();
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      if (!d) continue;
+      if (from || to) {
+        const ym = Math.floor((Number(d.date) || 0) / 100); // YYYYMMDD → YYYYMM
+        if (from && ym < from) continue;
+        if (to && ym > to) continue;
+      }
+      if (useSet && !useSet.has(String(d.use || ''))) continue;
+      out.push(d);
+    }
+    return out;
   };
 
   // 거래 묶음 집계. 평균 평당가는 묶음 내 (거래금액 합계 ÷ 면적 합계) — 면적 가중 평균.
@@ -1117,6 +1142,7 @@
     nrgPricePerPyung: nrgPricePerPyung,
     parseNrgFile: parseNrgFile,
     nrgGridSizeForZoom: nrgGridSizeForZoom,
+    filterNrgDeals: filterNrgDeals,
     aggregateNrgDeals: aggregateNrgDeals,
     nrgFormatPrice: nrgFormatPrice,
     nrgAmountLabel: nrgAmountLabel,

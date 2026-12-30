@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// 서울 25개 구 · 최근 12개월 상업업무용(근린생활) 매매 실거래가 수집 → 좌표 매핑 → web/leads/nrg-deals.json
+// 서울 25개 구 · 최근 24개월 상업업무용(근린생활) 매매 실거래가 수집 → 좌표 매핑 → web/leads/nrg-deals.json
 //
 // 사용법:
-//   node tools/fetch-nrg.mjs                           # 최근 12개월(현재 KST 월 포함) 수집 → web/leads/nrg-deals.json
-//   node tools/fetch-nrg.mjs --to 202612 --months 12  # 기준 월 지정
+//   node tools/fetch-nrg.mjs                           # 최근 24개월(현재 KST 월 포함) 수집 → web/leads/nrg-deals.json
+//   node tools/fetch-nrg.mjs --to 202612 --months 24  # 기준 월 지정
 //   node tools/fetch-nrg.mjs --refresh-osm             # OSM(Overpass) 주소→좌표 인덱스(tools/data/osm-seoul-addr.json) 새로 받기
 //   node tools/fetch-nrg.mjs --districts 강남구,송파구  # 일부 구만 (디버그용)
 //   NRG_API_KEY=... node tools/fetch-nrg.mjs            # 키를 직접 줄 때 (기본: web/src/app.jsx 내장 키)
@@ -677,7 +677,7 @@ const buildPayload = (records, meta) => {
 const parseArgs = (argv) => {
   const out = {
     outDir: path.join(REPO_ROOT, 'web', 'leads'),
-    districts: null, months: 12, to: '', key: '',
+    districts: null, months: 24, to: '', key: '',
     refreshOsm: false, osmIndex: OSM_INDEX_FILE, concurrency: 4, help: false
   };
   for (let i = 0; i < argv.length; i++) {
@@ -699,7 +699,7 @@ const helpText = () => [
   '서울 상업업무용(근린생활) 매매 실거래가 수집 → 좌표 매핑 → web/leads/nrg-deals.json',
   '',
   '  --out <dir>          출력 폴더 (기본 web/leads)',
-  '  --months <n>         최근 N개월 (기본 12, 기준 월 포함)',
+  '  --months <n>         최근 N개월 (기본 24, 기준 월 포함)',
   '  --to <YYYYMM>        기준 월 (기본: 현재 KST 월)',
   '  --districts a,b      일부 구만 수집 (기본 서울 25개 구 전체)',
   '  --key <serviceKey>   인증키 (기본 NRG_API_KEY 환경변수 → web/src/app.jsx 내장 키)',

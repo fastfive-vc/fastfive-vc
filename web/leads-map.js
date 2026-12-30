@@ -20,7 +20,8 @@
  * · 건축물대장 데이터에는 좌표가 없어서 leads.js 가 주소를 지오코딩해 building.lat/lng 를 채워 준다.
  * · 관리 물건은 building.mapLabel(작업/설계/…), building.mapColor 로 라벨 마커를 그린다.
  * · 실거래 레이어: 지도 줌에 따라 거래를 격자로 묶어 평균 평당가(만원/평)와 건수를 마커로 그리고,
- *   줌인하면 잘게 나뉘고 NRG_INDIVIDUAL_ZOOM(17) 이상에서는 거래별 마커 + 클릭 시 상세 카드를 보여 준다.
+ *   줌인하면 잘게 나뉘고 NRG_INDIVIDUAL_ZOOM(18) 이상에서는 거래별 마커 + 클릭 시 상세 카드를 보여 준다.
+ *   기간(시작/끝 월)·용도 필터 패널(data-map-nrg-filter)로 묶음 평균을 다시 계산한다(설정은 localStorage.fastfive_nrg_filter).
  *   (집계는 leads-core.js aggregateNrgDeals — window.FastFiveLeads 가 먼저 로드되어야 한다)
  */
 (function (root) {
@@ -33,6 +34,29 @@
   const COLORS = { default: '#1B8C66', activity: '#2563EB', proposal: '#10543D', selected: '#F59E0B', branch: '#E11D48', nrg: '#0E7490' };
 
   const hasNaver = () => !!(root.naver && root.naver.maps && typeof root.naver.maps.Map === 'function');
+
+  // ── 실거래 필터(기간·용도) 상태 저장 ────────────────────────────
+  const NRG_FILTER_STORE = 'fastfive_nrg_filter';
+  const readNrgFilters = () => {
+    try {
+      const o = JSON.parse(root.localStorage.getItem(NRG_FILTER_STORE) || 'null');
+      if (o && typeof o === 'object') {
+        return {
+          from: /^\d{6}$/.test(String(o.from || '')) ? String(o.from) : '',
+          to: /^\d{6}$/.test(String(o.to || '')) ? String(o.to) : '',
+          uses: Array.isArray(o.uses) ? o.uses.map(String).filter(Boolean) : []
+        };
+      }
+    } catch (e) {}
+    return { from: '', to: '', uses: [] };
+  };
+  const saveNrgFilters = (f) => {
+    try {
+      root.localStorage.setItem(NRG_FILTER_STORE, JSON.stringify({
+        from: (f && f.from) || '', to: (f && f.to) || '', uses: (f && Array.isArray(f.uses)) ? f.uses : []
+      }));
+    } catch (e) {}
+  };
 
   const coordOf = (b) => {
     if (!b) return null;
@@ -131,7 +155,8 @@
       nrg: {
         deals: [], meta: null, visible: false, toggle: null,
         clusters: [], markers: new Map(), info: null,
-        grid: 0, total: 0, avg: 0, timer: null, zoom: null
+        grid: 0, total: 0, avg: 0, timer: null, zoom: null,
+        filters: readNrgFilters(), filterOpen: false, filteredCount: 0
       }
     };
 
@@ -192,6 +217,40 @@
         renderOverlay();
         return;
       }
+      // 실거래 필터 패널: 열기/닫기 · 초기화 · 용도 칩 토글
+      const nrgFilterBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-filter]') : null;
+      if (nrgFilterBtn) {
+        state.nrg.filterOpen = !state.nrg.filterOpen;
+        renderOverlay();
+        return;
+      }
+      const nrgFilterClose = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-filter-close]') : null;
+      if (nrgFilterClose) {
+        state.nrg.filterOpen = false;
+        renderOverlay();
+        return;
+      }
+      const nrgFilterReset = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-filter-reset]') : null;
+      if (nrgFilterReset) {
+        state.nrg.filters = { from: '', to: '', uses: [] };
+        saveNrgFilters(state.nrg.filters);
+        state.nrg.info = null;
+        syncNrgMarkers();
+        renderOverlay();
+        return;
+      }
+      const nrgUseBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-use]') : null;
+      if (nrgUseBtn) {
+        const u = nrgUseBtn.getAttribute('data-map-nrg-use') || '';
+        const cur = state.nrg.filters.uses || [];
+        const on = cur.indexOf(u) >= 0;
+        state.nrg.filters.uses = on ? cur.filter((x) => x !== u) : cur.concat([u]);
+        saveNrgFilters(state.nrg.filters);
+        state.nrg.info = null;
+        syncNrgMarkers();
+        renderOverlay();
+        return;
+      }
       const ffBtn = ev.target && ev.target.closest ? ev.target.closest('[data-map-ff-toggle]') : null;
       if (ffBtn) {
         if (typeof opts.onFfToggle === 'function') opts.onFfToggle();
@@ -201,6 +260,24 @@
       if (!btn) return;
       const key = btn.getAttribute('data-map-legend-chip');
       if (key && typeof opts.onCategoryClick === 'function') opts.onCategoryClick(key);
+    });
+    // 실거래 필터: 기간(시작/끝 월) 셀렉트 변경
+    overlay.addEventListener('change', (ev) => {
+      const t = ev.target;
+      if (!t || typeof t.getAttribute !== 'function') return;
+      const which = t.getAttribute('data-map-nrg-from') !== null ? 'from' : (t.getAttribute('data-map-nrg-to') !== null ? 'to' : '');
+      if (!which) return;
+      const v = String(t.value || '');
+      state.nrg.filters[which] = /^\d{6}$/.test(v) ? v : '';
+      // 시작 > 끝 이면 서로 맞춰 준다
+      const f = state.nrg.filters;
+      if (f.from && f.to && f.from > f.to) {
+        if (which === 'from') f.to = f.from; else f.from = f.to;
+      }
+      saveNrgFilters(f);
+      state.nrg.info = null;
+      syncNrgMarkers();
+      renderOverlay();
     });
     container.appendChild(overlay);
     if (state.mode === 'fallback') container.setAttribute('data-map-provider', 'fallback');
@@ -284,6 +361,15 @@
       state.nrg.markers.clear();
     };
 
+    // 필터 패널의 용도 목록 (거래 데이터에서 한 번만 계산)
+    const nrgUseList = () => {
+      if (state.nrg._uses) return state.nrg._uses;
+      const set = new Set();
+      (state.nrg.deals || []).forEach((d) => { if (d && d.use) set.add(String(d.use)); });
+      state.nrg._uses = Array.from(set).sort((a, b) => a.localeCompare(b, 'ko'));
+      return state.nrg._uses;
+    };
+
     let nrgSyncTimer = null;
     const scheduleNrgSync = () => {
       if (!state.nrg.visible) return;
@@ -302,7 +388,9 @@
       }
       const zoom = (typeof state.map.getZoom === 'function') ? (Number(state.map.getZoom()) || 11) : 11;
       const bounds = nrgBounds();
-      const res = Core.aggregateNrgDeals(n.deals, zoom, bounds ? { bounds: bounds } : undefined);
+      const filtered = (typeof Core.filterNrgDeals === 'function') ? Core.filterNrgDeals(n.deals, n.filters) : n.deals;
+      n.filteredCount = filtered.length;
+      const res = Core.aggregateNrgDeals(filtered, zoom, bounds ? { bounds: bounds } : undefined);
       n.clusters = res.clusters; n.grid = res.grid; n.total = res.total; n.avg = res.avg; n.zoom = zoom;
       if (n.info && !res.clusters.some((c) => c.key === n.info.key)) n.info = null;
       const seen = new Set();
@@ -323,7 +411,7 @@
             const cur = marker.__nrg;
             if (!cur) return;
             const z = (typeof state.map.getZoom === 'function') ? (Number(state.map.getZoom()) || 11) : 11;
-            const indZ = Core.NRG_INDIVIDUAL_ZOOM || 17;
+            const indZ = Core.NRG_INDIVIDUAL_ZOOM || 18;
             if (cur.count > 1 && z < indZ) {
               // 묶음 클릭 → 확대해서 더 잘게 나눈다
               try {
@@ -416,7 +504,60 @@
             '<span style="width:8px;height:8px;border-radius:9999px;background:#fff;display:inline-block;margin-left:' + (nrgOn ? '8px' : '0') + '"></span></span>' +
             '실거래 ' + (nrgOn ? 'ON' : 'OFF') + '</button>'
           : '';
-        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' + legendHtml + ffHtml + dealHtml + '</div>';
+        // 실거래 필터(기간·용도) 버튼 + 패널
+        const nrgL = state.nrg;
+        const nrgReady = !!(nrgOn && nrgL && nrgL.deals && nrgL.deals.length);
+        const nrgMonths = (() => {
+          const src = (nrgL.meta && Array.isArray(nrgL.meta.months)) ? nrgL.meta.months.map(String).filter((m) => /^\d{6}$/.test(m)) : [];
+          if (src.length) return src;
+          const s = new Set();
+          (nrgL.deals || []).forEach((d) => { const ym = Math.floor((Number(d && d.date) || 0) / 100); if (ym >= 100001) s.add(String(ym)); });
+          return Array.from(s).sort();
+        })();
+        const fCur = nrgL.filters || { from: '', to: '', uses: [] };
+        const fDefFrom = nrgMonths.length ? nrgMonths[0] : '';
+        const fDefTo = nrgMonths.length ? nrgMonths[nrgMonths.length - 1] : '';
+        const fFrom = fCur.from || fDefFrom;
+        const fTo = fCur.to || fDefTo;
+        const fUses = Array.isArray(fCur.uses) ? fCur.uses : [];
+        const fActive = !!((fCur.from && fCur.from !== fDefFrom) || (fCur.to && fCur.to !== fDefTo) || fUses.length);
+        const filterBtn = nrgReady
+          ? '<button type="button" data-map-nrg-filter="1" data-active="' + (nrgL.filterOpen ? 'true' : 'false') + '" title="상업 실거래 기간·용도 필터" ' +
+            'class="inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-extrabold shadow-sm ' +
+            (fActive ? 'bg-cyan-50 text-cyan-800 border-cyan-400' : 'bg-white/95 text-slate-600 border-slate-200 hover:bg-slate-50') + '" ' +
+            'style="pointer-events:auto;cursor:pointer">필터' + (fActive ? ' ●' : '') + '</button>'
+          : '';
+        let filterPanel = '';
+        if (nrgReady && nrgL.filterOpen) {
+          const monOpts = (sel) => nrgMonths.map((m) => {
+            const lbl = m.slice(0, 4) + '.' + m.slice(4, 6);
+            return '<option value="' + esc(m) + '"' + (m === sel ? ' selected' : '') + '>' + esc(lbl) + '</option>';
+          }).join('');
+          const useList = nrgUseList();
+          const useChips = useList.map((u) => {
+            const on = fUses.indexOf(u) >= 0;
+            return '<button type="button" data-map-nrg-use="' + esc(u) + '" data-active="' + (on ? 'true' : 'false') + '" ' +
+              'class="px-1.5 py-0.5 rounded-full border text-[10px] font-bold ' +
+              (on ? 'bg-cyan-600 text-white border-cyan-600' : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50') + '" ' +
+              'style="pointer-events:auto;cursor:pointer">' + esc(u) + '</button>';
+          }).join('');
+          const shownN = (typeof nrgL.filteredCount === 'number') ? nrgL.filteredCount : nrgL.deals.length;
+          filterPanel = '<div data-map-nrg-filter-panel="1" class="w-full rounded-xl bg-white/97 border border-cyan-200 shadow-sm px-2.5 py-2 text-[10.5px] text-slate-700" style="pointer-events:auto">' +
+            '<div class="flex flex-wrap items-center gap-1.5">' +
+              '<span class="font-extrabold text-slate-800">기간</span>' +
+              '<select data-map-nrg-from="1" aria-label="시작 월" class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10.5px] font-bold text-slate-700" style="pointer-events:auto;cursor:pointer">' + monOpts(fFrom) + '</select>' +
+              '<span class="text-slate-400">~</span>' +
+              '<select data-map-nrg-to="1" aria-label="끝 월" class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10.5px] font-bold text-slate-700" style="pointer-events:auto;cursor:pointer">' + monOpts(fTo) + '</select>' +
+              '<span class="ml-1 font-extrabold text-slate-800">용도</span>' + useChips +
+              '<button type="button" data-map-nrg-filter-reset="1" title="필터 초기화" class="ml-1 px-1.5 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-bold text-slate-600 hover:bg-slate-50" style="pointer-events:auto;cursor:pointer">초기화</button>' +
+              '<button type="button" data-map-nrg-filter-close="1" title="필터 닫기" class="ml-auto px-1.5 py-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100" style="pointer-events:auto;cursor:pointer">✕</button>' +
+            '</div>' +
+            '<div class="mt-1 text-[10px] text-slate-500">표시 <b class="tabular-nums text-slate-800" data-map-nrg-filter-count="' + esc(shownN) + '">' + esc(Number(shownN).toLocaleString('ko-KR')) + '건</b>' +
+              ' / 전체 <b class="tabular-nums text-slate-700">' + esc(Number(nrgL.deals.length).toLocaleString('ko-KR')) + '건</b>' +
+              ' · 용도는 여러 개 고르면 합쳐서 평균을 냅니다</div>' +
+          '</div>';
+        }
+        html += '<div class="absolute left-2 top-2 flex flex-wrap items-center gap-1.5 max-w-[85%]" data-map-legend="1">' + legendHtml + ffHtml + dealHtml + filterBtn + filterPanel + '</div>';
       }
 
       // 하단: 선택 정보 + 변환 상태 + 건수
@@ -473,14 +614,21 @@
       // 실거래 레이어 현황 (켜져 있을 때): 전체 건수 · 기간 · 평균 평당가 · 보이는 묶음 수
       if (nrg && nrg.visible && nrg.deals && nrg.deals.length) {
         const fmtPrice = (CoreNrg && CoreNrg.nrgFormatPrice) ? CoreNrg.nrgFormatPrice : ((v) => String(v || ''));
-        const months = (nrg.meta && Array.isArray(nrg.meta.months)) ? nrg.meta.months : [];
+        const months = (nrg.meta && Array.isArray(nrg.meta.months)) ? nrg.meta.months.map(String).filter((m) => /^\d{6}$/.test(m)) : [];
         const monLbl = (m) => { const t = String(m || ''); return /^\d{6}$/.test(t) ? t.slice(0, 4) + '.' + t.slice(4, 6) : t; };
-        const range = months.length ? (monLbl(months[0]) + '~' + monLbl(months[months.length - 1])) : '';
-        const partial = Number(nrg.total || 0) < nrg.deals.length;
-        bottom += '<div data-map-nrg-status="' + esc(nrg.total) + '" title="평균 평당가 = 보이는 거래의 거래금액 합계 ÷ 면적 합계 (면적 가중)" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-50/95 border border-cyan-200 text-[10.5px] text-cyan-900 shadow-sm">' +
-          '상업 실거래 <b class="tabular-nums">' + esc((nrg.deals.length).toLocaleString('ko-KR')) + '건</b>' +
+        const fst = nrg.filters || { from: '', to: '', uses: [] };
+        const defFrom = months.length ? months[0] : '';
+        const defTo = months.length ? months[months.length - 1] : '';
+        const rFrom = fst.from || defFrom, rTo = fst.to || defTo;
+        const range = rFrom ? (monLbl(rFrom) + '~' + monLbl(rTo || rFrom)) : '';
+        const filteredOn = !!((fst.from && fst.from !== defFrom) || (fst.to && fst.to !== defTo) || (Array.isArray(fst.uses) && fst.uses.length));
+        const shownN = (typeof nrg.filteredCount === 'number') ? nrg.filteredCount : nrg.deals.length;
+        const partial = Number(nrg.total || 0) < shownN;
+        bottom += '<div data-map-nrg-status="' + esc(nrg.total) + '" data-map-nrg-filtered="' + (filteredOn ? '1' : '0') + '" title="평균 평당가 = 보이는 거래의 거래금액 합계 ÷ 면적 합계 (면적 가중)" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-50/95 border border-cyan-200 text-[10.5px] text-cyan-900 shadow-sm">' +
+          '상업 실거래 <b class="tabular-nums">' + esc(shownN.toLocaleString('ko-KR')) + '건</b>' +
+          (filteredOn ? ' <span class="text-cyan-700/70">(전체 ' + esc(nrg.deals.length.toLocaleString('ko-KR')) + '건 중)</span>' : '') +
           (range ? ' · ' + esc(range) : '') +
-          (partial ? ' · 보이는 평균 ' : ' · 평균 ') + '<b class="tabular-nums">' + esc(fmtPrice(nrg.avg, true)) + '</b>' +
+          (shownN ? ((partial ? ' · 보이는 평균 ' : ' · 평균 ') + '<b class="tabular-nums">' + esc(fmtPrice(nrg.avg, true)) + '</b>') : ' · 조건에 맞는 거래 없음') +
           ' · 묶음 <b class="tabular-nums">' + esc((nrg.clusters ? nrg.clusters.length : 0).toLocaleString('ko-KR')) + '개</b>' +
           '</div>';
       }
@@ -520,8 +668,10 @@
       setDeals(deals, options) {
         const o = options || {};
         state.nrg.deals = Array.isArray(deals) ? deals : [];
+        state.nrg._uses = null;
         if (o.meta !== undefined) state.nrg.meta = o.meta || null;
         state.nrg.visible = !!o.visible && state.nrg.deals.length > 0;
+        state.nrg.filteredCount = state.nrg.deals.length;
         if (!state.nrg.visible) state.nrg.info = null;
         syncNrgMarkers();
         renderOverlay();

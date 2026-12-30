@@ -613,13 +613,14 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('평당가 계산: 100평 1억원 → 1,000만원/평', Math.abs(core.nrgPricePerPyung({ amt: 100000, ar: 330.5785 }) - 1000) < 0.05, core.nrgPricePerPyung({ amt: 100000, ar: 330.5785 }));
   check('평당가 계산: 금액·면적 없으면 null', core.nrgPricePerPyung({ amt: 0, ar: 100 }) === null && core.nrgPricePerPyung({ amt: 100, ar: 0 }) === null);
 
-  check('줌 격자 크기: z10 0.05 · z11 0.025 · z12 0.0125 · z16 0.00078125 · z17 개별(0)',
-    core.nrgGridSizeForZoom(10) === 0.05 && core.nrgGridSizeForZoom(11) === 0.025 && core.nrgGridSizeForZoom(12) === 0.0125 &&
-    Math.abs(core.nrgGridSizeForZoom(16) - 0.00078125) < 1e-9 && core.nrgGridSizeForZoom(17) === 0 && core.nrgGridSizeForZoom(20) === 0);
+  check('줌 격자 크기: z9 0.2 · z10 0.1 · z11 0.05 · z12 0.025 · z17 0.00078125 · z18 개별(0)',
+    core.nrgGridSizeForZoom(9) === 0.2 && core.nrgGridSizeForZoom(10) === 0.1 && core.nrgGridSizeForZoom(11) === 0.05 &&
+    core.nrgGridSizeForZoom(12) === 0.025 && Math.abs(core.nrgGridSizeForZoom(17) - 0.00078125) < 1e-9 &&
+    core.nrgGridSizeForZoom(18) === 0 && core.nrgGridSizeForZoom(20) === 0 && core.NRG_INDIVIDUAL_ZOOM === 18,
+    'z11=' + core.nrgGridSizeForZoom(11) + ', z17=' + core.nrgGridSizeForZoom(17));
 
-  // 줌 경계: z11 에서 두 거래(37.5000, 37.5001)는 같은 격자(0.025°) → 1묶음, z13(0.00625°)에서도 같은 격자? 37.5000/0.00625=6000, 37.5001/0.00625=6000.016 → 같은 격자.
-  // z15(0.0015625): 37.5000/0.0015625=24000, 37.5001/0.0015625=24000.064 → 같은 격자. z16(0.00078125): 48000 vs 48000.128 → 같은 격자.
-  // z16 경계를 만들기 위해 0.001 이격 거래 추가:
+  // 줌 경계: z11 격자 0.05° — 37.5000/0.05=750, 37.5001/0.05=750.002 → 같은 격자, 127.0300/0.05=2540.6 vs 127.0600/0.05=2541.2 → 다른 격자.
+  // z18 부터 개별 거래(그 아래 z17 격자 0.00078125° ≈ 87m 는 아직 묶는다).
   const deals = parsed.deals;
   const agg11 = core.aggregateNrgDeals(deals, 11);
   check('집계 z11: 역삼동 2건 → 1묶음(평균은 면적가중: (100000+300000)/(200평)=2,000만원/평), 논현동 1묶음',
@@ -627,15 +628,32 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
     agg11.clusters.some((c) => c.count === 2 && c.avg === 2000 && c.min === 1000 && c.max === 3000),
     JSON.stringify(agg11.clusters.map((c) => ({ count: c.count, avg: c.avg, min: c.min, max: c.max }))));
   const agg17 = core.aggregateNrgDeals(deals, 17);
-  check('집계 z17: 개별 거래 3개 마커(각 count 1)', agg17.individual === true && agg17.clusters.length === 3 && agg17.clusters.every((c) => c.count === 1));
+  check('집계 z17: 아직 묶음(개별 아님) — 가까운 2건이 1묶음·나머지 1건', agg17.individual === false && agg17.clusters.length === 2 && agg17.clusters.some((c) => c.count === 2), JSON.stringify(agg17.clusters.map((c) => c.count)));
+  const agg18 = core.aggregateNrgDeals(deals, 18);
+  check('집계 z18: 개별 거래 3개 마커(각 count 1)', agg18.individual === true && agg18.clusters.length === 3 && agg18.clusters.every((c) => c.count === 1));
   const aggBounds = core.aggregateNrgDeals(deals, 11, { bounds: { minLat: 37.49, maxLat: 37.51, minLng: 127.02, maxLng: 127.04 } });
   check('집계 bounds(보이는 영역만): 역삼동 2건만', aggBounds.total === 2 && aggBounds.clusters.length === 1 && aggBounds.clusters[0].count === 2);
   // 줌이 올라갈수록 묶음이 잘게 나뉜다: 먼 거래를 한 격자에 넣이 않도록 0.002° 이격한 거래 1건 추가
   const wider = deals.concat([{ ...deals[0], lat: 37.5000, lng: 127.0300, amt: 200000, ar: 330.5785 }]);
-  const splitA = core.aggregateNrgDeals(wider, 13); // 0.00625 → 37.5000/0.00625=6000.x 같은 cell? 127.0300/0.00625=20324.8 vs 127.0600/0.00625=20329.6
-  const splitB = core.aggregateNrgDeals(wider, 17);
-  check('줌인할수록 세분화(z13 묶음 수 ≤ z17 마커 수, z17=4)', splitA.clusters.length >= 2 && splitA.clusters.length < splitB.clusters.length && splitB.clusters.length === 4, splitA.clusters.length + '/' + splitB.clusters.length);
+  const splitA = core.aggregateNrgDeals(wider, 13); // 0.0125 → 역삼 3건 1묶음, 논현 1건 1묶음
+  const splitB = core.aggregateNrgDeals(wider, 18);
+  check('줌인할수록 세분화(z13 묶음 2개 < z18 마커 4개)', splitA.clusters.length === 2 && splitA.clusters.length < splitB.clusters.length && splitB.clusters.length === 4, splitA.clusters.length + '/' + splitB.clusters.length);
   check('집계 안전: 빈 배열·null', core.aggregateNrgDeals(null, 12).clusters.length === 0 && core.aggregateNrgDeals([], 12).total === 0);
+
+  // 기간·용도 필터
+  const fAll = core.filterNrgDeals(deals, { from: '', to: '', uses: [] });
+  check('필터 없음: 원본 그대로 3건', fAll.length === 3 && fAll !== deals);
+  const fPeriod = core.filterNrgDeals(deals, { from: '202612', to: '202612' });
+  check('필터 기간(2026.12만): 판매 1건', fPeriod.length === 1 && fPeriod[0].use === '판매');
+  const fUse = core.filterNrgDeals(deals, { uses: ['업무'] });
+  check('필터 용도(업무): 2건', fUse.length === 2 && fUse.every((d) => d.use === '업무'));
+  const fBoth = core.filterNrgDeals(deals, { from: '202611', to: '202611', uses: ['판매'] });
+  check('필터 기간+용도(2026.11·판매): 0건', fBoth.length === 0);
+  const fMulti = core.filterNrgDeals(deals, { uses: ['판매', '업무'] });
+  check('필터 용도 여러 개(업무+판매): 합쳐서 3건', fMulti.length === 3);
+  const fAgg = core.aggregateNrgDeals(fUse, 11);
+  check('필터 후 집계: 업무 2건 → 1묶음 평균 2,000만원/평', fAgg.total === 2 && fAgg.clusters.length === 1 && fAgg.clusters[0].avg === 2000);
+  check('필터 안전: null·이상한 값', core.filterNrgDeals(null, { from: '202601' }).length === 0 && core.filterNrgDeals(deals, { from: 'abc' }).length === 3);
 
   check('평당가 표시: 2,540만 / 2,540만원/평 / 1.2억 / 1.2억원/평',
     core.nrgFormatPrice(2540) === '2,540만' && core.nrgFormatPrice(2540, true) === '2,540만원/평' &&
@@ -653,7 +671,7 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   if (existsSync(realPath)) {
     const realParsed = core.parseNrgFile(JSON.parse(readFileSync(realPath, 'utf8')));
     const rd = realParsed.deals;
-    check('실데이터 12개월·건수 5,000건 이상', realParsed.meta.months.length === 12 && rd.length >= 5000, rd.length + '건');
+    check('실데이터 24개월·건수 15,000건 이상', realParsed.meta.months.length >= 24 && rd.length >= 15000, rd.length + '건');
     const inSeoul = rd.every((d) => d.lat >= 37.3 && d.lat <= 37.8 && d.lng >= 126.7 && d.lng <= 127.3);
     const precOk = rd.every((d) => d.prec >= 1 && d.prec <= 3);
     const ppOk = rd.every((d) => d.pp > 0 && d.pp < 200000);
@@ -661,10 +679,12 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
     const exactShare = rd.filter((d) => d.prec === 1).length / rd.length;
     check('실데이터 정밀도 분포(도로명주소 일치 40% 이상)', exactShare >= 0.4, Math.round(exactShare * 1000) / 10 + '%');
     const realAgg = core.aggregateNrgDeals(rd, 11);
-    check('실데이터 z11 집계: 묶음 20~400개, 전체 평균 평당가 1,000~6,000만원/평', realAgg.clusters.length >= 20 && realAgg.clusters.length <= 400 && realAgg.avg >= 1000 && realAgg.avg <= 6000,
+    check('실데이터 z11 집계: 묶음 15~40개(한 단계 더 묶음), 전체 평균 평당가 1,000~6,000만원/평', realAgg.clusters.length >= 15 && realAgg.clusters.length <= 40 && realAgg.avg >= 1000 && realAgg.avg <= 6000,
       '묶음 ' + realAgg.clusters.length + ', 평균 ' + realAgg.avg + '만/평');
-    const realAgg17 = core.aggregateNrgDeals(rd, 17);
-    check('실데이터 z17: 개별 거래 마커 수 = 거래 수', realAgg17.clusters.length === rd.length && realAgg17.individual === true, realAgg17.clusters.length);
+    const realAgg18 = core.aggregateNrgDeals(rd, 18);
+    check('실데이터 z18: 개별 거래 마커 수 = 거래 수', realAgg18.clusters.length === rd.length && realAgg18.individual === true, realAgg18.clusters.length);
+    const realFiltered = core.filterNrgDeals(rd, { from: '202601', to: '202612', uses: ['업무'] });
+    check('실데이터 필터(2026년·업무): 전체보다 적고 업무만', realFiltered.length > 500 && realFiltered.length < rd.length && realFiltered.every((d) => d.use === '업무' && d.date >= 20260101), realFiltered.length + '건');
   }
 }
 
