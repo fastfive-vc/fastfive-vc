@@ -29,6 +29,8 @@
   const DRIVE_AUTH_STORE = 'fastfive_drive_auth';
   const GEO_STORE = 'fastfive_leads_geo_v1';
   const FF_GEO_STORE = 'fastfive_ff_geo_v1';
+  // 계정(로그인 이메일)별 마지막 설정 — { v, users: { '<email>': { tab, search, managed, nrg … } } }
+  const USER_PREFS_STORE = 'fastfive_leads_prefs_v1';
   const FF_BRANCH_COLOR = '#E11D48';
   const GEO_CONCURRENCY = 2;
   // 대시보드(app.jsx)에 내장된 VWorld 인증키와 같은 키 — 주소→좌표 변환(Naver Geocoding 불가 시 대체)
@@ -596,6 +598,11 @@
     writeDriveAuth(auth);
     state.auth = auth;
     state.managed.scope = defaultManagedScope(auth);
+    // 이 계정의 마지막 설정 복원 — 저장된 설정이 없으면(첫 로그인) 지금 화면 설정을 그대로 이 계정 설정으로 저장한다
+    const savedPrefs = readUserPrefs(auth.email);
+    if (savedPrefs) applyUserPrefs(savedPrefs);
+    else saveUserPrefs();
+    if (state.index) applyDistrictPolicy();
     state.picker = { open: false, items: null, loading: false, error: '', query: '', target: 'activity' };
     renderAll();
     await Promise.all([loadActivities(), loadManagedProperties()]);
@@ -607,6 +614,8 @@
     }
     clearAuth();
     closeManageForm(true);
+    applyUserPrefs(null); // 로그아웃하면 계정 설정을 비우고 기본값으로 되돌린다
+    resetLegacyFilterKeys();
     renderAll();
     toast('로그아웃했습니다.');
   };
@@ -797,6 +806,163 @@
     if (state.district === 'ALL' && criteriaActive()) {
       loadAllDistricts();
     }
+  };
+
+  // ── 계정별 마지막 설정 저장·복원 ────────────────────────────────
+  // 로그인 이메일마다 탭·건축물대장 검색 필터·VC매물 필터·지도(FF지점/실거래) 설정을 localStorage 에
+  // 따로 저장해 두고, 다음에 같은 계정으로 로그인하면 그대로 되돌린다. 로그인 전에는 저장하지 않는다.
+  const prefsEmailOf = (auth) => {
+    return (auth && auth.email) ? String(auth.email).trim().toLowerCase() : '';
+  };
+  const readPrefsStore = () => {
+    try {
+      const o = JSON.parse(localStorage.getItem(USER_PREFS_STORE) || 'null');
+      return (o && o.users && typeof o.users === 'object' && !Array.isArray(o.users)) ? o.users : {};
+    } catch (e) { return {}; }
+  };
+  const readUserPrefs = (email) => {
+    const key = String(email || '').trim().toLowerCase();
+    if (!key) return null;
+    const p = readPrefsStore()[key];
+    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : null;
+  };
+  const collectUserPrefs = () => {
+    const f = (state.mapApi && typeof state.mapApi.getNrgFilters === 'function')
+      ? state.mapApi.getNrgFilters() : { from: '', to: '', uses: [], size: '' };
+    return {
+      v: 1,
+      savedAt: new Date().toISOString(),
+      tab: state.tab,
+      activityType: (state.activityLog && state.activityLog.type) || 'all',
+      areaUnit: state.areaUnit === 'py' ? 'py' : 'sqm',
+      search: {
+        district: state.district || 'ALL', purpose: state.purpose || '', query: state.query || '', sort: state.sort || 'areaDesc',
+        areaMin: state.areaMin || '', areaMax: state.areaMax || '', landMin: state.landMin || '', landMax: state.landMax || '',
+        floorsMin: state.floorsMin || '', floorsMax: state.floorsMax || '', yearMin: state.yearMin || '', yearMax: state.yearMax || '',
+        proposalOnly: !!state.proposalOnly, activityOnly: !!state.activityOnly
+      },
+      managed: {
+        query: state.managed.query || '', district: state.managed.district || 'ALL', grade: state.managed.grade || '',
+        workMode: state.managed.workMode || '', scope: state.managed.scope === 'all' ? 'all' : 'mine',
+        ffOnly: !!state.managed.ffOnly, ffHidden: !!state.managed.ffHidden
+      },
+      nrg: { hidden: !!state.nrg.hidden, filters: f }
+    };
+  };
+  const saveUserPrefs = () => {
+    const email = prefsEmailOf(state.auth);
+    if (!email) return;
+    try {
+      const users = readPrefsStore();
+      users[email] = collectUserPrefs();
+      localStorage.setItem(USER_PREFS_STORE, JSON.stringify({ v: 1, users: users }));
+    } catch (e) {}
+  };
+  // 로그아웃 시 로그인 전(공용) 키도 기본값으로 되돌린다
+  const resetLegacyFilterKeys = () => {
+    try {
+      localStorage.setItem('fastfive_ff_hidden', '0');
+      localStorage.setItem('fastfive_nrg_hidden', '0');
+      localStorage.setItem('fastfive_nrg_filter', JSON.stringify({ from: '', to: '', uses: [], size: '' }));
+    } catch (e) {}
+  };
+  // state → 화면 입력값(필터·단위 토글) 동기화
+  const syncPrefDom = () => {
+    const val = (id, v) => { const el = $(id); if (el) el.value = (v === undefined || v === null) ? '' : String(v); };
+    val('f-query', state.query);
+    val('f-area-min', state.areaMin); val('f-area-max', state.areaMax);
+    val('f-land-min', state.landMin); val('f-land-max', state.landMax);
+    val('f-floors-min', state.floorsMin); val('f-floors-max', state.floorsMax);
+    val('f-year-min', state.yearMin); val('f-year-max', state.yearMax);
+    const setSel = (id, v) => {
+      const el = $(id);
+      if (!el) return;
+      const list = Array.from(el.options || []);
+      if (!list.length || list.some((o) => o.value === v)) el.value = v;
+    };
+    setSel('f-district', state.district || 'ALL');
+    setSel('f-purpose', state.purpose || '');
+    setSel('f-sort', state.sort || 'areaDesc');
+    const chk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+    chk('f-proposal', state.proposalOnly); chk('f-activity', state.activityOnly);
+    const qc = $('f-query-clear');
+    if (qc) { qc.classList.toggle('hidden', !state.query); qc.classList.toggle('flex', !!state.query); }
+    val('m-query', state.managed.query || '');
+    setSel('m-district', state.managed.district || 'ALL');
+    setSel('m-grade', state.managed.grade || '');
+    setSel('m-mode', state.managed.workMode || '');
+    const unit = state.areaUnit === 'py' ? 'py' : 'sqm';
+    const tg = $('unit-toggle');
+    if (tg) tg.querySelectorAll('button').forEach((btn) => {
+      const on = btn.getAttribute('data-unit') === unit;
+      btn.className = 'px-2 py-0.5 ' + (on ? 'bg-fastfive-main text-white' : 'bg-white text-slate-500 hover:bg-slate-50');
+    });
+    const minEl = $('f-area-min'), maxEl = $('f-area-max');
+    if (minEl) minEl.placeholder = unit === 'py' ? '최소 평' : '최소 ㎡';
+    if (maxEl) maxEl.placeholder = unit === 'py' ? '최대 평' : '최대 ㎡';
+  };
+  const setNrgFiltersSafe = (filters) => {
+    if (state.mapApi && typeof state.mapApi.setNrgFilters === 'function') {
+      state.mapApi.setNrgFilters(filters || { from: '', to: '', uses: [], size: '' });
+    }
+  };
+  // 저장된 설정을 적용한다. raw 가 없으면 계정 기본값으로 초기화한다.
+  const applyUserPrefs = (raw) => {
+    state.tab = 'managed';
+    state.activityLog = { type: 'all' };
+    state.areaUnit = 'sqm';
+    state.district = 'ALL';
+    state.query = ''; state.purpose = ''; state.sort = 'areaDesc';
+    state.areaMin = state.areaMax = state.landMin = state.landMax = '';
+    state.floorsMin = state.floorsMax = state.yearMin = state.yearMax = '';
+    state.proposalOnly = false; state.activityOnly = false;
+    state.managed.query = ''; state.managed.district = 'ALL'; state.managed.grade = ''; state.managed.workMode = '';
+    state.managed.ffOnly = false; state.managed.ffHidden = false;
+    state.managed.scope = defaultManagedScope(state.auth);
+    state.nrg.hidden = false;
+    setNrgFiltersSafe(null);
+    const p = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : null;
+    if (p) {
+      const sc = (p.search && typeof p.search === 'object') ? p.search : {};
+      const m = (p.managed && typeof p.managed === 'object') ? p.managed : {};
+      const n = (p.nrg && typeof p.nrg === 'object') ? p.nrg : {};
+      const str = (v) => (typeof v === 'string') ? v : '';
+      const num = (v) => { const t = (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : ''; return /^\d*(\.\d+)?$/.test(t) ? t : ''; };
+      const int = (v) => { const t = (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : ''; return /^\d*$/.test(t) ? t : ''; };
+      if (p.tab === 'search' || p.tab === 'activity' || p.tab === 'managed') state.tab = p.tab;
+      if (['all', 'call', 'meeting', 'proposal', 'note'].indexOf(p.activityType) >= 0) state.activityLog = { type: p.activityType };
+      state.areaUnit = (p.areaUnit === 'py') ? 'py' : 'sqm';
+      const dName = str(sc.district) || 'ALL';
+      state.district = (dName === 'ALL' || !state.index || getDistrictMeta(dName)) ? dName : 'ALL';
+      const purposes = (state.index && Array.isArray(state.index.districts))
+        ? state.index.districts.reduce((acc, d) => acc.concat(d.purposes || []), []) : [];
+      const pName = str(sc.purpose);
+      state.purpose = (!state.index || !pName || purposes.indexOf(pName) >= 0) ? pName : '';
+      state.query = str(sc.query);
+      const sortKeys = (Core.SORT_OPTIONS || []).map((o) => o.key);
+      state.sort = sortKeys.indexOf(sc.sort) >= 0 ? sc.sort : 'areaDesc';
+      state.areaMin = num(sc.areaMin); state.areaMax = num(sc.areaMax);
+      state.landMin = num(sc.landMin); state.landMax = num(sc.landMax);
+      state.floorsMin = int(sc.floorsMin); state.floorsMax = int(sc.floorsMax);
+      state.yearMin = int(sc.yearMin); state.yearMax = int(sc.yearMax);
+      state.proposalOnly = !!sc.proposalOnly; state.activityOnly = !!sc.activityOnly;
+      state.managed.query = str(m.query);
+      const md = str(m.district) || 'ALL';
+      state.managed.district = (md === 'ALL' || !state.index || getDistrictMeta(md)) ? md : 'ALL';
+      const gr = str(m.grade);
+      state.managed.grade = (Core.GRADES || []).indexOf(gr) >= 0 ? gr : '';
+      const wm = str(m.workMode);
+      state.managed.workMode = (Core.WORK_MODES || []).some((w) => w.key === wm) ? wm : '';
+      state.managed.scope = (m.scope === 'all' || m.scope === 'mine') ? m.scope : defaultManagedScope(state.auth);
+      state.managed.ffOnly = !!m.ffOnly && !state.managed.workMode;
+      state.managed.ffHidden = !!m.ffHidden;
+      state.nrg.hidden = !!n.hidden;
+      setNrgFiltersSafe((n.filters && typeof n.filters === 'object') ? n.filters : null);
+    }
+    state.page = 1;
+    state.resultsCache = null;
+    syncPrefDom();
+    syncNrgLayer();
   };
 
   // ── 필터 읽기 ───────────────────────────────────────────────────
@@ -1338,6 +1504,7 @@
   const onToggleNrg = () => {
     state.nrg.hidden = !state.nrg.hidden;
     try { localStorage.setItem('fastfive_nrg_hidden', state.nrg.hidden ? '1' : '0'); } catch (e) {}
+    saveUserPrefs();
     syncNrgLayer();
   };
 
@@ -2552,6 +2719,7 @@
     }
     const msel = $('m-mode');
     if (msel) msel.value = state.managed.workMode || '';
+    saveUserPrefs();
     if (fromActivity) renderAll(); else renderManaged();
   };
 
@@ -2563,6 +2731,7 @@
     state.managed.ffHidden = !state.managed.ffHidden;
     if (state.managed.ffHidden) state.managed.ffOnly = false; // FF지점을 숨기면 FF전용 보기는 해제
     try { localStorage.setItem('fastfive_ff_hidden', state.managed.ffHidden ? '1' : '0'); } catch (e) {}
+    saveUserPrefs();
     if (fromActivity) renderAll(); else renderManaged();
   };
 
@@ -2950,6 +3119,7 @@
       state.page = 1;
       state.resultsCache = null;
       applyDistrictPolicy();
+      saveUserPrefs();
       renderResults();
     }, 220);
   };
@@ -2960,6 +3130,7 @@
     state.page = 1;
     state.resultsCache = null;
     applyDistrictPolicy();
+    saveUserPrefs();
     renderResults();
   };
 
@@ -2979,6 +3150,7 @@
     state.page = 1;
     state.resultsCache = null;
     if (state.district !== 'ALL') ensureDistrict(state.district).catch(() => {});
+    saveUserPrefs();
     renderResults();
   };
 
@@ -3007,6 +3179,7 @@
     readFiltersFromInputs();
     state.page = 1;
     state.resultsCache = null;
+    saveUserPrefs();
     renderResults();
   };
 
@@ -3035,6 +3208,7 @@
         if (tab === 'search') cancelGeocodeScope('managed');
         else cancelGeocodeScope('search');
         if (tab === 'activity' && state.auth && !state.activitiesLoaded && !state.activitiesLoading) loadActivities();
+        saveUserPrefs();
         renderAll();
       }
       return;
@@ -3043,6 +3217,7 @@
       const scope = target.getAttribute('data-scope') === 'mine' ? 'mine' : 'all';
       if (state.managed.scope !== scope) {
         state.managed.scope = scope;
+        saveUserPrefs();
         renderManaged();
       }
       return;
@@ -3051,6 +3226,7 @@
       const type = target.getAttribute('data-type') || 'all';
       if (state.activityLog.type !== type) {
         state.activityLog.type = type;
+        saveUserPrefs();
         renderActivityLog();
       }
       return;
@@ -3268,6 +3444,7 @@
         readFiltersFromInputs();
         state.page = 1;
         state.resultsCache = null;
+        saveUserPrefs();
         renderResults();
       });
     }
@@ -3277,6 +3454,7 @@
         readFiltersFromInputs();
         state.page = 1;
         state.resultsCache = null;
+        saveUserPrefs();
         renderResults();
       });
     });
@@ -3291,6 +3469,7 @@
         state.page = 1;
         state.resultsCache = null;
         applyDistrictPolicy();
+        saveUserPrefs();
         renderResults();
       });
     });
@@ -3341,7 +3520,7 @@
     }
     // VC매물 필터
     const mq = $('m-query');
-    if (mq) mq.addEventListener('input', () => { state.managed.query = mq.value || ''; renderManaged(); });
+    if (mq) mq.addEventListener('input', () => { state.managed.query = mq.value || ''; saveUserPrefs(); renderManaged(); });
     ['m-district', 'm-grade', 'm-mode'].forEach((id) => {
       const elx = $(id);
       if (elx) elx.addEventListener('change', () => {
@@ -3349,6 +3528,7 @@
         state.managed.grade = ($('m-grade') && $('m-grade').value) || '';
         state.managed.workMode = ($('m-mode') && $('m-mode').value) || '';
         if (id === 'm-mode') state.managed.ffOnly = false;
+        saveUserPrefs();
         renderManaged();
       });
     });
@@ -3534,10 +3714,15 @@
     bindEvents();
     initAuth();
     if (MapMod && $('map-root')) {
-      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg }); } catch (e) { state.mapApi = null; }
+      try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg, onNrgFilter: saveUserPrefs }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
     await Promise.all([loadIndex(), loadFfBranches(), loadVirtualCovers()]);
+    // 로그인 상태가 남아 있으면 이 계정의 마지막 설정을 먼저 되돌린다 (URL 파라미터가 있으면 그 값이 우선)
+    if (state.auth) {
+      const saved = readUserPrefs(state.auth.email);
+      if (saved) applyUserPrefs(saved);
+    }
     if (state.index) {
       // URL 파라미터(?district=강남구&q=역삼동)로 바로 열기 지원
       try {

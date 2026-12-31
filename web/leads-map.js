@@ -9,6 +9,7 @@
  *   map.setFfToggle({ on })                    // FF지점 표시 on/off 스위치
  *   map.setDealToggle({ on })                  // 상업용건물 실거래 레이어 on/off 스위치 (null 이면 숨김)
  *   map.setDeals(deals, { visible, meta })     // 상업용건물 매매 실거래 — 줌별 묶음 평균 평당가 마커
+ *   map.getNrgFilters() / map.setNrgFilters(f) // 실거래 필터(기간·용도·연면적) 읽기·적용 (계정 설정 복원)
  *   map.setGeoStatus({ kind, text })           // 주소→좌표 변환 상태 표시
  *   map.focus(building)                        // 선택한 건물로 이동·강조
  *   map.fitToMarkers()                         // 현재 마커 전체가 보이도록 맞춤
@@ -21,7 +22,8 @@
  * · 관리 물건은 building.mapLabel(작업/설계/…), building.mapColor 로 라벨 마커를 그린다.
  * · 실거래 레이어: 지도 줌에 따라 거래를 격자로 묶어 평균 평당가(만원/평)와 건수를 마커로 그리고,
  *   줌인하면 잘게 나뉘고 NRG_INDIVIDUAL_ZOOM(18) 이상에서는 거래별 마커 + 클릭 시 상세 카드를 보여 준다.
- *   기간(시작/끝 월)·용도 필터 패널(data-map-nrg-filter)로 묶음 평균을 다시 계산한다(설정은 localStorage.fastfive_nrg_filter).
+ *   기간(시작/끝 월)·용도·연면적 필터 패널(data-map-nrg-filter)로 묶음 평균을 다시 계산한다(설정은 localStorage.fastfive_nrg_filter,
+ *   바뀌면 opts.onNrgFilter() 로 페이지에 알려 계정별 설정에도 저장한다).
  *   (집계는 leads-core.js aggregateNrgDeals — window.FastFiveLeads 가 먼저 로드되어야 한다)
  */
 (function (root) {
@@ -165,6 +167,12 @@
       }
     };
 
+    // 실거래 필터 변경 — 저장(localStorage) + 페이지(계정 설정) 콜백 알림
+    const commitNrgFilters = () => {
+      saveNrgFilters(state.nrg.filters);
+      if (typeof opts.onNrgFilter === 'function') { try { opts.onNrgFilter(); } catch (e) {} }
+    };
+
     container.innerHTML = '';
     if (!container.style.position || container.style.position === 'static') {
       try { if (root.getComputedStyle(container).position === 'static') container.style.position = 'relative'; } catch (e) {}
@@ -238,7 +246,7 @@
       const nrgFilterReset = ev.target && ev.target.closest ? ev.target.closest('[data-map-nrg-filter-reset]') : null;
       if (nrgFilterReset) {
         state.nrg.filters = { from: '', to: '', uses: [], size: '' };
-        saveNrgFilters(state.nrg.filters);
+        commitNrgFilters();
         state.nrg.info = null;
         syncNrgMarkers();
         renderOverlay();
@@ -250,7 +258,7 @@
         const cur = state.nrg.filters.uses || [];
         const on = cur.indexOf(u) >= 0;
         state.nrg.filters.uses = on ? cur.filter((x) => x !== u) : cur.concat([u]);
-        saveNrgFilters(state.nrg.filters);
+        commitNrgFilters();
         state.nrg.info = null;
         syncNrgMarkers();
         renderOverlay();
@@ -261,7 +269,7 @@
         const k = nrgSizeBtn.getAttribute('data-map-nrg-size') || '';
         const cur = (state.nrg.filters && state.nrg.filters.size) || '';
         state.nrg.filters.size = (cur === k) ? '' : k;
-        saveNrgFilters(state.nrg.filters);
+        commitNrgFilters();
         state.nrg.info = null;
         syncNrgMarkers();
         renderOverlay();
@@ -290,7 +298,7 @@
       if (f.from && f.to && f.from > f.to) {
         if (which === 'from') f.to = f.from; else f.from = f.to;
       }
-      saveNrgFilters(f);
+      commitNrgFilters();
       state.nrg.info = null;
       syncNrgMarkers();
       renderOverlay();
@@ -730,6 +738,32 @@
             key: c.key, lat: c.lat, lng: c.lng, count: c.count, avg: c.avg, min: c.min, max: c.max, precMin: c.precMin
           }))
         };
+      },
+      getNrgFilters() {
+        const f = state.nrg.filters || {};
+        return {
+          from: /^\d{6}$/.test(String(f.from || '')) ? String(f.from) : '',
+          to: /^\d{6}$/.test(String(f.to || '')) ? String(f.to) : '',
+          uses: Array.isArray(f.uses) ? f.uses.map(String).filter(Boolean) : [],
+          size: String(f.size || '')
+        };
+      },
+      // 계정 설정 복원용 — 실거래 필터를 바깥에서 지정한다
+      setNrgFilters(filters) {
+        const Core = root.FastFiveLeads;
+        const bands = (Core && Array.isArray(Core.NRG_SIZE_BANDS)) ? Core.NRG_SIZE_BANDS : [];
+        const o = (filters && typeof filters === 'object') ? filters : {};
+        const size = String(o.size || '');
+        state.nrg.filters = {
+          from: /^\d{6}$/.test(String(o.from || '')) ? String(o.from) : '',
+          to: /^\d{6}$/.test(String(o.to || '')) ? String(o.to) : '',
+          uses: Array.isArray(o.uses) ? o.uses.map(String).filter(Boolean) : [],
+          size: (size && bands.some((b) => b.key === size)) ? size : ''
+        };
+        saveNrgFilters(state.nrg.filters);
+        state.nrg.info = null;
+        syncNrgMarkers();
+        renderOverlay();
       },
       setGeoStatus(info) {
         state.geo = { kind: (info && info.kind) || 'ok', text: (info && info.text) || '' };
