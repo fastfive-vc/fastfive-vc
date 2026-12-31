@@ -1,0 +1,48 @@
+{
+  "note": "물건목록.json 은 Google Drive 쓰기 권한 제약(커넥터 403)으로 직접 수정할 수 없어, 화면에 합쳐 보여 줄 물건 기록을 여기에 둔다. 물건목록.json 에 같은 buildingKey/id 기록이 생기면 그쪽이 우선한다.",
+  "properties": [
+    {
+      "id": "prp_261231_nonhyeon66-3",
+      "buildingKey": "102413707",
+      "name": "논현동 66-3 신축 및 패스트파이브 입점 프로젝트",
+      "buildingName": "",
+      "address": "서울시 강남구 논현동 66-3",
+      "jibun": "서울특별시 강남구 논현동 66-3번지",
+      "district": "강남구",
+      "dong": "논현동",
+      "grade": "",
+      "workMode": "상담중",
+      "manager": "육재복",
+      "managerEmail": "jb.youk@fastfive.co.kr",
+      "note": "제안서(2026-12-31) 기반 등록 · [제안서] 서울시 강남구 논현동 66-3.pdf · 대지 283.4㎡ · 제3종일반주거지역 · 패스트파이브 입점형 신축 1안 · 지상7층/지하1층 연면적 1,045㎡",
+      "snapshot": {
+        "use": "제1종근린생활시설",
+        "totArea": 1024.09,
+        "platArea": 283.4,
+        "archArea": 159.48,
+        "floorsAbove": 6,
+        "floorsBelow": 1,
+        "approved": "1997-12-15",
+        "height": 21.2,
+        "households": 0
+      },
+      "proposalFile": {
+        "fileId": "1f6RYvnuRg5IVcX6Pyz9w4wsusEgY6cbD",
+        "fileName": "서울시_강남구_논현동_66-3_261231_v1.json",
+        "district": "강남구",
+        "addressLabel": "서울시 강남구 논현동 66-3"
+      },
+      "images": [],
+      "imageCategories": [
+        "조감도",
+        "평면도"
+      ],
+      "lat": 37.5189804,
+      "lng": 127.0293073,
+      "createdBy": "jb.youk@fastfive.co.kr",
+      "updatedBy": "jb.youk@fastfive.co.kr",
+      "createdAt": "2026-12-31T01:40:00.000Z",
+      "updatedAt": "2026-12-31T01:40:00.000Z"
+    }
+  ]
+}

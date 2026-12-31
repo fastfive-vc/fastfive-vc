@@ -710,5 +710,25 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   }
 }
 
+// 화면에만 합쳐 보여 줄 물건 기록(leads/extra-properties.json) — 물건목록.json 쓰기 권한 제약 대체
+{
+  const core = require('../web/leads-core.js');
+  const baseProps = [{ buildingKey: '111', name: '기존' }];
+  const merged = core.mergeManagedExtras(baseProps, { properties: [{ buildingKey: '102413707', name: '논현동 66-3' }] });
+  check('mergeManagedExtras: 없는 buildingKey 는 덧붙임(원본 배열 불변)',
+    merged.length === 2 && merged[1].buildingKey === '102413707' && baseProps.length === 1, merged.length);
+  const dedup = core.mergeManagedExtras([{ buildingKey: '102413707', name: 'Drive본' }], [{ buildingKey: '102413707', name: '화면본' }]);
+  check('mergeManagedExtras: 같은 buildingKey 는 Drive 기록 우선(중복 추가 없음)', dedup.length === 1 && dedup[0].name === 'Drive본', JSON.stringify(dedup));
+  check('mergeManagedExtras: 배열/빈 값/잘못된 항목 안전 처리',
+    core.mergeManagedExtras(null, null).length === 0 && core.mergeManagedExtras([], [{ name: '키없음' }]).length === 0 &&
+    core.mergeManagedExtras([], [{ buildingKey: '222' }, { buildingKey: '222' }]).length === 1);
+  const realExtra = JSON.parse(readFileSync(path.join(here, '..', 'web', 'leads', 'extra-properties.json'), 'utf8'));
+  const realList = Array.isArray(realExtra) ? realExtra : realExtra.properties;
+  const rec = (realList || []).find((p) => p && p.buildingKey === '102413707');
+  check('실데이터 extra-properties.json: 논현동 66-3 기록(담당 육재복·제안서 파일 연결·좌표)',
+    !!rec && rec.manager === '육재복' && rec.proposalFile && rec.proposalFile.fileName === '서울시_강남구_논현동_66-3_261231_v1.json' &&
+    rec.lat > 37 && rec.lng > 126, rec && rec.name);
+}
+
 console.log('\nchecks=' + total + ' fails=' + failed);
 process.exitCode = failed > 0 ? 1 : 0;

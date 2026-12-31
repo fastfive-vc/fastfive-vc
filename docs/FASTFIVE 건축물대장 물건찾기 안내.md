@@ -332,6 +332,7 @@ node tools/fetch-bldrgst.mjs --concurrency 5 --max-pages 0 --retries 8
   `files/{id}?alt=media` 로 Blob 을 받아 `URL.createObjectURL` 로 그린다(`fetchFileBlob`). 물건 삭제 시 이미지 파일은 지우지 않는다.
 - **가상 조감도**(2026-12-30): 표지사진이 없는 VC매물(제안서 자동 등록 6건)에 제안서의 건축규모(층수·면적·용도·대지면적)를 바탕으로 AI 생성한 실사형 조감도를 대표사진으로 붙인다. 이미지는 `물건관리/이미지/`에 `가상조감도_*.png` 로 업로드했고, `web/leads/virtual-covers.json`(buildingKey→fileId 매핑)을 `loadVirtualCovers` 가 읽어 `applyVirtualCovers` 로 화면 목록에만 합쳐 보여준다(물건목록.json 은 변경하지 않음 — 물건을 수정·저장하면 images 에 함께 저장됨).
 - 제안서 JSON 연결은 `proposalFile`(물건) 또는 최신 `proposal` 활동의 `proposalFile` 중 하나라도 있으면 카드 클릭 시 대시보드로 열린다.
+- **화면 합침 물건 목록**(2026-12-31): Google Drive 커넥터는 `물건목록.json` 덮어쓰기가 403(앱에 파일 쓰기 권한 없음)이라, 커넥터가 새로 만든 제안서 JSON과 함께 물건 기록을 `web/leads/extra-properties.json` 에 둔다. `loadExtraProperties` 가 읽고 `loadManagedProperties` 에서 `leads-core.mergeManagedExtras(properties, extras)` 로 **같은 buildingKey·id 가 없을 때만** 덧붙여 화면에 보여준다(Drive `물건목록.json` 에 같은 기록이 생기면 그쪽이 우선). 이 물건을 웹에서 수정해 저장하면 `saveManagedProperty` 가 Drive 파일에 올려 파일에 합쳐지고, 그 뒤부터는 합침에서 중복으로 빠진다. (논현동 66-3: buildingKey 102413707, 제안서 `서울시_강남구_논현동_66-3_261231_v1.json`)
 - 등급·작업모드 목록·색은 `web/leads-core.js` 의 `GRADES`/`WORK_MODES` 에서 바꿀 수 있다.
 
 ### 4.3 동시성·오류 처리

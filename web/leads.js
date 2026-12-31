@@ -140,6 +140,8 @@
     },
     // 가상 조감도(제안서 건축규모 기반 AI 생성) — 표지사진이 없는 VC매물에 기본 이미지로 붙인다 (leads/virtual-covers.json)
     virtualCovers: [],
+    // 화면에서만 합쳐 보여 줄 물건 기록 (leads/extra-properties.json) — 물건목록.json 쓰기 권한 제약 우회
+    extraProperties: [],
     // 상업용건물 매매 실거래 레이어 (leads/nrg-deals.json) — 지도 줌별 묶음 평균 평당가
     nrg: {
       deals: [], meta: null, loaded: false, loading: false, error: '',
@@ -671,6 +673,19 @@
     return Object.assign({}, p, { images: existing, imageCategories: cats });
   };
 
+  // 화면에서만 합쳐 보여 줄 물건 기록(물건목록.json 을 고칠 수 없을 때의 대체 편집본)
+  const loadExtraProperties = async () => {
+    try {
+      const res = await fetch(LEADS_BASE + '/extra-properties.json', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      const list = Array.isArray(json) ? json : (json && Array.isArray(json.properties) ? json.properties : []);
+      state.extraProperties = list.filter((p) => p && typeof p === 'object' && (p.buildingKey || p.id));
+    } catch (err) {
+      state.extraProperties = [];
+    }
+  };
+
   const loadManagedProperties = async () => {
     if (!state.auth || state.managed.loading) return;
     state.managed.loading = true;
@@ -679,8 +694,9 @@
     try {
       const res = await driveApi().readManagedProperties();
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : [];
+      const merged = Core.mergeManagedExtras(props, state.extraProperties);
       // 기존 물건의 담당자(이름)를 명단의 이메일과 매칭해 manager·managerEmail 을 함께 보정한다
-      state.managed.items = props.map((p) => applyVirtualCovers(Core.reconcileManagedManager(Object.assign({}, p))));
+      state.managed.items = merged.map((p) => applyVirtualCovers(Core.reconcileManagedManager(Object.assign({}, p))));
       state.managed.loaded = true;
       // 내 담당으로 지정된 물건이 하나도 없으면 전체 보기로 시작한다
       if (state.managed.scope === 'mine' && state.managed.items.length && !state.managed.items.some(isMyManaged)) {
@@ -3717,7 +3733,7 @@
       try { state.mapApi = MapMod.create($('map-root'), { onSelect: onMapSelect, onCategoryClick: onCategoryClick, onFfToggle: onToggleFf, onDealToggle: onToggleNrg, onNrgFilter: saveUserPrefs }); } catch (e) { state.mapApi = null; }
     }
     renderAll();
-    await Promise.all([loadIndex(), loadFfBranches(), loadVirtualCovers()]);
+    await Promise.all([loadIndex(), loadFfBranches(), loadVirtualCovers(), loadExtraProperties()]);
     // 로그인 상태가 남아 있으면 이 계정의 마지막 설정을 먼저 되돌린다 (URL 파라미터가 있으면 그 값이 우선)
     if (state.auth) {
       const saved = readUserPrefs(state.auth.email);

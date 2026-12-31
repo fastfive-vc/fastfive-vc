@@ -860,6 +860,23 @@
     return null;
   };
 
+  // 화면에서만 합쳐 보여 줄 물건(leads/extra-properties.json)을 물건목록.json 기록에 덧붙인다.
+  // 물건목록.json 은 Google Drive 쓰기 권한 제약으로 커넥터가 고칠 수 없어, 별도 파일에 둔 기록을
+  // 같은 buildingKey·id 가 없을 때만 뒤에 붙인다(Drive 물건목록.json 에 같은 기록이 생기면 그쪽이 우선).
+  const mergeManagedExtras = (properties, extras) => {
+    const base = Array.isArray(properties) ? properties.slice() : [];
+    const list = Array.isArray(extras) ? extras : (extras && Array.isArray(extras.properties) ? extras.properties : []);
+    list.forEach((extra) => {
+      if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return;
+      const key = toStr(extra.buildingKey).trim();
+      const id = toStr(extra.id).trim();
+      if (!key && !id) return;
+      const dup = base.some((p) => p && typeof p === 'object' && ((key && toStr(p.buildingKey).trim() === key) || (id && toStr(p.id).trim() === id)));
+      if (!dup) base.push(extra);
+    });
+    return base;
+  };
+
   // 저장된 제안서 파일 목록에서 같은 슬러그(같은 주소/프로젝트)의 최신 날짜·버전 파일만 하나씩 고른다
   const compareProposalVersion = (a, b) => {
     const da = toStr(a && a.date), db = toStr(b && b.date);
@@ -1173,6 +1190,7 @@
     mapProposalToManaged: mapProposalToManaged,
     proposalFileSlugKey: proposalFileSlugKey,
     managedDuplicateMatch: managedDuplicateMatch,
+    mergeManagedExtras: mergeManagedExtras,
     compareProposalVersion: compareProposalVersion,
     latestProposalProjects: latestProposalProjects,
     NRG_INDIVIDUAL_ZOOM: NRG_INDIVIDUAL_ZOOM,
