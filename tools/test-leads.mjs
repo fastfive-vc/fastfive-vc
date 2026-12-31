@@ -757,5 +757,43 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
     rec.lat > 37 && rec.lng > 126, rec && rec.name);
 }
 
+// 가상 조감도 프롬프트 — 제안서 건축규모(대표 검토안)를 실사형 4:3 프롬프트로 정리
+{
+  const core = require('../web/leads-core.js');
+  const sample = {
+    projectTitle: '논현동 66-3 신축 및 패스트파이브 입점 프로젝트',
+    address: '서울시 강남구 논현동 66-3',
+    zoning: ['제3종일반주거지역'],
+    landAreaSqm: 283.4,
+    alts: [
+      { enabled: true, title: '패스트파이브 입점형 신축안', buildingAreaSqm: 141, floors: [
+        { name: '지하 1층', isAboveGround: false, areaSqm: 140, usage: '근린생활시설' },
+        { name: '1층', isAboveGround: true, areaSqm: 61, usage: '근린생활시설(상가)' },
+        { name: '2층', isAboveGround: true, areaSqm: 141, usage: '근린생활시설' },
+        { name: '7층', isAboveGround: true, areaSqm: 92, usage: '근린생활시설' }
+      ] },
+      { enabled: false, title: '빈 대안', buildingAreaSqm: 999, floors: [] }
+    ]
+  };
+  const out = core.virtualCoverPrompt(sample, { name: '논현동 66-3', address: '서울시 강남구 논현동 66-3' });
+  check('virtualCoverPrompt: 제목·주소·대지·건축면적·연면적·규모·용도지역·주용도 반영',
+    out.title === '논현동 66-3 신축 및 패스트파이브 입점 프로젝트' && out.address === '서울시 강남구 논현동 66-3' &&
+    /대지면적 283\.4㎡ \(85\.7평\)/.test(out.prompt) && /건축면적 141\.0㎡/.test(out.prompt) &&
+    /연면적 434㎡/.test(out.prompt) && /규모: 지상 3층 \/ 지하 1층/.test(out.prompt) &&
+    /용도지역: 제3종일반주거지역/.test(out.prompt) && /주용도: 근린생활시설/.test(out.prompt),
+    out.prompt.slice(0, 260));
+  check('virtualCoverPrompt: 층별 구성은 지상층만(괄호 용도 제거)·비활성 검토안 제외',
+    /층별 구성: 1층 근린생활시설 61㎡, 2층 근린생활시설 141㎡, 7층 근린생활시설 92㎡/.test(out.prompt) &&
+    !/999|빈 대안/.test(out.prompt) && /검토안: 패스트파이브 입점형 신축안/.test(out.prompt),
+    out.prompt.slice(0, 420));
+  check('virtualCoverPrompt: 실사형 4:3·가상 조감도 고지·워터마크 금지 문구',
+    /실사형/.test(out.prompt) && /4:3/.test(out.prompt) && /가상 조감도/.test(out.prompt) && /워터마크 없이/.test(out.prompt));
+  check('virtualCoverPrompt: summary 반환(층수·연면적·용도지역)',
+    out.summary && out.summary.floorsAbove === 3 && out.summary.floorsBelow === 1 && out.summary.totArea === 434 && out.summary.landArea === 283.4 && out.summary.zoning.join(',') === '제3종일반주거지역', JSON.stringify(out.summary));
+  const empty = core.virtualCoverPrompt(null, { name: '이름만 있는 물건', address: '서울시 중구 1' });
+  check('virtualCoverPrompt: 제안서 빈 값도 안전(이름·주소로 프롬프트 생성)',
+    /이름만 있는 물건/.test(empty.prompt) && /위치: 서울시 중구 1/.test(empty.prompt) && empty.summary.totArea === 0 && /가상 조감도/.test(empty.prompt), empty.prompt.slice(0, 160));
+}
+
 console.log('\nchecks=' + total + ' fails=' + failed);
 process.exitCode = failed > 0 ? 1 : 0;

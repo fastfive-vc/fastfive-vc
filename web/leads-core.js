@@ -780,15 +780,21 @@
     const enabled = alts.filter((a) => a.enabled !== false);
     const primary = enabled[0] || alts[0] || null;
     const floors = (primary && Array.isArray(primary.floors)) ? primary.floors.filter((f) => f && typeof f === 'object') : [];
-    let above = 0, below = 0, totArea = 0;
+    let totArea = 0;
+    const aboveSet = new Set(), belowSet = new Set();
     const usages = [];
-    floors.forEach((f) => {
+    floors.forEach((f, idx) => {
       totArea += toNum(f.areaSqm);
-      if (f.isAboveGround === true) above++;
-      else if (f.isAboveGround === false) below++;
+      // 같은 층에 기전기실·주차장처럼 행이 나뉜 경우(예: '지하 1층', '지하 1층 기전기실')는 한 층으로 센다
+      const floorName = toStr(f.name).replace(/\s+/g, ' ').trim();
+      const fm = floorName.match(/^(지하\s*\d+층|\d+층)/);
+      const floorKey = fm ? fm[1].replace(/\s+/g, '') : (floorName || ('#' + idx));
+      if (f.isAboveGround === true) aboveSet.add(floorKey);
+      else if (f.isAboveGround === false) belowSet.add(floorKey);
       const u = toStr(f.usage).replace(/\([^()]*\)/g, '').trim();
       if (u && f.isAboveGround !== false) usages.push(u);
     });
+    const above = aboveSet.size, below = belowSet.size;
     let use = '';
     if (usages.length) {
       const counts = {};
@@ -879,6 +885,57 @@
       record.updatedBy = toStr(m.userEmail).trim();
     }
     return { record: record, summary: summary, slug: slug, addressLabel: address };
+  };
+
+  // 가상 조감도 생성 프롬프트 — 연결된 제안서(건축규모검토 JSON)의 대표 검토안 규모를 사람이 읽는 문장으로 정리한다.
+  const virtualCoverMassingLine = (data) => {
+    const alts = (data && Array.isArray(data.alts)) ? data.alts.filter((a) => a && typeof a === 'object') : [];
+    const enabled = alts.filter((a) => a.enabled !== false);
+    const primary = enabled[0] || alts[0] || null;
+    const floors = (primary && Array.isArray(primary.floors)) ? primary.floors.filter((f) => f && typeof f === 'object') : [];
+    const above = [];
+    floors.forEach((f) => {
+      if (f.isAboveGround === false) return;
+      const name = toStr(f.name).replace(/\s+/g, ' ').trim();
+      const use = toStr(f.usage).replace(/\([^()]*\)/g, '').replace(/\s+/g, ' ').trim();
+      const area = toNum(f.areaSqm);
+      const part = [name || '지상층', use, area > 0 ? formatNumber(area, 0) + '㎡' : ''].filter(Boolean).join(' ');
+      if (part) above.push(part);
+    });
+    return above.join(', ');
+  };
+
+  // 제안서 건축규모 → 실사형 가상 조감도 프롬프트(4:3). meta: { name, address }
+  const virtualCoverPrompt = (proposal, meta) => {
+    const p = (proposal && typeof proposal === 'object' && !Array.isArray(proposal)) ? proposal : {};
+    const m = meta || {};
+    const address = toStr(p.address).trim() || toStr(m.address).trim();
+    const title = toStr(p.projectTitle).trim() || toStr(m.name).trim() || address || '신축 건물';
+    const summary = proposalFloorSummary(p);
+    const landArea = round(toNum(p.landAreaSqm), 2);
+    summary.landArea = landArea;
+    const zoning = Array.isArray(p.zoning)
+      ? p.zoning.map((z) => toStr(z).trim()).filter(Boolean)
+      : (toStr(p.zoning).trim() ? [toStr(p.zoning).trim()] : []);
+    const massing = virtualCoverMassingLine(p);
+    const parts = [];
+    if (address) parts.push('위치: ' + address);
+    if (landArea > 0) parts.push('대지면적 ' + formatNumber(landArea, 1) + '㎡ (' + formatNumber(sqmToPyung(landArea), 1) + '평)');
+    if (summary.archArea > 0) parts.push('건축면적 ' + formatNumber(summary.archArea, 1) + '㎡');
+    if (summary.totArea > 0) parts.push('연면적 ' + formatNumber(summary.totArea, 0) + '㎡');
+    if (summary.floorsAbove || summary.floorsBelow) parts.push('규모: 지상 ' + summary.floorsAbove + '층' + (summary.floorsBelow ? ' / 지하 ' + summary.floorsBelow + '층' : ''));
+    if (zoning.length) parts.push('용도지역: ' + zoning.join(', '));
+    if (summary.use) parts.push('주용도: ' + summary.use);
+    if (massing) parts.push('층별 구성: ' + massing);
+    if (toStr(summary.primaryTitle).trim()) parts.push('검토안: ' + toStr(summary.primaryTitle).trim());
+    const prompt = [
+      '실사형 건축 외관 조감도(사진처럼 사실적인 렌더링), 가로 4:3 비율, 맑은 낮 자연광.',
+      '서울 도심 도로변에 새로 지을 "' + title + '" 건물. ' + parts.join(' / ') + '.',
+      '현대적인 도시형 상업·업무용 신축 건물: 유리 커튼월과 알루미늄·콘크리트 마감, 저층부는 개방감 있는 상가·로비, 상층부는 사무실 창이 반복되는 깔끔한 파사드.',
+      '시점은 사람 눈높이보다 약간 높은 3/4 사선 부감으로 건물 전경이 중앙에 오게 하고, 주변 도로·보도·가로수·인접 건물이 어우러진 현실적인 도시 맥락.',
+      '실제 설계 도면이 아닌 제안서 건축규모를 바탕으로 상상한 가상 조감도 — 건물 간판·글자·로고·워터마크 없이 고해상도 사진 질감.'
+    ].join('\n');
+    return { title: title, address: address, summary: Object.assign({}, summary, { zoning: zoning }), lines: parts, prompt: prompt };
   };
 
   // 제안서 파일명의 슬러그 비교 키 ('..._261224_v1.1.json' → 주소 비교 키)
@@ -1245,6 +1302,7 @@
     proposalBuildingKey: proposalBuildingKey,
     proposalFloorSummary: proposalFloorSummary,
     mapProposalToManaged: mapProposalToManaged,
+    virtualCoverPrompt: virtualCoverPrompt,
     proposalFileSlugKey: proposalFileSlugKey,
     managedDuplicateMatch: managedDuplicateMatch,
     mergeManagedExtras: mergeManagedExtras,

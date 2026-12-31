@@ -725,6 +725,16 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   check('searchSavedProjects: _백업 폴더 파일은 검색 대상 제외', byBackup.count === 0, String(byBackup.count));
   const byTemp = await api.searchSavedProjects('임시');
   check('searchSavedProjects: 구 폴더 아닌 폴더는 검색 대상 제외', byTemp.count === 0, String(byTemp.count));
+  mock.resetCalls();
+  const byGangnamGu = await api.searchSavedProjects('강남구');
+  check('searchSavedProjects 구 이름+구(강남구) → 구 폴더만 조회(districtHint·scanned 1)',
+    byGangnamGu.count === 1 && byGangnamGu.districtHint === '강남구' && byGangnamGu.scanned === 1 &&
+    byGangnamGu.items[0].fileId === n2 && mock.calls.filter((c) => c.method === 'GET' && c.path === '/drive/v3/files').length <= 2,
+    JSON.stringify({ count: byGangnamGu.count, hint: byGangnamGu.districtHint, scanned: byGangnamGu.scanned, calls: mock.calls.length }));
+  mock.resetCalls();
+  const byNoGu = await api.searchSavedProjects('강남');
+  check('searchSavedProjects 구 이름이 아닌 강남(구 없음) 은 전체 폴더 검색(districtHint 없음)',
+    byNoGu.count === 1 && byNoGu.districtHint === '' && byNoGu.items[0].fileId === n2, JSON.stringify({ hint: byNoGu.districtHint, scanned: byNoGu.scanned }));
   const byNone = await api.searchSavedProjects('없는검색어');
   check('searchSavedProjects: 일치 없음 → items [] count 0', byNone.ok === true && byNone.count === 0 && byNone.items.length === 0);
   mock.resetCalls();
@@ -941,6 +951,26 @@ check('filterSavedProjects 여러 낱말 모두 일치',
   const blob = await api.fetchFileBlob(up.fileId);
   const buf = Buffer.from(await blob.arrayBuffer());
   check('이미지 본문 조회(바이트 일치)', buf.equals(png), buf.length + ' bytes');
+
+  // 가상 조감도 생성 요청 기록 — 물건관리/가상조감도요청 폴더에 새 JSON 파일
+  mock.resetCalls();
+  const vreq = await api.saveVirtualCoverRequest({
+    buildingKey: 'proposal:서울시_강남구_논현동_66-3', name: '논현동 66-3 신축', address: '서울시 강남구 논현동 66-3',
+    district: '강남구', proposalFile: { fileId: 'pf1', fileName: '서울시_강남구_논현동_66-3_261231_v1.json' },
+    summary: { floorsAbove: 7, floorsBelow: 1, totArea: 1045 }, prompt: '실사형 가상 조감도 프롬프트 4:3', requestedBy: 'kim@fastfive.co.kr'
+  });
+  const reqFolder = Array.from(mock.folders.values()).find((f) => f.name === '가상조감도요청');
+  const reqFile = vreq.fileId ? mock.files.get(vreq.fileId) : null;
+  const reqBody = reqFile ? JSON.parse(reqFile.content) : {};
+  check('가상 조감도 요청 저장: 물건관리/가상조감도요청 폴더·파일명·내용',
+    vreq.ok === true && vreq.folderName === '물건관리/가상조감도요청' && !!reqFolder && !!reqFile &&
+    reqFile.parents[0] === reqFolder.id && /^가상조감도요청_서울시_강남구_논현동_66-3_\d{6}_\d{4}\.json$/.test(vreq.fileName || '') &&
+    reqBody.status === 'pending' && reqBody.buildingKey === 'proposal:서울시_강남구_논현동_66-3' && reqBody.prompt === '실사형 가상 조감도 프롬프트 4:3' &&
+    reqBody.summary && reqBody.summary.totArea === 1045 && reqBody.requestedBy === 'kim@fastfive.co.kr' && !!reqBody.requestedAt,
+    JSON.stringify({ ok: vreq.ok, folder: vreq.folderName, name: vreq.fileName, status: reqBody.status }));
+  let vreqErr = null;
+  try { await api.saveVirtualCoverRequest({ buildingKey: 'x', prompt: '   ' }); } catch (e) { vreqErr = e; }
+  check('가상 조감도 요청: 프롬프트 없으면 오류', !!vreqErr && /프롬프트/.test(vreqErr.message || ''), vreqErr && vreqErr.message);
 
   const d1 = await api.deleteManagedProperty(id1);
   check('물건 삭제', d1.count === 1 && d1.data.properties.every((p) => p.id !== id1) && d1.data.properties[0].name === '역삼2호점', d1.count);

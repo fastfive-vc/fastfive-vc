@@ -53,6 +53,7 @@
     MANAGED_FOLDER_NAME: '물건관리',
     MANAGED_FILE_NAME: '물건목록.json',
     MANAGED_IMAGE_FOLDER_NAME: '이미지',
+    VIRTUAL_COVER_REQUEST_FOLDER_NAME: '가상조감도요청',
     MANAGED_MAX_ATTEMPTS: 4
   };
 
@@ -120,6 +121,19 @@
       return hit ? hit.value : '';
     };
     return get('year') + get('month') + get('day');
+  };
+
+  // 시각(HHmm) — Asia/Seoul 기준 (요청 파일 이름에 같은 분 중복을 피하려고)
+  const timeStamp = (date) => {
+    const d = date instanceof Date ? date : new Date(date === undefined ? Date.now() : date);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: CFG.DATE_TZ, hour: '2-digit', minute: '2-digit', hour12: false
+    }).formatToParts(d);
+    const get = (type) => {
+      const hit = parts.find((p) => p.type === type);
+      return hit ? hit.value : '';
+    };
+    return get('hour') + get('minute');
   };
 
   const versionFileName = (slug, date, major, minor) => (
@@ -607,13 +621,34 @@
       };
     };
 
+    // 검색어에 구 이름('강남구' 등)이 들어 있으면 그 구 폴더만 조회해 훨씬 적은 요청으로 찾는다.
+    const districtHintOfQuery = (q) => {
+      const s = String(q || '');
+      for (let i = 0; i < SEOUL_GU.length; i++) {
+        if (s.indexOf(SEOUL_GU[i]) >= 0) return SEOUL_GU[i];
+      }
+      return '';
+    };
+
     // 전체 구 폴더의 저장 파일에서 검색어로 거르기 (파일명·주소·구 폴더명)
-    const searchSavedProjects = async (query) => {
+    // districtHint: 페이지가 검색어의 동 이름으로 알아낸 구(법정동→구 표) — 있으면 그 구 폴더만 조회한다.
+    const searchSavedProjects = async (query, districtHint) => {
       const q = String(query || '').trim();
       if (!q) return { ok: true, action: 'search', query: '', items: [], count: 0 };
+      const provided = String(districtHint || '').trim();
+      const hint = districtHintOfQuery(q) || (SEOUL_GU.indexOf(provided) >= 0 ? provided : '');
+      if (hint) {
+        const folder = await findChildFolder(rootFolderId, hint);
+        if (folder) {
+          const list = await listVersionFiles(folder.id);
+          const items = sortSavedItemsByName(list.map((e) => savedItemFrom(e, folder, hint)));
+          const matched = filterSavedProjects(items, q);
+          return { ok: true, action: 'search', query: q, districtHint: hint, items: matched, count: matched.length, scanned: items.length };
+        }
+      }
       const listed = await listSavedProjects();
       const items = filterSavedProjects(listed.items, q);
-      return { ok: true, action: 'search', query: q, items: items, count: items.length };
+      return { ok: true, action: 'search', query: q, districtHint: '', items: items, count: items.length, scanned: listed.items.length };
     };
 
     const readFileText = async (fileId) => {
@@ -1112,6 +1147,42 @@
       throw lastErr || new Error('물건 정보를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.');
     };
 
+    // '물건관리/가상조감도요청' 폴더(없으면 생성) — 웹 [가상 조감도 만들기] 버튼이 기록하는 요청 파일을 둔다.
+    const ensureVirtualCoverRequestFolder = async () => {
+      const managed = await ensureChildFolder(rootFolderId, CFG.MANAGED_FOLDER_NAME, true);
+      return await ensureChildFolder(managed.id, CFG.VIRTUAL_COVER_REQUEST_FOLDER_NAME, true);
+    };
+
+    // 가상 조감도 생성 요청 JSON 저장 — 프롬프트·제안서 요약·물건 정보를 Drive 요청 폴더에 새 파일로 남긴다.
+    const saveVirtualCoverRequest = async (payload) => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload : {};
+      const prompt = String(p.prompt || '').trim();
+      if (!prompt) throw new Error('가상 조감도 프롬프트가 없습니다.');
+      const folder = await ensureVirtualCoverRequestFolder();
+      const slug = sanitizeSlug(p.address || p.name || p.buildingKey || '물건');
+      const d = now();
+      const fileName = '가상조감도요청_' + slug + '_' + dateStamp(d) + '_' + timeStamp(d) + '.json';
+      const body = {
+        version: 1, status: 'pending',
+        buildingKey: String(p.buildingKey || ''),
+        name: String(p.name || ''),
+        address: String(p.address || ''),
+        district: String(p.district || ''),
+        proposalFile: p.proposalFile || null,
+        summary: p.summary || null,
+        prompt: prompt,
+        requestedBy: String(p.requestedBy || ''),
+        requestedAt: d.toISOString(),
+        note: 'FASTFIVE 물건관리의 [가상 조감도 만들기] 버튼으로 기록된 생성 요청. 담당 에이전트가 이 파일을 읽어 실사형 4:3 가상 조감도를 만들어 물건관리/이미지 폴더에 올리고 web/leads/virtual-covers.json 에 buildingKey→fileId 를 등록한다.'
+      };
+      const file = await createJsonFile(folder.id, fileName, JSON.stringify(body, null, 2), 'FASTFIVE 가상 조감도 생성 요청');
+      return {
+        ok: true, action: 'virtual-cover-request',
+        folderId: folder.id, folderName: CFG.MANAGED_FOLDER_NAME + '/' + CFG.VIRTUAL_COVER_REQUEST_FOLDER_NAME,
+        fileName: file.name || fileName, fileId: file.id, fileUrl: driveFileUrl(file.id)
+      };
+    };
+
     // '물건관리/이미지' 폴더(없으면 생성)
     const ensureManagedImageFolder = async () => {
       const managed = await ensureChildFolder(rootFolderId, CFG.MANAGED_FOLDER_NAME, true);
@@ -1158,7 +1229,7 @@
       loadSavedProject, load, save,
       ensureActivityFile, readActivities, addActivity,
       ensureManagedFile, readManagedProperties, saveManagedProperty, saveManagedProperties, deleteManagedProperty,
-      uploadManagedImage, fetchFileBlob
+      uploadManagedImage, fetchFileBlob, saveVirtualCoverRequest
     };
   };
 

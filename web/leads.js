@@ -117,7 +117,7 @@
     loggingIn: false,
     tokenClient: null,
     picker: { open: false, items: null, loading: false, error: '', query: '', target: 'activity' },
-    proposalImport: { open: false, loading: false, busy: false, error: '', message: '', items: [] },
+    proposalImport: { open: false, loading: false, busy: false, mode: 'idle', query: '', loadingLabel: '', progress: { done: 0, total: 0 }, error: '', message: '', items: [] },
     mapApi: null,
     renderTimer: null,
     lastRenderAt: 0,
@@ -661,7 +661,7 @@
   // 물건목록.json 을 건드리지 않고 화면에서만 합쳐 보여 준다 — 물건을 수정·저장하면 images 에 함께 저장된다.
   const loadVirtualCovers = async () => {
     try {
-      const res = await fetch(LEADS_BASE + '/virtual-covers.json', { cache: 'force-cache' });
+      const res = await fetch(LEADS_BASE + '/virtual-covers.json', { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       state.virtualCovers = Array.isArray(json) ? json.filter((c) => c && c.buildingKey && c.fileId) : [];
@@ -685,6 +685,14 @@
     return Object.assign({}, p, { images: existing, imageCategories: cats });
   };
 
+  // Drive 물건목록(또는 저장 응답)을 화면 목록으로 만들 때 항상 거치는 정규화:
+  // 추가 물건(extra-properties.json) 합침 → 담당자 보정 → 가상 조감도 매핑 적용.
+  // 저장·일괄등록·삭제 응답은 가상 조감도·추가 물건이 빠진 원본 properties 이므로 반드시 이 함수를 거친다.
+  const decorateManagedList = (props) => {
+    const merged = Core.mergeManagedExtras(props, state.extraProperties);
+    return merged.map((p) => applyVirtualCovers(Core.reconcileManagedManager(Object.assign({}, p))));
+  };
+
   // 화면에서만 합쳐 보여 줄 물건 기록(물건목록.json 을 고칠 수 없을 때의 대체 편집본)
   const loadExtraProperties = async () => {
     try {
@@ -706,9 +714,8 @@
     try {
       const res = await driveApi().readManagedProperties();
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : [];
-      const merged = Core.mergeManagedExtras(props, state.extraProperties);
-      // 기존 물건의 담당자(이름)를 명단의 이메일과 매칭해 manager·managerEmail 을 함께 보정한다
-      state.managed.items = merged.map((p) => applyVirtualCovers(Core.reconcileManagedManager(Object.assign({}, p))));
+      // 기존 물건의 담당자(이름) 보정·추가 물건 합침·가상 조감도 매핑을 모두 적용해 화면 목록을 만든다
+      state.managed.items = decorateManagedList(props);
       state.managed.loaded = true;
       // 내 담당으로 지정된 물건이 하나도 없으면 전체 보기로 시작한다
       if (state.managed.scope === 'mine' && state.managed.items.length && !state.managed.items.some(isMyManaged)) {
@@ -2502,38 +2509,75 @@
   };
 
   // ── 드라이브 제안서(건축규모검토 JSON) → VC매물 자동 등록 ─────────
+  const emptyProposalImport = () => ({
+    open: false, loading: false, busy: false, mode: 'idle', query: '', loadingLabel: '',
+    progress: { done: 0, total: 0 }, error: '', message: '', items: []
+  });
   const closeProposalImport = () => {
-    state.proposalImport = { open: false, loading: false, busy: false, error: '', message: '', items: [] };
+    state.proposalImport = emptyProposalImport();
     const modal = $('import-modal');
     if (modal) modal.classList.add('hidden');
     if (!state.detail.building && !state.manageForm && !state.picker.open) document.body.classList.remove('modal-open');
   };
   const openProposalImport = () => {
     if (!state.auth) { toast('드라이브 제안서를 불러오려면 Google 로그인이 필요합니다.'); return; }
-    state.proposalImport = { open: true, loading: true, busy: false, error: '', message: '', items: [] };
+    state.proposalImport = Object.assign(emptyProposalImport(), { open: true });
     renderProposalImport();
-    loadProposalImport();
+    // 모달을 열기만 하면 전체 목록을 자동으로 읽지 않는다 — 검색어로 찾거나 [전체 불러오기]를 누를 때만 조회한다.
+    setTimeout(() => { const inp = $('import-query'); if (inp && typeof inp.focus === 'function') { try { inp.focus(); } catch (e) {} } }, 30);
   };
   const proposalRowVersionKey = (row) => {
     const d = Number(String((row && row.dateLabel) || '').replace(/[^0-9]/g, '')) || 0;
     return d * 100000 + (Number(row && row.major) || 0) * 100 + (Number(row && row.minor) || 0);
   };
-  const loadProposalImport = async () => {
+  const updateImportProgress = () => {
     const pi = state.proposalImport;
-    if (!pi || !pi.open) return;
-    pi.loading = true; pi.busy = false; pi.error = ''; pi.message = ''; pi.items = [];
+    if (!pi) return;
+    const p = pi.progress || { done: 0, total: 0 };
+    const txt = document.querySelector('[data-testid="import-progress-text"]');
+    if (txt) txt.textContent = p.total ? (p.done + ' / ' + p.total) : '목록을 확인하는 중…';
+    const bar = document.querySelector('[data-testid="import-progress-bar"]');
+    if (bar) bar.style.width = (p.total ? Math.round((p.done / p.total) * 100) : 5) + '%';
+  };
+  // mode: 'search' 검색어로 찾은 제안서만 읽기 | 'all' 전체 목록 불러오기(진행률 표시)
+  const loadProposalImport = async (opts) => {
+    const pi = state.proposalImport;
+    if (!pi || !pi.open || pi.loading || pi.busy) return;
+    const mode = (opts && opts.mode === 'all') ? 'all' : 'search';
+    const query = mode === 'search' ? String((opts && opts.query !== undefined ? opts.query : (pi.query || '')) || '').trim() : '';
+    pi.error = ''; pi.message = ''; pi.items = [];
+    if (mode === 'search' && !query) {
+      pi.mode = 'idle';
+      pi.query = '';
+      pi.error = '검색어(주소·구·파일명 등)를 입력해 주세요.';
+      renderProposalImport();
+      return;
+    }
+    pi.mode = mode;
+    pi.query = query;
+    pi.loading = true;
+    pi.progress = { done: 0, total: 0 };
+    pi.loadingLabel = mode === 'all' ? '드라이브의 전체 제안서 목록을 확인하는 중…' : '검색 중…';
     renderProposalImport();
     try {
       const api = driveApi();
       if (!state.managed.loaded && !state.managed.loading) await loadManagedProperties();
-      const res = await api.listSavedProjects();
-      const latest = Core.latestProposalProjects((res && res.items) || []);
+      let districtHint = '';
+      if (mode === 'search' && state.index && Array.isArray(state.index.districts) && typeof Core.detectDistrictFromQuery === 'function') {
+        try { districtHint = Core.detectDistrictFromQuery(query, state.index.districts) || ''; } catch (e) { districtHint = ''; }
+      }
+      const res = (mode === 'all') ? await api.listSavedProjects() : await api.searchSavedProjects(query, districtHint);
+      const all = (res && Array.isArray(res.items)) ? res.items : [];
+      const latest = Core.latestProposalProjects(all);
+      pi.progress = { done: 0, total: latest.length };
       if (!latest.length) {
         pi.items = [];
         pi.loading = false;
         renderProposalImport();
         return;
       }
+      pi.loadingLabel = (mode === 'all' ? '전체 제안서 ' : '검색 결과 ') + latest.length + '개를 읽는 중…';
+      renderProposalImport();
       const loaded = await api.mapLimit(latest, 4, async (it) => {
         const base = {
           fileId: it.fileId || it.id || '',
@@ -2572,6 +2616,8 @@
         } catch (err) {
           row.error = errorText(err);
         }
+        pi.progress.done = (pi.progress.done || 0) + 1;
+        updateImportProgress();
         return row;
       });
       // 같은 주소의 제안서가 서로 다른 슬러그로 중복돼 있으면 최신 날짜·버전만 남긴다
@@ -2623,19 +2669,34 @@
     const dupCount = items.filter((x) => x && x.duplicate && !x.error && x.record).length;
     const errCount = items.filter((x) => x && x.error).length;
     const selectedCount = items.filter((x) => x && x.checked && !x.duplicate && !x.error && x.record).length;
+    const busy = pi.loading || pi.busy;
+    const disabled = busy ? ' disabled' : '';
     let body = '';
     let summaryText = '';
     if (pi.loading) {
-      body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-loading">드라이브의 제안서 JSON을 불러오는 중…</div>';
-      summaryText = '불러오는 중…';
+      const p = pi.progress || { done: 0, total: 0 };
+      const pct = p.total ? Math.round((p.done / p.total) * 100) : 5;
+      summaryText = (pi.loadingLabel || '불러오는 중…') + (p.total ? ' (' + p.done + '/' + p.total + ')' : '');
+      body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-loading">' + esc(pi.loadingLabel || '불러오는 중…') +
+        '<div class="mt-2 text-[11px] text-slate-500 tabular-nums" data-testid="import-progress-text">' + (p.total ? (p.done + ' / ' + p.total) : '목록을 확인하는 중…') + '</div>' +
+        '<div class="mx-auto mt-2 h-1.5 w-56 max-w-full rounded-full bg-slate-200 overflow-hidden"><div data-testid="import-progress-bar" class="h-full bg-fastfive-main" style="width:' + pct + '%"></div></div></div>';
     } else if (pi.error) {
       body = '<div class="py-10 text-center"><div class="text-[12px] font-bold text-rose-600" data-testid="import-error">' + esc(pi.error) + '</div>' +
-        '<button type="button" data-action="reload-import" class="mt-3 px-3 py-2 bg-slate-100 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-200">다시 불러오기</button></div>';
+        '<button type="button" data-action="retry-import" class="mt-3 px-3 py-2 bg-slate-100 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-200">다시 시도</button></div>';
+    } else if (pi.mode === 'idle') {
+      summaryText = '아직 불러오지 않음';
+      body = '<div class="py-12 text-center text-[12px] text-slate-400 leading-relaxed" data-testid="import-idle">검색어(주소·구·파일명 등)로 제안서를 찾아 불러오세요.<br/>드라이브의 모든 제안서를 한 번에 보려면 [전체 불러오기]를 누르세요. (제안서가 많으면 시간이 걸립니다)</div>';
     } else if (!items.length) {
-      body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-empty">드라이브에 저장된 제안서 JSON이 없습니다. 먼저 대시보드에서 [드라이브에 저장]을 눌러 주세요.</div>';
-      summaryText = '제안서 0개';
+      if (pi.mode === 'search') {
+        summaryText = '검색 결과 0개';
+        body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-empty">‘' + esc(pi.query) + '’에 해당하는 제안서가 없습니다. 다른 검색어로 찾아보시거나 [전체 불러오기]를 눌러 주세요.</div>';
+      } else {
+        summaryText = '제안서 0개';
+        body = '<div class="py-12 text-center text-[12px] text-slate-400" data-testid="import-empty">드라이브에 저장된 제안서 JSON이 없습니다. 먼저 대시보드에서 [드라이브에 저장]을 눌러 주세요.</div>';
+      }
     } else {
-      summaryText = '제안서 프로젝트 ' + items.length + '개(최신 버전 기준) · 새로 등록 ' + newCount + '개' +
+      const scopeText = (pi.mode === 'search' && pi.query) ? ('‘' + pi.query + '’ 검색 결과 ') : '전체 ';
+      summaryText = scopeText + '제안서 프로젝트 ' + items.length + '개(최신 버전 기준) · 새로 등록 ' + newCount + '개' +
         (dupCount ? ' · 이미 등록 ' + dupCount + '개' : '') + (errCount ? ' · 읽기 오류 ' + errCount + '개' : '');
       body = items.map((row, i) => {
         if (!row) return '';
@@ -2664,20 +2725,24 @@
       '<div class="px-5 py-3.5 border-b border-slate-100 flex items-start justify-between gap-2">' +
         '<div class="min-w-0">' +
           '<div class="text-[15px] font-extrabold text-slate-900" data-testid="import-title-label">드라이브 제안서에서 VC매물 자동 등록</div>' +
-          '<div class="text-[11px] text-slate-500 mt-0.5 leading-relaxed">대시보드가 Google 드라이브에 저장한 건축규모검토 제안서 JSON(같은 주소는 최신 버전)을 읽어 VC매물로 등록합니다. 이미 등록된 물건(같은 buildingKey·주소·제안서)은 건너뜁니다.</div>' +
+          '<div class="text-[11px] text-slate-500 mt-0.5 leading-relaxed">대시보드가 Google 드라이브에 저장한 건축규모검토 제안서 JSON(같은 주소는 최신 버전)을 읽어 VC매물로 등록합니다. 검색어로 찾은 것만 불러오고, [전체 불러오기]로 전체 목록을 읽습니다. 이미 등록된 물건(같은 buildingKey·주소·제안서)은 건너뜁니다.</div>' +
         '</div>' +
         '<button type="button" data-action="close-import" class="w-8 h-8 shrink-0 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 font-bold" aria-label="닫기">✕</button>' +
       '</div>' +
-      '<div class="px-5 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">' +
+      '<div class="px-5 py-2.5 border-b border-slate-100 space-y-2">' +
+        '<div class="flex flex-wrap items-center gap-2">' +
+          '<input id="import-query" data-testid="import-query" type="search" value="' + esc(pi.query || '') + '" placeholder="주소·구·파일명 검색 (예: 논현동, 강남구, 261231)" autocomplete="off" class="flex-1 min-w-[170px] px-3 py-2 text-[12.5px] border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40"' + disabled + ' />' +
+          '<button type="button" data-action="search-import" data-testid="import-search" class="px-3 py-2 bg-fastfive-main text-white text-[11.5px] font-bold rounded-lg hover:bg-fastfive-dark disabled:opacity-50 whitespace-nowrap"' + disabled + '>제안서 검색</button>' +
+          '<button type="button" data-action="load-all-import" data-testid="import-load-all" class="px-3 py-2 bg-slate-100 text-slate-700 text-[11.5px] font-bold rounded-lg hover:bg-slate-200 disabled:opacity-50 whitespace-nowrap"' + disabled + '>전체 불러오기</button>' +
+        '</div>' +
         '<div id="import-summary" class="text-[11.5px] text-slate-500" data-testid="import-summary-bar">' + esc(summaryText) + '</div>' +
-        '<button type="button" data-action="reload-import" class="px-2.5 py-1.5 bg-slate-100 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-200 whitespace-nowrap"' + (pi.loading ? ' disabled' : '') + '>새로고침</button>' +
       '</div>' +
       '<div id="import-list" class="flex-1 overflow-y-auto px-4 py-3 space-y-2" data-testid="import-list">' + body + '</div>' +
       (pi.message ? '<div class="px-5 py-2 text-[12px] font-bold text-fastfive-main border-t border-slate-100" data-testid="import-message">' + esc(pi.message) + '</div>' : '') +
       '<div class="px-5 py-3 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2">' +
         '<button type="button" data-action="close-import" class="px-3.5 py-2 bg-slate-100 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-200">닫기</button>' +
         '<button type="button" data-action="run-import" data-testid="run-import" class="px-4 py-2 bg-fastfive-main text-white text-xs font-bold rounded-lg hover:bg-fastfive-dark disabled:opacity-50"' +
-          (pi.busy || pi.loading || !selectedCount ? ' disabled' : '') + '>' +
+          (busy || !selectedCount ? ' disabled' : '') + '>' +
           (pi.busy ? '등록 중…' : '선택 항목 VC매물로 등록' + (selectedCount ? ' (' + selectedCount + ')' : '')) + '</button>' +
       '</div>';
     modal.classList.remove('hidden');
@@ -2712,7 +2777,7 @@
       }
       const res = await driveApi().saveManagedProperties(records);
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items.concat(records);
-      state.managed.items = props.map((p) => Core.reconcileManagedManager(Object.assign({}, p)));
+      state.managed.items = decorateManagedList(props);
       state.managed.loaded = true;
       if (state.managed.scope === 'mine' && !state.managed.items.some(isMyManaged)) state.managed.scope = 'all';
       const added = (res && typeof res.added === 'number') ? res.added : records.length;
@@ -2831,6 +2896,9 @@
       pendingCategoryDelete: null,
       images: imgs,
       existing: m || null,
+      virtualBusy: false,
+      virtualError: '',
+      virtualRequest: null,
       busy: false,
       error: ''
     };
@@ -2991,8 +3059,11 @@
           '<div class="md:col-span-2">' +
             '<div class="flex flex-wrap items-center justify-between gap-2 mb-1">' +
               '<label class="text-[11px] font-bold text-slate-500" for="mf-images">이미지 <span class="font-normal text-slate-400">항목별 관리 · 대표(하이라이트) 1장 · 드래그&드롭/파일 선택 (Google 드라이브 물건관리/이미지)</span></label>' +
-              '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer">' +
-                '<input id="mf-images" type="file" accept="image/*" multiple data-testid="manage-image-input" class="hidden" />+ 이미지 추가 <span class="font-normal text-slate-400">→ <span data-testid="manage-active-category">' + esc(f.activeCategory || formCategoryName(f, '')) + '</span></span></label>' +
+              '<div class="flex flex-wrap items-center gap-2">' +
+                '<button type="button" data-action="manage-virtual-cover" data-testid="manage-virtual-cover" title="연결된 제안서의 건축규모로 실사형 가상 조감도를 만들어 달라고 요청합니다" class="px-3 py-1.5 bg-white border border-fastfive-main/40 text-fastfive-main text-[11px] font-bold rounded-lg hover:bg-fastfive-bg disabled:opacity-50"' + (f.virtualBusy ? ' disabled' : '') + '>' + (f.virtualBusy ? '요청 중…' : '가상 조감도 만들기') + '</button>' +
+                '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer">' +
+                  '<input id="mf-images" type="file" accept="image/*" multiple data-testid="manage-image-input" class="hidden" />+ 이미지 추가 <span class="font-normal text-slate-400">→ <span data-testid="manage-active-category">' + esc(f.activeCategory || formCategoryName(f, '')) + '</span></span></label>' +
+              '</div>' +
             '</div>' +
             '<div class="flex flex-wrap items-center gap-1.5 mb-2">' +
               '<input id="mf-new-category" type="text" data-testid="manage-new-category" value="' + esc(f.newCategory || '') + '" placeholder="새 항목 이름 (예: 투시도)" maxlength="20" class="w-40 px-2.5 py-1.5 text-[12px] border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-fastfive-light/40" />' +
@@ -3000,6 +3071,16 @@
               (f.categoryError ? '<span data-testid="manage-category-error" class="text-[11px] font-bold text-rose-600">' + esc(f.categoryError) + '</span>' : '') +
             '</div>' +
             '<div class="space-y-2" data-testid="manage-images" data-active-category="' + esc(f.activeCategory || '') + '">' + (categoriesHtml || '') + pendingDelHtml + '</div>' +
+            (f.virtualError ? '<div class="mt-2 rounded-xl border border-rose-200 bg-rose-50/60 p-2.5 text-[11.5px] font-bold text-rose-700" data-testid="manage-virtual-error">' + esc(f.virtualError) + '</div>' : '') +
+            (f.virtualRequest ? '<div class="mt-2 rounded-xl border border-fastfive-light/40 bg-fastfive-bg/40 p-3 space-y-1.5" data-testid="manage-virtual-request">' +
+              '<div class="text-[12px] font-extrabold text-fastfive-dark">가상 조감도 생성을 요청했습니다</div>' +
+              '<div class="text-[11px] text-slate-600 leading-relaxed">요청 기록을 Drive <b>' + esc(f.virtualRequest.folderName || '물건관리/가상조감도요청') + '</b> 폴더에 저장했습니다 (' + esc(f.virtualRequest.fileName || '') + ').<br/>이 페이지에는 AI 이미지 생성 기능이 없어 바로 그림이 나오지는 않습니다 — 요청을 확인한 담당 에이전트가 제안서 건축규모대로 실사형 가상 조감도(4:3)를 만들어 물건관리/이미지 폴더에 올리면 이 물건의 대표사진으로 붙습니다. 지금 바로 만들려면 채팅에서 ‘가상 조감도 만들어줘’라고 알려 주세요.</div>' +
+              '<div class="flex flex-wrap items-center gap-2">' +
+                '<button type="button" data-action="manage-copy-virtual-prompt" data-testid="manage-copy-virtual-prompt" class="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100">프롬프트 복사</button>' +
+                '<span class="text-[10.5px] text-slate-400">다른 이미지 생성 도구에 붙여 넣어도 됩니다</span>' +
+              '</div>' +
+              '<textarea readonly data-testid="manage-virtual-prompt" rows="3" class="w-full text-[10.5px] leading-relaxed text-slate-500 bg-white border border-slate-200 rounded-lg p-2 resize-none">' + esc(f.virtualRequest.prompt || '') + '</textarea>' +
+            '</div>' : '') +
           '</div>' +
         '</div>' +
         (f.error ? '<div data-testid="manage-error" class="text-[12px] font-bold text-rose-600">' + esc(f.error) + '</div>' : '') +
@@ -3013,6 +3094,71 @@
       '</div>';
     modal.classList.remove('hidden');
     document.body.classList.add('modal-open');
+  };
+
+  // 가상 조감도 만들기 — 연결된 제안서 건축규모로 프롬프트를 만들어 Drive '물건관리/가상조감도요청' 폴더에 요청 JSON 을 기록한다.
+  // 정적 페이지에는 AI 이미지 생성 백엔드가 없어 이미지를 직접 만들 수 없다 → 요청 기록 + 프롬프트 복사 + 안내를 제공하고,
+  // 담당 에이전트가 요청을 읽어 de image(실사형 4:3)로 생성해 물건관리/이미지 폴더에 올리고 virtual-covers.json 매핑을 등록한다.
+  const requestVirtualCover = async () => {
+    const f = state.manageForm;
+    if (!f || f.virtualBusy) return;
+    if (!state.auth) { f.virtualError = '가상 조감도 요청을 저장하려면 Google 로그인이 필요합니다.'; renderManageForm(); return; }
+    const pf = f.proposalFile;
+    if (!pf || !pf.fileId) {
+      f.virtualError = '가상 조감도를 만들려면 먼저 제안서 JSON을 연결해 주세요. (제안서 JSON 항목에서 [드라이브에서 제안서 선택])';
+      f.virtualRequest = null;
+      renderManageForm();
+      return;
+    }
+    f.virtualBusy = true;
+    f.virtualError = '';
+    renderManageForm();
+    try {
+      const api = driveApi();
+      const text = await api.readFileText(pf.fileId);
+      let data;
+      try { data = JSON.parse(text); } catch (e) { throw new Error('제안서 JSON 형식이 올바르지 않습니다.'); }
+      const b = f.building || {};
+      const built = Core.virtualCoverPrompt(data, { name: f.name || b.name || '', address: f.address || '' });
+      const res = await api.saveVirtualCoverRequest({
+        buildingKey: f.buildingKey,
+        name: f.name || b.name || '',
+        address: f.address || b.address || '',
+        district: f.district || b.district || '',
+        proposalFile: pf,
+        summary: built.summary,
+        prompt: built.prompt,
+        requestedBy: state.auth.email
+      });
+      f.virtualBusy = false;
+      f.virtualRequest = {
+        fileId: res.fileId, fileName: res.fileName, folderName: res.folderName, prompt: built.prompt
+      };
+      renderManageForm();
+      toast('가상 조감도 생성을 Drive에 요청했습니다.');
+    } catch (err) {
+      f.virtualBusy = false;
+      if (handleAuthError(err)) { renderManageForm(); return; }
+      f.virtualError = '가상 조감도 요청을 저장하지 못했습니다: ' + errorText(err);
+      renderManageForm();
+    }
+  };
+  const copyVirtualPrompt = () => {
+    const f = state.manageForm;
+    const prompt = f && f.virtualRequest ? String(f.virtualRequest.prompt || '') : '';
+    if (!prompt) return;
+    const fallback = () => {
+      try {
+        const ta = document.querySelector('[data-testid="manage-virtual-prompt"]');
+        if (ta) { ta.focus(); ta.select(); document.execCommand('copy'); }
+        toast('가상 조감도 프롬프트를 복사했습니다.');
+      } catch (e) { toast('프롬프트를 복사하지 못했습니다. 아래 상자에서 직접 선택해 복사해 주세요.'); }
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(prompt).then(() => toast('가상 조감도 프롬프트를 복사했습니다.'), fallback);
+    } else {
+      fallback();
+    }
   };
 
   const saveManagedForm = async () => {
@@ -3068,7 +3214,7 @@
       if (b.lat != null && b.lng != null) { record.lat = b.lat; record.lng = b.lng; }
       const res = await api.saveManagedProperty(record);
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items;
-      state.managed.items = props.map((p) => Object.assign({}, p));
+      state.managed.items = decorateManagedList(props);
       state.managed.loaded = true;
       closeManageForm(true);
       toast('물건을 저장했습니다.');
@@ -3092,7 +3238,7 @@
     try {
       const res = await driveApi().deleteManagedProperty(id);
       const props = (res && res.data && Array.isArray(res.data.properties)) ? res.data.properties : state.managed.items.filter((x) => x.id !== id);
-      state.managed.items = props.map((p) => Object.assign({}, p));
+      state.managed.items = decorateManagedList(props);
       if (f && f.recordId === id) closeManageForm(true);
       toast('물건을 삭제했습니다.');
       renderAll();
@@ -3455,8 +3601,22 @@
     if (action === 'reload-projects') { loadProjects(); return; }
     if (action === 'open-proposal-import') { openProposalImport(); return; }
     if (action === 'close-import') { closeProposalImport(); return; }
-    if (action === 'reload-import') { loadProposalImport(); return; }
+    if (action === 'search-import') {
+      const inp = $('import-query');
+      const q = inp ? inp.value : ((state.proposalImport && state.proposalImport.query) || '');
+      loadProposalImport({ mode: 'search', query: q });
+      return;
+    }
+    if (action === 'load-all-import') { loadProposalImport({ mode: 'all' }); return; }
+    if (action === 'retry-import') {
+      const pi = state.proposalImport || {};
+      if (pi.mode === 'all') loadProposalImport({ mode: 'all' });
+      else if (pi.query) loadProposalImport({ mode: 'search', query: pi.query });
+      return;
+    }
     if (action === 'run-import') { runProposalImport(); return; }
+    if (action === 'manage-virtual-cover') { requestVirtualCover(); return; }
+    if (action === 'manage-copy-virtual-prompt') { copyVirtualPrompt(); return; }
     if (action === 'pick-project') {
       const idx = Number(target.closest('[data-action="pick-project"]').getAttribute('data-idx'));
       pickProject(idx);
@@ -3555,6 +3715,19 @@
     // 드라이브 제안서 일괄 등록 — 체크박스 토글
     const importPanel = $('import-panel');
     if (importPanel) {
+      importPanel.addEventListener('input', (e) => {
+        const pi = state.proposalImport;
+        if (!pi || !e.target || e.target.id !== 'import-query') return;
+        pi.query = e.target.value || '';
+      });
+      importPanel.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        if (!e.target || e.target.id !== 'import-query') return;
+        e.preventDefault();
+        const pi = state.proposalImport;
+        if (!pi || pi.loading || pi.busy) return;
+        loadProposalImport({ mode: 'search', query: e.target.value || '' });
+      });
       importPanel.addEventListener('change', (e) => {
         const pi = state.proposalImport;
         if (!pi || !e.target || e.target.getAttribute('data-testid') !== 'import-check') return;
