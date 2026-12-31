@@ -385,6 +385,18 @@
     }, 1200);
   };
 
+  // 좌표가 여러 건 한꺼번에 풀릴 때(FF지점 런타임 지오코딩 등) 목록·지도를 매번 다시 그리지 않고
+  // 잠깐 모았다가 한 번만 다시 그린다.
+  let managedRenderTimer = null;
+  const scheduleManagedRender = () => {
+    if (state.tab === 'search') return;
+    if (managedRenderTimer) return;
+    managedRenderTimer = setTimeout(() => {
+      managedRenderTimer = null;
+      if (state.tab !== 'search') renderManaged();
+    }, 120);
+  };
+
   const applyResolvedCoords = (qkey, coords) => {
     let changed = false;
     const matches = (b) => { const inp = Core.geocodeQueryFor(b); return !!(inp && inp.query === qkey); };
@@ -401,8 +413,8 @@
     if (changed && state.tab === 'search' && state.mapApi) {
       state.mapApi.setBuildings(state.pageItems, { totalMatched: state.lastResultTotal || state.pageItems.length });
     } else if (changed && state.tab !== 'search' && state.mapApi) {
-      // 좌표가 풀린 물건·FF지점 표시·건수까지 지도 상태를 다시 맞춘다
-      syncManagedMap();
+      // 좌표가 풀린 물건·FF지점 표시·건수까지 지도 상태를 다시 맞춘다 (여러 건이면 한 번에)
+      scheduleManagedRender();
     }
     if (newlyLocated.length) queueManagedCoordSave(newlyLocated);
   };
@@ -771,7 +783,8 @@
       .finally(() => {
         if (state.district === name || state.district === 'ALL') scheduleRender();
       });
-    renderAll();
+    // 서울 전체를 불러오는 중에는 구마다 전체 화면을 다시 그리지 않고 진행률만 갱신한다
+    if (state.allLoading) scheduleRender(); else renderAll();
     return entry.promise;
   };
 
@@ -810,6 +823,19 @@
       String(state.floorsMin).trim() || String(state.floorsMax).trim() ||
       String(state.yearMin).trim() || String(state.yearMax).trim() ||
       state.proposalOnly || state.activityOnly);
+  };
+
+  // 검색어에 구·동 이름이 있으면 그 구를 골라 준다 (서울 전체에서 검색할 때 25개 구를 다 불러오지 않도록)
+  const autoDetectDistrictFromQuery = () => {
+    if (state.district !== 'ALL') return false;
+    const q = String(state.query || '').trim();
+    if (!q || !state.index) return false;
+    const det = Core.detectDistrictFromQuery(q, state.index.districts || []);
+    if (!det) return false;
+    state.district = det;
+    const sel = $('f-district');
+    if (sel) sel.value = det;
+    return true;
   };
 
   // 선택한 구에 맞춰 데이터를 불러온다. 서울 전체(ALL)는 조건이 있을 때만(또는 명시 요청 시) 전부 불러온다.
@@ -865,13 +891,19 @@
       nrg: { hidden: !!state.nrg.hidden, filters: f }
     };
   };
+  // 같은 내용이면 localStorage 를 다시 쓰지 않는다 (입력할 때마다 쓰기·직렬화가 반복되지 않도록)
+  let prefsSigMemo = null;
   const saveUserPrefs = () => {
     const email = prefsEmailOf(state.auth);
     if (!email) return;
     try {
+      const next = collectUserPrefs();
+      const sig = email + '\u0001' + JSON.stringify(Object.assign({}, next, { savedAt: '' }));
+      if (sig === prefsSigMemo) return;
       const users = readPrefsStore();
-      users[email] = collectUserPrefs();
+      users[email] = next;
       localStorage.setItem(USER_PREFS_STORE, JSON.stringify({ v: 1, users: users }));
+      prefsSigMemo = sig;
     } catch (e) {}
   };
   // 로그아웃 시 로그인 전(공용) 키도 기본값으로 되돌린다
@@ -977,6 +1009,9 @@
     }
     state.page = 1;
     state.resultsCache = null;
+    prefsSigMemo = null;
+    // 복원한 검색어에 구·동 이름이 있으면 그 구만 불러온다 (저장 당시 서울 전체였다 해도 25개 구를 다 받지 않게)
+    autoDetectDistrictFromQuery();
     syncPrefDom();
     syncNrgLayer();
   };
@@ -1041,7 +1076,7 @@
       activitiesByKey: state.activitiesByKey
     };
     const cacheKey = JSON.stringify([
-      state.district, filters, state.sort, state.loadEpoch, state.activitiesVersion
+      state.district, filters, state.loadEpoch, state.activitiesVersion
     ]);
     if (state.resultsCache && state.resultsCache.key === cacheKey) return state.resultsCache.value;
 
@@ -1088,9 +1123,9 @@
     }
 
     const filtered = loading && !source.length && !error ? [] : Core.filterBuildings(source, filters);
-    const sorted = Core.sortBuildings(filtered, state.sort);
+    // 정렬은 renderResults 에서 현재 페이지에 보일 만큼만 골라서 한다 (Core.pageBuildings)
     const value = {
-      items: sorted,
+      items: filtered,
       totalSource: source.length,
       districtTotal: districtTotal,
       loading: loading,
@@ -1107,7 +1142,8 @@
   const scheduleRender = () => {
     const now = Date.now();
     if (state.renderTimer) return;
-    const wait = state.allLoading ? Math.max(0, 180 - (now - state.lastRenderAt)) : 0;
+    // 서울 전체를 불러오는 동안에는 진행률만 자주 그리도록 간격을 둔다 (매 구마다 58만 건을 거르지 않게)
+    const wait = state.allLoading ? Math.max(0, 450 - (now - state.lastRenderAt)) : 0;
     state.renderTimer = setTimeout(() => {
       state.renderTimer = null;
       state.lastRenderAt = Date.now();
@@ -1242,7 +1278,9 @@
     }
 
     const res = computeResults();
-    const pageInfo = Core.paginate(res.items, state.page, PAGE_SIZE);
+    const pageInfo = (typeof Core.pageBuildings === 'function')
+      ? Core.pageBuildings(res.items, state.sort, state.page, PAGE_SIZE)
+      : Core.paginate(Core.sortBuildings(res.items, state.sort), state.page, PAGE_SIZE);
     state.page = pageInfo.page;
     state.pageItems = pageInfo.items;
 
@@ -1586,7 +1624,7 @@
       }).then(() => {
         state.ff.active = Math.max(0, state.ff.active - 1);
         renderGeoStatus();
-        if (resolved && state.tab !== 'search') renderManaged();
+        if (resolved && state.tab !== 'search') scheduleManagedRender();
         pumpFfGeoQueue();
       });
     }
@@ -3124,14 +3162,7 @@
       const prevQuery = state.query;
       readFiltersFromInputs();
       // 검색어에서 구를 알아낼 수 있고 지금 '서울 전체'라면 그 구만 불러온다
-      if (state.district === 'ALL' && state.query !== prevQuery) {
-        const det = Core.detectDistrictFromQuery(state.query, state.index ? state.index.districts : []);
-        if (det) {
-          state.district = det;
-          const sel = $('f-district');
-          if (sel) sel.value = det;
-        }
-      }
+      if (state.query !== prevQuery) autoDetectDistrictFromQuery();
       state.page = 1;
       state.resultsCache = null;
       applyDistrictPolicy();
@@ -3752,6 +3783,7 @@
           if (qi) qi.value = q;
         }
       } catch (e) {}
+      autoDetectDistrictFromQuery();
     }
     renderDistrictSelect();
     renderPurposeSelect();

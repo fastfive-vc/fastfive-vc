@@ -381,36 +381,46 @@
     (b.approved || '') + ' ' + (b.approved ? b.approved.slice(0, 4) : '')
   ).toLowerCase();
 
-  const cmpKo = (a, b) => String(a || '').localeCompare(String(b || ''), 'ko', { numeric: true });
+  // 성능: 비교할 때마다 localeCompare 로 콜레이터를 만들지 않고 하나를 재사용한다 (정렬 순서는 같다)
+  const KO_COLLATOR = (typeof Intl !== 'undefined' && typeof Intl.Collator === 'function')
+    ? new Intl.Collator('ko', { numeric: true }) : null;
+  const cmpKo = (a, b) => (KO_COLLATOR
+    ? KO_COLLATOR.compare(String(a || ''), String(b || ''))
+    : String(a || '').localeCompare(String(b || ''), 'ko', { numeric: true }));
+
+  const cmpAreaDesc = (a, b) => (b.totArea - a.totArea) || cmpKo(a.name, b.name) || cmpKo(a.key, b.key);
+
+  const comparatorFor = (sortKey) => {
+    const key = sortKey || 'areaDesc';
+    if (key === 'areaAsc') return (a, b) => (a.totArea - b.totArea) || cmpKo(a.name, b.name) || cmpKo(a.key, b.key);
+    if (key === 'floorsDesc') return (a, b) => (b.floorsAbove - a.floorsAbove) || cmpAreaDesc(a, b);
+    if (key === 'approvedDesc') return (a, b) => {
+      const da = a.approved || '', db = b.approved || '';
+      if (!da && !db) return cmpAreaDesc(a, b);
+      if (!da) return 1;
+      if (!db) return -1;
+      return (da < db ? 1 : da > db ? -1 : 0) || cmpAreaDesc(a, b);
+    };
+    if (key === 'approvedAsc') return (a, b) => {
+      const da = a.approved || '', db = b.approved || '';
+      if (!da && !db) return cmpAreaDesc(a, b);
+      if (!da) return 1;
+      if (!db) return -1;
+      return (da < db ? -1 : da > db ? 1 : 0) || cmpAreaDesc(a, b);
+    };
+    if (key === 'address') return (a, b) => cmpKo(a.address, b.address) || cmpAreaDesc(a, b);
+    if (key === 'name') return (a, b) => {
+      if (!a.name && !b.name) return cmpAreaDesc(a, b);
+      if (!a.name) return 1;
+      if (!b.name) return -1;
+      return cmpKo(a.name, b.name) || cmpAreaDesc(a, b);
+    };
+    return cmpAreaDesc;
+  };
 
   const sortBuildings = (list, sortKey) => {
     const arr = (Array.isArray(list) ? list : []).slice();
-    const key = sortKey || 'areaDesc';
-    const byAreaDesc = (a, b) => (b.totArea - a.totArea) || cmpKo(a.name, b.name) || cmpKo(a.key, b.key);
-    if (key === 'areaAsc') return arr.sort((a, b) => (a.totArea - b.totArea) || cmpKo(a.name, b.name));
-    if (key === 'floorsDesc') return arr.sort((a, b) => (b.floorsAbove - a.floorsAbove) || byAreaDesc(a, b));
-    if (key === 'approvedDesc') return arr.sort((a, b) => {
-      const da = a.approved || '', db = b.approved || '';
-      if (!da && !db) return byAreaDesc(a, b);
-      if (!da) return 1;
-      if (!db) return -1;
-      return (da < db ? 1 : da > db ? -1 : 0) || byAreaDesc(a, b);
-    });
-    if (key === 'approvedAsc') return arr.sort((a, b) => {
-      const da = a.approved || '', db = b.approved || '';
-      if (!da && !db) return byAreaDesc(a, b);
-      if (!da) return 1;
-      if (!db) return -1;
-      return (da < db ? -1 : da > db ? 1 : 0) || byAreaDesc(a, b);
-    });
-    if (key === 'address') return arr.sort((a, b) => cmpKo(a.address, b.address) || byAreaDesc(a, b));
-    if (key === 'name') return arr.sort((a, b) => {
-      if (!a.name && !b.name) return byAreaDesc(a, b);
-      if (!a.name) return 1;
-      if (!b.name) return -1;
-      return cmpKo(a.name, b.name) || byAreaDesc(a, b);
-    });
-    return arr.sort(byAreaDesc);
+    return arr.sort(comparatorFor(sortKey));
   };
 
   const paginate = (list, page, pageSize) => {
@@ -420,6 +430,52 @@
     const p = Math.min(Math.max(1, toNum(page) || 1), pages);
     const start = (p - 1) * size;
     return { items: (list || []).slice(start, start + size), page: p, pages: pages, total: total, pageSize: size };
+  };
+
+  // 선택 정렬: arr[0..k] 가 가장 작은 (k+1)개가 되도록 나눈다 (Quickselect, 평균 O(n))
+  const selectKth = (arr, k, cmp) => {
+    let lo = 0, hi = arr.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const x = arr[lo], y = arr[mid], z = arr[hi];
+      let pivot;
+      if (cmp(y, x) < 0) pivot = (cmp(z, y) < 0) ? y : ((cmp(z, x) < 0) ? z : x);
+      else pivot = (cmp(z, x) > 0) ? y : ((cmp(z, y) > 0) ? z : x);
+      let i = lo, j = hi;
+      while (i <= j) {
+        while (cmp(arr[i], pivot) < 0) i++;
+        while (cmp(arr[j], pivot) > 0) j--;
+        if (i <= j) {
+          const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+          i++; j--;
+        }
+      }
+      if (k <= j) hi = j;
+      else if (k >= i) lo = i;
+      else return;
+    }
+  };
+
+  // 현재 페이지에 보일 만큼만 골라 정렬한다 — 서울 전체(58만 건)도 페이지 첫 화면을 빨리 그린다.
+  // (결과 순서는 sortBuildings + paginate 와 같다)
+  const pageBuildings = (list, sortKey, page, pageSize) => {
+    const size = Math.max(1, toNum(pageSize) || 50);
+    const src = Array.isArray(list) ? list : [];
+    const total = src.length;
+    const pages = Math.max(1, Math.ceil(total / size));
+    const p = Math.min(Math.max(1, toNum(page) || 1), pages);
+    const start = (p - 1) * size;
+    const end = Math.min(total, start + size);
+    if (!total || start >= total) return { items: [], page: p, pages: pages, total: total, pageSize: size };
+    const cmp = comparatorFor(sortKey);
+    if (total <= 4000) {
+      const sorted = src.slice().sort(cmp);
+      return { items: sorted.slice(start, end), page: p, pages: pages, total: total, pageSize: size };
+    }
+    const arr = src.slice();
+    selectKth(arr, end - 1, cmp);
+    const head = arr.slice(0, end).sort(cmp);
+    return { items: head.slice(start, end), page: p, pages: pages, total: total, pageSize: size };
   };
 
   // ── 활동 요약 ──────────────────────────────────────────────────
@@ -1157,6 +1213,7 @@
     queryTokens: queryTokens,
     filterBuildings: filterBuildings,
     sortBuildings: sortBuildings,
+    pageBuildings: pageBuildings,
     paginate: paginate,
     isProposalActivity: isProposalActivity,
     summarizeActivities: summarizeActivities,

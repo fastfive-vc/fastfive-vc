@@ -99,6 +99,33 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('paginate 2페이지·2개씩', pg.page === 2 && pg.pages === 2 && pg.total === 4 && pg.items.map((b) => b.key).join(',') === '3,4');
   const pgOver = core.paginate(items, 99, 3);
   check('paginate 범위 밖 페이지 → 마지막 페이지로 보정', pgOver.page === 2 && pgOver.items.length === 1);
+
+  // 페이지 선택 정렬(pageBuildings): 서울 전체처럼 큰 목록도 현재 페이지에 보일 50건만 골라 정렬한다
+  const many = [];
+  for (let i = 0; i < 4500; i++) {
+    many.push({
+      key: String(i), name: '건물' + (i % 37), address: '주소' + (i % 11),
+      totArea: (i * 7) % 100, floorsAbove: i % 9,
+      approved: (i % 5) ? '2020-01-0' + ((i % 9) + 1) : ''
+    });
+  }
+  let pbSame = true;
+  ['areaDesc', 'areaAsc', 'floorsDesc', 'approvedDesc', 'approvedAsc', 'address', 'name'].forEach((k) => {
+    const full = core.sortBuildings(many, k);
+    [1, 2, 30, 90].forEach((pnum) => {
+      const a = core.paginate(full, pnum, 50);
+      const b = core.pageBuildings(many, k, pnum, 50);
+      if (a.page !== b.page || a.pages !== b.pages || a.total !== b.total ||
+          a.items.map((x) => x.key).join(',') !== b.items.map((x) => x.key).join(',')) pbSame = false;
+    });
+  });
+  check('pageBuildings: 큰 목록도 sortBuildings+paginate 와 같은 페이지 결과(모든 정렬·여러 페이지)', pbSame);
+  const pbOver = core.pageBuildings(many, 'areaDesc', 9999, 50);
+  check('pageBuildings: 범위 밖 페이지 → 마지막 페이지로 보정', pbOver.page === pbOver.pages && pbOver.items.length === 50 && pbOver.total === 4500);
+  const pbTie = core.pageBuildings(many, 'areaAsc', 3, 50);
+  const tieFull = core.paginate(core.sortBuildings(many, 'areaAsc'), 3, 50);
+  check('pageBuildings: 같은 면적 동률도 정렬과 같은 순서', pbTie.items.map((x) => x.key).join(',') === tieFull.items.map((x) => x.key).join(','));
+  check('sortBuildings: areaAsc 동률에서 이름·키 순서 유지', core.sortBuildings(items, 'areaAsc').map((b) => b.key).join(',') === '4,3,2,1');
 }
 
 // ── 4. 활동 요약·검증·레코드·대시보드 URL ──
