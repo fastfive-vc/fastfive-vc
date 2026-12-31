@@ -956,7 +956,19 @@
     return 0.05 * Math.pow(2, 11 - z);
   };
 
-  // 기간·용도 필터. filters: { from: 'YYYYMM', to: 'YYYYMM', uses: ['업무', ...] } — 비면 전체
+  // 연면적 규모 구간(평) — 실거래 필터의 '규모' 선택지. min 이상 max 미만. 거래 연면적(㎡)을 평으로 바꿔 소수 2자리로 반올림해 비교한다.
+  const NRG_SIZE_BANDS = [
+    { key: 'lt100', label: '100평 미만', min: 0, max: 100 },
+    { key: '100-300', label: '100~300평', min: 100, max: 300 },
+    { key: '300-1000', label: '300~1,000평', min: 300, max: 1000 },
+    { key: 'gte1000', label: '1,000평 이상', min: 1000, max: Infinity }
+  ];
+  const nrgSizeBand = (key) => {
+    const k = String(key || '');
+    return k ? (NRG_SIZE_BANDS.find((b) => b.key === k) || null) : null;
+  };
+
+  // 기간·용도·규모 필터. filters: { from: 'YYYYMM', to: 'YYYYMM', uses: ['업무', ...], size: 'lt100'|... } — 비면 전체
   const filterNrgDeals = (deals, filters) => {
     const list = Array.isArray(deals) ? deals : [];
     const f = filters || {};
@@ -964,7 +976,8 @@
     const to = /^\d{6}$/.test(String(f.to || '')) ? Number(f.to) : 0;
     const uses = Array.isArray(f.uses) ? f.uses.filter(Boolean) : [];
     const useSet = uses.length ? new Set(uses.map(String)) : null;
-    if (!from && !to && !useSet) return list.slice();
+    const band = nrgSizeBand(f.size);
+    if (!from && !to && !useSet && !band) return list.slice();
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const d = list[i];
@@ -975,6 +988,10 @@
         if (to && ym > to) continue;
       }
       if (useSet && !useSet.has(String(d.use || ''))) continue;
+      if (band) {
+        const py = Math.round((Number(d.ar) || 0) * SQM_TO_PYUNG * 100) / 100;
+        if (py < band.min || py >= band.max) continue;
+      }
       out.push(d);
     }
     return out;
@@ -1164,6 +1181,7 @@
     parseNrgFile: parseNrgFile,
     nrgGridSizeForZoom: nrgGridSizeForZoom,
     filterNrgDeals: filterNrgDeals,
+    NRG_SIZE_BANDS: NRG_SIZE_BANDS,
     aggregateNrgDeals: aggregateNrgDeals,
     nrgFormatPrice: nrgFormatPrice,
     nrgAmountLabel: nrgAmountLabel,

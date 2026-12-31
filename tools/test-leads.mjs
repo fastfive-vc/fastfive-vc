@@ -655,6 +655,21 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
   check('필터 후 집계: 업무 2건 → 1묶음 평균 2,000만원/평', fAgg.total === 2 && fAgg.clusters.length === 1 && fAgg.clusters[0].avg === 2000);
   check('필터 안전: null·이상한 값', core.filterNrgDeals(null, { from: '202601' }).length === 0 && core.filterNrgDeals(deals, { from: 'abc' }).length === 3);
 
+  // 연면적 규모 구간 필터
+  check('NRG_SIZE_BANDS 4구간(평 기준)', core.NRG_SIZE_BANDS.length === 4 && core.NRG_SIZE_BANDS[0].key === 'lt100' && core.NRG_SIZE_BANDS[3].key === 'gte1000' && core.NRG_SIZE_BANDS[3].max === Infinity);
+  const sizeDeals = [
+    { ar: 100, date: 20261101, use: '업무' },     // 30평
+    { ar: 500, date: 20261101, use: '업무' },     // 151평
+    { ar: 2000, date: 20261101, use: '판매' },    // 605평
+    { ar: 5000, date: 20261101, use: '업무' }     // 1,512평
+  ];
+  check('연면적 필터: 100평 미만 → 1건(30평)', core.filterNrgDeals(sizeDeals, { size: 'lt100' }).length === 1 && core.filterNrgDeals(sizeDeals, { size: 'lt100' })[0].ar === 100);
+  check('연면적 필터: 100~300평 → 1건(151평)', core.filterNrgDeals(sizeDeals, { size: '100-300' }).length === 1 && core.filterNrgDeals(sizeDeals, { size: '100-300' })[0].ar === 500);
+  check('연면적 필터: 300~1,000평 → 1건(605평)', core.filterNrgDeals(sizeDeals, { size: '300-1000' }).length === 1 && core.filterNrgDeals(sizeDeals, { size: '300-1000' })[0].ar === 2000);
+  check('연면적 필터: 1,000평 이상 → 1건(1,512평)', core.filterNrgDeals(sizeDeals, { size: 'gte1000' }).length === 1 && core.filterNrgDeals(sizeDeals, { size: 'gte1000' })[0].ar === 5000);
+  check('연면적 필터: 기간·용도와 함께(업무·1,000평 이상) → 1건', core.filterNrgDeals(sizeDeals, { size: 'gte1000', uses: ['업무'] }).length === 1 && core.filterNrgDeals(sizeDeals, { size: 'gte1000', uses: ['판매'] }).length === 0);
+  check('연면적 필터: 모르는 구간값·빈 값은 전체', core.filterNrgDeals(sizeDeals, { size: 'xxx' }).length === 4 && core.filterNrgDeals(sizeDeals, { size: '' }).length === 4);
+
   check('평당가 표시: 2,540만 / 2,540만원/평 / 1.2억 / 1.2억원/평',
     core.nrgFormatPrice(2540) === '2,540만' && core.nrgFormatPrice(2540, true) === '2,540만원/평' &&
     core.nrgFormatPrice(12345) === '1.2억' && core.nrgFormatPrice(12345, true) === '1.2억원/평' &&
@@ -685,6 +700,13 @@ check('isValidDateString', core.isValidDateString('2026-12-24') === true && core
     check('실데이터 z18: 개별 거래 마커 수 = 거래 수', realAgg18.clusters.length === rd.length && realAgg18.individual === true, realAgg18.clusters.length);
     const realFiltered = core.filterNrgDeals(rd, { from: '202601', to: '202612', uses: ['업무'] });
     check('실데이터 필터(2026년·업무): 전체보다 적고 업무만', realFiltered.length > 500 && realFiltered.length < rd.length && realFiltered.every((d) => d.use === '업무' && d.date >= 20260101), realFiltered.length + '건');
+    const sizeCounts = {};
+    ['lt100', '100-300', '300-1000', 'gte1000'].forEach((k) => { sizeCounts[k] = core.filterNrgDeals(rd, { size: k }).length; });
+    check('실데이터 연면적 구간 합 = 전체(21,250) · 1,000평 이상 186건',
+      sizeCounts.lt100 + sizeCounts['100-300'] + sizeCounts['300-1000'] + sizeCounts.gte1000 === rd.length && sizeCounts.gte1000 === 186 && sizeCounts.lt100 === 18510,
+      JSON.stringify(sizeCounts));
+    check('실데이터 1,000평 이상 평균 평당가 = 전체 평균보다 낮음(3,224 vs 3,570)',
+      Math.round(core.aggregateNrgDeals(core.filterNrgDeals(rd, { size: 'gte1000' }), 11).avg) === 3224 && Math.round(core.aggregateNrgDeals(rd, 11).avg) === 3570);
   }
 }
 

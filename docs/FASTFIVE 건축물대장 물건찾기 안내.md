@@ -445,7 +445,7 @@ https://apis.data.go.kr/1613000/RTMSDataSvcNrgTrade/getRTMSDataSvcNrgTrade
   묶음은 두 단계 확대해 분할하고, 개별 거래는 하단 상세 카드(평당가·금액·면적·지번·건물명·용도·층·거래유형·날짜·도로명·위치 정밀도)를 연다.
 - 레이어 on/off: 범례 오른쪽 **`실거래 ON/OFF`** 스위치(`data-map-nrg-toggle`), 기본 ON, 설정은 `localStorage.fastfive_nrg_hidden`.
   기존 VC매물·FF지점 마커/칩/FF지점 스위치와 독립적으로 함께 표시된다(모든 탭 공통).
-- 기간·용도 필터: 범례의 **`필터`** 버튼(`data-map-nrg-filter`) → 패널에서 기간(시작 월~끝 월 셀렉트, `data-map-nrg-from`/`data-map-nrg-to`)과 용도 칩(`data-map-nrg-use`, 여러 개 고르면 OR로 합쳐 평균)을 고른다. 필터는 묶음·평균·상태 문구를 다시 계산하고 `localStorage.fastfive_nrg_filter`에 저장된다(초기화 `data-map-nrg-filter-reset`).
+- 기간·용도·규모 필터: 범례의 **`필터`** 버튼(`data-map-nrg-filter`) → 패널에서 기간(시작 월~끝 월 셀렉트, `data-map-nrg-from`/`data-map-nrg-to`), 용도 칩(`data-map-nrg-use`, 여러 개 고르면 OR로 합쳐 평균), 연면적 규모 칩(`data-map-nrg-size`: 전체/100평 미만/100~300/300~1,000/1,000평 이상, `leads-core.js` `NRG_SIZE_BANDS` — `filterNrgDeals(deals,{size})`, 연면적 ㎡→평 반올림 비교)을 고른다. 필터는 묶음·평균·상태 문구를 다시 계산하고 `localStorage.fastfive_nrg_filter`에 `{from,to,uses,size}` 로 저장된다(초기화 `data-map-nrg-filter-reset`).
 - 하단 상태: `상업 실거래 N건 · 2025.01~2026.12 · 평균 X만원/평 · 묶음 M개` (`data-map-nrg-status`). 필터를 쓰면 `(전체 M건 중)`이 붙고 기간은 고른 범위로 바뀐다. 지도 영역이 일부만 보이면 `보이는 평균`으로 표시(보이는 거래의 면적 가중 평균).
 - 주의: 실거래 레이어 마커는 `data-marker-kind="nrg"` 이며 기존 하단 `마커 N개` 에는 포함되지 않는다.
 
